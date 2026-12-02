@@ -248,7 +248,25 @@ def test_bay_border_colors():
     busy = tv.render(_one(drive_bay(1, "Blue-1", safe=False, busy=True)), 120, 34)
     assert {1, 31} <= tv.sgr_codes(busy[1][:40]), "red border while busy"
     safe = tv.render(_one(drive_bay(1, "Blue-1")), 120, 34)
-    assert 32 in tv.sgr_codes(safe[1][:40])
+    assert 34 in tv.sgr_codes(safe[1][:40]), "blue border: safe, not the one to take"
+    take = tv.render(_one(drive_bay(1, "Blue-1", suggested=True)), 120, 34)
+    assert 32 in tv.sgr_codes(take[1][:40]), "green border: the drive to take"
+
+
+def test_take_badge_is_green_and_other_safe_drives_blue():
+    for cols, rows in ((120, 30), (160, 45), (80, 24), (120, 34)):
+        take = tv.render(_one(drive_bay(1, "Blue-1", suggested=True)), cols, rows)
+        safe = tv.render(_one(drive_bay(1, "Blue-1")), cols, rows)
+        ttxt, stxt = "\n".join(map(tv.visible, take)), "\n".join(map(tv.visible, safe))
+        assert "TAKE THIS ONE" in ttxt and "SAFE TO REMOVE" in ttxt
+        tline = next(ln for ln in take if "TAKE THIS ONE" in tv.visible(ln) and "42" in ln)
+        assert 42 in tv.sgr_codes(tline), "green badge for the drive to take"
+        sline = next(ln for ln in safe if "SAFE TO REMOVE" in tv.visible(ln))
+        assert 44 in tv.sgr_codes(sline) and 42 not in tv.sgr_codes(sline), "blue badge otherwise"
+    # compact list: the take drive's SAFE TO REMOVE is green, the others blue
+    lines = tv.render(_one(drive_bay(1, "Blue-1", suggested=True)), 60, 20)
+    ln = next(x for x in lines if "SAFE TO REMOVE" in tv.visible(x))
+    assert 42 in tv.sgr_codes(ln) and "TAKE" in tv.visible(ln)
     empty = tv.render(_one({"kind": "empty", "bay": None}), 120, 34)
     assert 90 in tv.sgr_codes(empty[1][:40])
 

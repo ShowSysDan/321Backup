@@ -54,7 +54,8 @@ C_OK = "30;42"            # black on green
 C_WARN = "30;43"          # black on yellow
 C_DOWN = "1;97;41"        # bright white on red
 C_KEY = "30;46"           # key labels: black on cyan (htop style)
-C_TAKE = "1;30;46"
+C_TAKE = "1;30;42"         # the drive to take: black on green (badge and TAKE tag)
+C_SAFE = "1;97;44"         # safe to remove, but not the one to take: white on blue
 C_GREY = "90"
 C_RED = "1;31"
 C_YELLOW = "33"
@@ -766,9 +767,13 @@ def _alert_lines(s: dict, width: int, wrap: bool, a: bool) -> list[list]:
 
 # ── Bay box ────────────────────────────────────────────────────────────────
 
-def _badge(b: dict) -> tuple[str, str]:
+def _badge(b: dict) -> tuple:
+    """(text, sgr[, second line]). Green is kept for the drive to take, so it stands out:
+    the other safe drives are blue, busy ones red."""
+    if b.get("safe") and b.get("suggested"):
+        return "TAKE THIS ONE", C_TAKE, "SAFE TO REMOVE"
     if b.get("safe"):
-        return "SAFE TO REMOVE", C_OK
+        return "SAFE TO REMOVE", C_SAFE
     return "DO NOT REMOVE", C_DOWN
 
 
@@ -925,8 +930,10 @@ def _draw_bay(cv: _Canvas, r: int, c: int, w: int, h: int, b: dict, g: dict, a: 
         border = C_GREY
     elif not b.get("safe"):
         border = C_RED
+    elif kind == "drive" and b.get("suggested"):
+        border = "1;32"
     elif kind == "drive":
-        border = C_GREEN
+        border = "34"
     elif kind in ("conflict", "duplicate"):
         border = C_RED
     elif kind in ("adoptable", "unrecognized"):
@@ -966,9 +973,17 @@ def _put_line(cv: _Canvas, row: int, x: int, iw: int, ln: dict, g: dict) -> None
 
 
 def _put_badge(cv: _Canvas, row: int, x: int, iw: int, n: int, badge) -> None:
-    text, sgr = badge
+    text, sgr = badge[0], badge[1]
+    sub = badge[2] if len(badge) > 2 else None
     for k in range(n):
         cv.fill(row + k, x, iw, sgr)
+    if sub and n >= 3:
+        mid = row + (n - 1) // 2
+        cv.put(mid, x + max(0, (iw - len(text)) // 2), text[:iw], sgr)
+        cv.put(mid + 1, x + max(0, (iw - len(sub)) // 2), sub[:iw], sgr)
+        return
+    if sub and len(text) + 3 + len(sub) <= iw:
+        text = f"{text} - {sub}"
     cv.put(row + (n // 2), x + max(0, (iw - len(text)) // 2), text[:iw], sgr)
 
 
@@ -1169,7 +1184,8 @@ def _compact_bay_line(cv: _Canvas, r: int, c: int, w: int, b: dict, g: dict, a: 
         text, sgr = KIND_TEXT.get(kind, (kind, C_GREY))
         segs.append((clean(text, a), sgr))
     segs.append((" ", ""))
-    text, sgr = _badge(b)
+    badge = _badge(b)
+    text, sgr = (badge[2], badge[1]) if len(badge) > 2 else badge   # TAKE has its own tag below
     segs.append((f" {text} ", sgr))
     if kind == "drive":
         sk = b.get("state_kind")

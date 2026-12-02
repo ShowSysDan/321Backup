@@ -486,8 +486,9 @@ example the lower third of a portrait 1080p monitor, about 110–135 columns × 
   Either way an empty bay keeps its place. Check once that the numbers match the physical
   bays ([docs/HARDENING.md](docs/HARDENING.md), step 5c). Each box: the drive name (or *empty*, *blank
   SSD — not initialized*, *foreign disk — ignored*, *IDENTITY CONFLICT* in red), a big
-  **SAFE TO REMOVE** (green) or **DO NOT REMOVE** (red; the box border turns red while it
-  is busy), what it is doing (idle, copying a night with a progress bar, verifying,
+  badge: **TAKE THIS ONE / SAFE TO REMOVE** in green (with a green border) on the drive
+  *Which drive do I take?* picks, **SAFE TO REMOVE** in blue on the other safe drives,
+  **DO NOT REMOVE** in red (the border turns red while it is busy), what it is doing (idle, copying a night with a progress bar, verifying,
   scrubbing, fsck, waiting), its newest and oldest night and number of nights, a
   **Space** bar like the web dashboard's (cyan used, green free for backups, yellow the
   reserve, with `used … free … rsv 10%` under it), the
