@@ -61,9 +61,9 @@ C_TITLE = "1;97"
 C_BLINK = "5;1;93"
 C_LEVEL = {"ERROR": "1;31", "WARNING": "33", "INFO": "36"}
 
-UNI = dict(h="─", v="│", tl="┌", tr="┐", bl="└", br="┘", full="█", empty="░", dot="·",
+UNI = dict(h="─", v="│", tl="┌", tr="┐", bl="└", br="┘", full="█", empty="░", free="░", rsv="▒", dot="·",
            deg="°C", ell="…", dash="—", mark="◉", arrow="»")
-ASC = dict(h="-", v="|", tl="+", tr="+", bl="+", br="+", full="#", empty=".", dot="-",
+ASC = dict(h="-", v="|", tl="+", tr="+", bl="+", br="+", full="#", empty=".", free=".", rsv="=", dot="-",
            deg=" C", ell="~", dash="-", mark="*", arrow=">")
 
 _ASCII_MAP = {"—": "-", "–": "-", "·": "-", "…": "...", "°": "", "‘": "'", "’": "'",
@@ -140,6 +140,20 @@ def fmt_bytes(n) -> str:
         v /= 1024
         i += 1
     return f"{v:.0f} B" if i == 0 else f"{v:.1f} {units[i]}"
+
+
+def fmt_short(n) -> str:
+    """Bytes in at most ~5 characters for tight boxes: 153G, 1.2T, 870M."""
+    if n is None:
+        return "?"
+    n = float(n)
+    for unit in ("B", "K", "M", "G", "T", "P"):
+        if abs(n) < 1024 or unit == "P":
+            if unit == "B":
+                return f"{int(n)}B"
+            return f"{n:.1f}{unit}" if abs(n) < 10 else f"{n:.0f}{unit}"
+        n /= 1024
+    return "?"
 
 
 def _local(dt_utc_naive: datetime | None) -> datetime | None:
@@ -320,14 +334,18 @@ def _bay_from_device(dev: dict, current_job: dict | None, queued: list[dict],
         "identify_left": (identify or {}).get("seconds_left") if dev.get("identifying") else None,
         "name": None, "claims": dev.get("drive_name") if kind in ("conflict", "duplicate") else None,
         "state": "idle", "state_kind": "idle", "progress": None,
-        "newest_night": None, "night_count": None, "free_bytes": None, "capacity_bytes": None,
+        "newest_night": None, "oldest_night": None, "night_count": None, "free_bytes": None,
+        "used_bytes": None, "reserve_bytes": None, "reserve_percent": None, "capacity_bytes": None,
         "smart": _smart(dev.get("smart")), "errors": [], "suggested": False,
     }
     if kind == "adoptable" and dev.get("marker_name"):
         b["claims"] = dev.get("marker_name")
     if drive and kind == "drive":
         b.update(name=drive.get("name"), newest_night=drive.get("newest_night"),
+                 oldest_night=drive.get("oldest_night"),
                  night_count=drive.get("night_count"), free_bytes=drive.get("free_bytes"),
+                 used_bytes=drive.get("used_bytes"), reserve_bytes=drive.get("reserve_bytes"),
+                 reserve_percent=drive.get("reserve_percent"),
                  capacity_bytes=drive.get("capacity_bytes") or dev.get("size_bytes"),
                  suggested=drive.get("id") == suggested_id and suggested_id is not None)
         b["smart"] = _smart(drive.get("smart")) or b["smart"]
@@ -777,18 +795,19 @@ def _bay_content(b: dict, iw: int, g: dict, a: bool) -> list[dict]:
         add(8, [("State  ", C_GREY), (clean(b.get("state") or "idle", a), sgr)])
         if b.get("progress") is not None and sk == "job":
             pct = max(0, min(100, int(b.get("progress") or 0)))
-            bw = max(4, iw - 8)
+            bw = max(4, iw - 12)
             n = round(bw * pct / 100)
-            add(7, [(g["full"] * n, C_CYAN), (g["empty"] * (bw - n), C_GREY), (f" {pct:3d}%", C_CYAN)])
+            add(7, [("Job    ", C_GREY), (g["full"] * n, C_CYAN), (g["empty"] * (bw - n), C_GREY),
+                    (f" {pct:3d}%", C_CYAN)])
         count = b.get("night_count")
         newest = b.get("newest_night") or g["dash"]
         add(6, [("Newest ", C_GREY),
                 (f"{newest}" + (f"  ({count} night{'s' if count != 1 else ''})" if count is not None else ""), "")])
+        if b.get("oldest_night") and b.get("oldest_night") != b.get("newest_night"):
+            add(5, [("Oldest ", C_GREY), (str(b["oldest_night"]), "")])
         if b.get("capacity_bytes"):
-            free = b.get("free_bytes")
-            add(4, [("Free   ", C_GREY),
-                    ((f"{fmt_bytes(free)} of {fmt_bytes(b.get('capacity_bytes'))}" if free is not None
-                      else f"not measured yet ({fmt_bytes(b.get('capacity_bytes'))})"), "")])
+            for prio, segs in _capacity_lines(b, iw, g):
+                add(prio, segs)
         add(5, _smart_segs(b.get("smart"), g, a))
     else:
         if b.get("smart") and b["smart"].get("verdict"):
@@ -806,6 +825,59 @@ def _bay_content(b: dict, iw: int, g: dict, a: bool) -> list[dict]:
         for j, part in enumerate(_wrap(clean(e, a), iw, 2)):
             add(6 - i if j == 0 else 1, [(part, C_RED)])
     return L
+
+
+def capacity_split(b: dict) -> dict | None:
+    """used / free-for-backups / reserve in bytes, as the web dashboard's capacity bar."""
+    cap = b.get("capacity_bytes") or 0
+    free = b.get("free_bytes")
+    if not cap or free is None:
+        return None
+    free = max(0, int(free))
+    used = b.get("used_bytes")
+    used = max(0, int(used)) if used is not None else max(0, cap - free)
+    reserve = min(max(0, int(b.get("reserve_bytes") or 0)), free)
+    return {"cap": int(cap), "used": used, "usable": max(0, free - reserve), "reserve": reserve}
+
+
+def bar_cells(sp: dict, width: int) -> tuple[int, int, int]:
+    """Cells for used, free and reserve; a non-zero reserve or used part gets at least one."""
+    cap = sp["cap"]
+    nu = round(width * sp["used"] / cap)
+    nr = round(width * sp["reserve"] / cap)
+    if sp["used"] and nu == 0:
+        nu = 1
+    if sp["reserve"] and nr == 0:
+        nr = 1
+    nu, nr = min(nu, width), min(nr, max(0, width - min(nu, width)))
+    return nu, max(0, width - nu - nr), nr
+
+
+def _capacity_lines(b: dict, iw: int, g: dict) -> list[tuple[int, list]]:
+    sp = capacity_split(b)
+    if sp is None:
+        return [(4, [("Space  ", C_GREY), (f"not measured yet ({fmt_bytes(b.get('capacity_bytes'))})", "")])]
+    pct = max(0, min(100, round(100 * sp["used"] / sp["cap"])))
+    bw = max(4, iw - 12)                  # "Space  " + bar + " 100%"
+    nu, nf, nr = bar_cells(sp, bw)
+    bar = [("Space  ", C_GREY), (g["full"] * nu, C_CYAN), (g["free"] * nf, C_GREEN),
+           (g["rsv"] * nr, C_YELLOW), (f" {pct:3d}%", C_CYAN)]
+    rp = b.get("reserve_percent")
+    rsv = f"{rp}%" if rp is not None else None
+
+    def legend(fmt, sep):
+        segs = [("used ", C_GREY), (fmt(sp["used"]), C_CYAN), (sep + "free ", C_GREY),
+                (fmt(sp["usable"]), C_GREEN), (sep + "rsv ", C_GREY), (rsv or fmt(sp["reserve"]), C_YELLOW)]
+        return segs, sum(len(t) for t, _ in segs)
+
+    segs, n = legend(fmt_bytes, "  ")
+    if n + len(f"  of {fmt_bytes(sp['cap'])}") <= iw:
+        segs.append((f"  of {fmt_bytes(sp['cap'])}", C_GREY))
+    elif n > iw:
+        segs, n = legend(fmt_short, "  ")
+        if n > iw:
+            segs, n = legend(fmt_short, " ")
+    return [(5, bar), (4, segs)]
 
 
 def _draw_bay(cv: _Canvas, r: int, c: int, w: int, h: int, b: dict, g: dict, a: bool) -> None:
@@ -971,11 +1043,18 @@ def _compact_bay_detail(b: dict, g: dict, a: bool) -> list | None:
     if b.get("kind") != "drive":
         return None
     count = b.get("night_count")
-    segs = [(f"   newest {b.get('newest_night') or g['dash']}", "")]
+    oldest, newest = b.get("oldest_night"), b.get("newest_night")
+    if oldest and newest and oldest != newest:
+        segs = [(f"   {oldest[5:]} to {newest[5:]}", "")]
+    else:
+        segs = [(f"   newest {newest or g['dash']}", "")]
     if count is not None:
         segs.append((f" ({count})", C_GREY))
-    if b.get("capacity_bytes") and b.get("free_bytes") is not None:
-        segs.append((f"  free {fmt_bytes(b.get('free_bytes'))}", ""))
+    sp = capacity_split(b)
+    if sp:
+        pct = max(0, min(100, round(100 * sp["used"] / sp["cap"])))
+        segs += [("  used ", C_GREY), (f"{pct}%", C_CYAN), (" free ", C_GREY),
+                 (fmt_short(sp["usable"]), C_GREEN)]
     segs.append(("  ", ""))
     segs += _smart_segs(b.get("smart"), g, a)
     return segs

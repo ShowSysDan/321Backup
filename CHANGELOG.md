@@ -86,6 +86,12 @@
   ssh command at the end. Limit port 5322 like 5321 if headset is reachable from
   untrusted networks.
 
+### Readout: more per bay
+- Each bay box now shows the oldest night as well as the newest, and a **Space** bar like
+  the dashboard's (used / free for backups / reserve, in cyan / green / yellow) with a
+  `used … free … rsv N%` legend; the copy progress bar is labelled `Job`. The compact
+  layout shows the night range and `used N% free …`.
+
 ### Helper out of date
 - After `git pull` without `sudo ./install.sh`, SMART reads failed with the old helper's
   usage line. The error now says the helper is older than the app and to run install.sh,

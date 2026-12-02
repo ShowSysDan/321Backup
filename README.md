@@ -485,7 +485,9 @@ the window):
   SSD — not initialized*, *foreign disk — ignored*, *IDENTITY CONFLICT* in red), a big
   **SAFE TO REMOVE** (green) or **DO NOT REMOVE** (red; the box border turns red while it
   is busy), what it is doing (idle, copying a night with a progress bar, verifying,
-  scrubbing, fsck, waiting), its newest night and number of nights, free space, the
+  scrubbing, fsck, waiting), its newest and oldest night and number of nights, a
+  **Space** bar like the web dashboard's (cyan used, green free for backups, yellow the
+  reserve, with `used … free … rsv 10%` under it), the
   SMART summary (`SMART OK` / `WARN` / `FAIL`, wear, temperature), the last error for
   that drive in red, a blinking marker while **Identify** blinks its light, and **TAKE
   THIS ONE** on the drive *Which drive do I take?* picks. More than four disks are

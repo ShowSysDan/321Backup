@@ -8,8 +8,9 @@ def drive_bay(pos, name, **kw):
          "model": "Samsung SSD 870 EVO 500GB", "serial": f"S7EWNS0L00000{pos}X", "size_bytes": 500107862016,
          "safe": True, "busy": False, "mounted": False, "identifying": False, "identify_left": None,
          "name": name, "claims": None, "state": "idle", "state_kind": "idle", "progress": None,
-         "newest_night": "2026-12-01", "night_count": 14, "free_bytes": 312 * 1024 ** 3,
-         "capacity_bytes": 500107862016,
+         "newest_night": "2026-12-01", "oldest_night": "2026-11-18", "night_count": 14,
+         "free_bytes": 312 * 1024 ** 3, "used_bytes": 153 * 1024 ** 3,
+         "reserve_bytes": 50010786201, "reserve_percent": 10, "capacity_bytes": 500107862016,
          "smart": {"verdict": "ok", "wear": 1, "temp": 30, "error": None}, "errors": [], "suggested": False}
     b.update(kw)
     return b

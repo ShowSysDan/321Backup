@@ -192,7 +192,7 @@ def _one(b):
 
 @pytest.mark.parametrize("bay,expect", [
     (drive_bay(1, "Blue-1"), ["Blue-1", "SAFE TO REMOVE", "State  idle", "Newest 2026-12-01  (14 nights)",
-                              "Free   312.0 GiB of 465.8 GiB", "SMART OK · wear 1% · 30°C"]),
+                              "Oldest 2026-11-18", "Space  ", "33%", "used 153", "free 265", "rsv 10%", "SMART OK · wear 1% · 30°C"]),
     (drive_bay(1, "Blue-1", safe=False, busy=True, state="copying 2026-12-02", state_kind="job", progress=7),
      ["DO NOT REMOVE", "copying 2026-12-02", "7%"]),
     (drive_bay(1, "Blue-1", safe=False, state="verifying (test restore)", state_kind="job", progress=50),
@@ -1032,3 +1032,36 @@ def test_stop_is_quick_with_a_stalled_connection(app, ssh_server):
         _run(go())
     finally:
         raw.close()
+
+
+def test_capacity_split_matches_web_bar():
+    b = {"capacity_bytes": 1000, "free_bytes": 600, "used_bytes": 400, "reserve_bytes": 100}
+    assert tv.capacity_split(b) == {"cap": 1000, "used": 400, "usable": 500, "reserve": 100}
+    # reserve larger than free: capped at free, nothing usable
+    assert tv.capacity_split({**b, "free_bytes": 50, "reserve_bytes": 100})["usable"] == 0
+    # used not reported: capacity - free
+    assert tv.capacity_split({**b, "used_bytes": None})["used"] == 400
+    assert tv.capacity_split({**b, "free_bytes": None}) is None
+    assert tv.capacity_split({**b, "capacity_bytes": 0}) is None
+
+
+def test_bar_cells_always_fill_width_and_show_small_parts():
+    for used, res, width in ((400, 100, 20), (1, 1, 10), (999, 1, 4), (0, 0, 7), (1000, 0, 9)):
+        sp = {"cap": 1000, "used": used, "reserve": res, "usable": max(0, 1000 - used - res)}
+        nu, nf, nr = tv.bar_cells(sp, width)
+        assert nu + nf + nr == width and min(nu, nf, nr) >= 0
+        if used:
+            assert nu >= 1
+        if res and width - nu > 0:
+            assert nr >= 1
+
+
+def test_fmt_short():
+    assert tv.fmt_short(153 * 1024 ** 3) == "153G"
+    assert tv.fmt_short(1.2 * 1024 ** 4) == "1.2T"
+    assert tv.fmt_short(None) == "?"
+
+
+def test_oldest_and_range_in_compact():
+    text = tv.plain_text(_one(drive_bay(1, "Blue-1")), 80, 24)
+    assert "11-18 to 12-01 (14)" in text and "used 33%" in text
