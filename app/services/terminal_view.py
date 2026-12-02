@@ -972,19 +972,47 @@ def _put_line(cv: _Canvas, row: int, x: int, iw: int, ln: dict, g: dict) -> None
         _put_segs(cv, row, x, iw, segs, g)
 
 
+def _spread(text: str, width: int) -> str:
+    """Letter-spaced when it fits ("S A F E   T O   R E M O V E"), else wider word gaps,
+    else as is."""
+    wide = "   ".join(" ".join(w) for w in text.split(" "))
+    if len(wide) + 4 <= width:
+        return wide
+    roomy = "  ".join(text.split(" "))
+    if len(roomy) + 2 <= width:
+        return roomy
+    return text
+
+
+BADGE_TEXTS = ("TAKE THIS ONE", "SAFE TO REMOVE", "DO NOT REMOVE")
+
+
+def unspread(text: str) -> str:
+    """The badge words as plain text again (for searching a rendered screen)."""
+    for t in BADGE_TEXTS:
+        text = text.replace("   ".join(" ".join(w) for w in t.split(" ")), t)
+        text = text.replace("  ".join(t.split(" ")), t)
+    return text
+
+
 def _put_badge(cv: _Canvas, row: int, x: int, iw: int, n: int, badge) -> None:
+    """The SAFE / TAKE / DO NOT REMOVE badge in an area of n rows: a slim band (text plus
+    one row above and below), centred in that area, the text spaced out to fill it."""
     text, sgr = badge[0], badge[1]
     sub = badge[2] if len(badge) > 2 else None
-    for k in range(n):
-        cv.fill(row + k, x, iw, sgr)
-    if sub and n >= 3:
-        mid = row + (n - 1) // 2
-        cv.put(mid, x + max(0, (iw - len(text)) // 2), text[:iw], sgr)
-        cv.put(mid + 1, x + max(0, (iw - len(sub)) // 2), sub[:iw], sgr)
-        return
-    if sub and len(text) + 3 + len(sub) <= iw:
-        text = f"{text} - {sub}"
-    cv.put(row + (n // 2), x + max(0, (iw - len(text)) // 2), text[:iw], sgr)
+    texts = [text, sub] if sub else [text]
+    if sub and n < 2:
+        texts = [f"{text} - {sub}" if len(text) + 3 + len(sub) <= iw else text]
+    # padding rows above and below the text only when both fit, so it stays centred
+    band = len(texts) + 2 if n >= len(texts) + 2 else min(n, len(texts))
+    texts = texts[:band]
+    top = row + (n - band) // 2
+    for k in range(band):
+        cv.fill(top + k, x, iw, sgr)
+    t0 = top + (band - len(texts)) // 2
+    for k, t in enumerate(texts):
+        t = _spread(t, iw)
+        cv.put(t0 + k, x + max(0, (iw - len(t)) // 2), t[:iw], sgr)
 
 
 def _draw_lines(cv: _Canvas, top: int, x: int, iw: int, ih: int, lines: list[dict], g: dict) -> None:
@@ -996,8 +1024,12 @@ def _draw_lines(cv: _Canvas, top: int, x: int, iw: int, ih: int, lines: list[dic
     big = grow > 0
     # Tall boxes: the badge goes to the same row in every box (about a third of the way
     # down) instead of right under the name, so the badges line up.
-    n_badge = 1 + grow + (2 if big else 0)
     bi = next((i for i, ln in enumerate(lines) if "badge" in ln), None)
+    # a two-line badge (TAKE THIS ONE / SAFE TO REMOVE) gets one more row when there is
+    # room, so it keeps a padding row above and below like the others
+    two = bi is not None and len(lines[bi]["badge"]) > 2
+    extra = 1 if two and grow >= 2 and spare - grow - 2 >= 1 else 0
+    n_badge = 1 + grow + extra + (2 if big else 0)
     pad = 0
     if bi is not None and ih >= 16:
         pre, post = bi, len(lines) - bi - 1
@@ -1009,8 +1041,8 @@ def _draw_lines(cv: _Canvas, top: int, x: int, iw: int, ih: int, lines: list[dic
     for ln in lines:
         if "badge" in ln:
             row += pad + (1 if big else 0)
-            _put_badge(cv, row, x, iw, 1 + grow, ln["badge"])
-            row += 1 + grow + (1 if big else 0)
+            _put_badge(cv, row, x, iw, 1 + grow + extra, ln["badge"])
+            row += 1 + grow + extra + (1 if big else 0)
             continue
         _put_line(cv, row, x, iw, ln, g)
         row += 1

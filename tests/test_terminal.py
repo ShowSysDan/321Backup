@@ -42,7 +42,7 @@ def check_frame(lines, cols, rows):
         assert tv.sgr_codes(ln) <= tv.ALLOWED_SGR, tv.sgr_codes(ln) - tv.ALLOWED_SGR
         # Every escape in the output is one of our SGR sequences.
         assert len(ANY_ESC.findall(ln)) == len(tv._SGR_RE.findall(ln))
-    return "\n".join(tv.visible(ln) for ln in lines)
+    return tv.unspread("\n".join(tv.visible(ln) for ln in lines))
 
 
 # ── render(): sizes ──────────────────────────────────────────────────────
@@ -257,15 +257,15 @@ def test_take_badge_is_green_and_other_safe_drives_blue():
     for cols, rows in ((120, 30), (160, 45), (80, 24), (120, 34)):
         take = tv.render(_one(drive_bay(1, "Blue-1", suggested=True)), cols, rows)
         safe = tv.render(_one(drive_bay(1, "Blue-1")), cols, rows)
-        ttxt, stxt = "\n".join(map(tv.visible, take)), "\n".join(map(tv.visible, safe))
+        ttxt = tv.unspread("\n".join(map(tv.visible, take)))
         assert "TAKE THIS ONE" in ttxt and "SAFE TO REMOVE" in ttxt
-        tline = next(ln for ln in take if "TAKE THIS ONE" in tv.visible(ln) and "42" in ln)
+        tline = next(ln for ln in take if "TAKE THIS ONE" in tv.unspread(tv.visible(ln)) and "42" in ln)
         assert 42 in tv.sgr_codes(tline), "green badge for the drive to take"
-        sline = next(ln for ln in safe if "SAFE TO REMOVE" in tv.visible(ln))
+        sline = next(ln for ln in safe if "SAFE TO REMOVE" in tv.unspread(tv.visible(ln)))
         assert 44 in tv.sgr_codes(sline) and 42 not in tv.sgr_codes(sline), "blue badge otherwise"
     # compact list: the take drive's SAFE TO REMOVE is green, the others blue
     lines = tv.render(_one(drive_bay(1, "Blue-1", suggested=True)), 60, 20)
-    ln = next(x for x in lines if "SAFE TO REMOVE" in tv.visible(x))
+    ln = next(x for x in lines if "SAFE TO REMOVE" in tv.unspread(tv.visible(x)))
     assert 42 in tv.sgr_codes(ln) and "TAKE" in tv.visible(ln)
     empty = tv.render(_one({"kind": "empty", "bay": None}), 120, 34)
     assert 90 in tv.sgr_codes(empty[1][:40])
@@ -307,7 +307,7 @@ def test_event_text_drops_the_field_prefix():
 
 def test_plain_text_snapshot():
     out = tv.plain_text(demo_snapshot())
-    assert "\x1b" not in out and "Blue-1" in out and "SAFE TO REMOVE" in out
+    assert "\x1b" not in out and "Blue-1" in out and "SAFE TO REMOVE" in tv.unspread(out)
     assert all(len(ln) <= 120 for ln in out.splitlines())
 
 
@@ -441,9 +441,10 @@ def test_live_view_over_ssh(app, initialized_drive, sim_drive, ssh_server):
     async def go():
         async with await _connect(srv.port) as conn:
             proc = await conn.create_process(term_type="xterm-256color", term_size=(120, 34))
-            first = await _read_until(proc.stdout, "SAFE TO REMOVE")
+            first = await _read_until(proc.stdout, " Log: ")
             assert first.startswith(terminal.ENTER), "alternate screen, hidden cursor, no autowrap"
-            plain = CSI_ANY.sub("", first)
+            plain = tv.unspread(CSI_ANY.sub("", first))
+            assert "SAFE TO REMOVE" in plain
             assert "Blue-1" in plain and "Bay 1" in plain and "blank SSD" in plain and "HEALTH" in plain
             assert "38;5" not in first and "38;2" not in first
             # Resize: compact list, then "make the window bigger".
@@ -1175,3 +1176,23 @@ def test_bays_layout_many_alerts_capped():
 def test_bays_layout_short_screens_keep_the_boxes(cols, rows):
     text = check_frame(tv.render(demo_snapshot(), cols, rows), cols, rows)
     assert "SAFE TO REMOVE" in text and "DO NOT REMOVE" in text and "Blue-1" in text
+
+
+def test_badge_is_a_centred_slim_band():
+    cv = tv._Canvas(40, 9)
+    tv._put_badge(cv, 0, 0, 40, 9, ("SAFE TO REMOVE", tv.C_SAFE))
+    rows = [i for i, ln in enumerate(cv.lines()) if "44" in ln]
+    assert rows == [3, 4, 5], "3-row band, centred in 9 rows"
+    text = [tv.visible(ln) for ln in cv.lines(False)]
+    assert "S A F E   T O   R E M O V E" in text[4]
+    left, right = text[4].index("S"), 40 - len(text[4].rstrip())
+    assert abs(left - right) <= 1, "centred"
+    cv = tv._Canvas(30, 5)
+    tv._put_badge(cv, 0, 0, 30, 5, ("TAKE THIS ONE", tv.C_TAKE, "SAFE TO REMOVE"))
+    text = [tv.visible(ln) for ln in cv.lines(False)]
+    assert [i for i, t in enumerate(text) if t.strip()] == [1, 2]
+    cv = tv._Canvas(30, 3)
+    tv._put_badge(cv, 0, 0, 30, 3, ("TAKE THIS ONE", tv.C_TAKE, "SAFE TO REMOVE"))
+    assert [i for i, ln in enumerate(cv.lines()) if "42" in ln] == [0, 1], "no lopsided padding"
+    assert tv._spread("SAFE TO REMOVE", 15) == "SAFE TO REMOVE"
+    assert tv._spread("SAFE TO REMOVE", 18) == "SAFE  TO  REMOVE"

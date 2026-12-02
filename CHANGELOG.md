@@ -94,6 +94,8 @@
   1080p monitor) shows the boxes instead of the one-line list and a big log.
 - The drive to take stands out: its badge reads **TAKE THIS ONE / SAFE TO REMOVE** in green
   with a green border; other safe drives are now **blue**, busy ones stay red.
+- Badges are a slim band (text with one row above and below) centred in their space, the
+  words letter-spaced to fill the width (`S A F E   T O   R E M O V E`) where they fit.
 - `l` cycles the log: small → off → big (the previous 2×2 + alerts/log column layout).
   Default per viewer: `TERMINAL_LOG` (Settings → Status readout).
 - Long lines in narrow boxes wrap (state, kind, identify) or shorten (nights, space
