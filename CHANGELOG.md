@@ -10,6 +10,10 @@
   `HOLD=` taken from `HOLD_FLAG_PATH`. It shows the diff and asks first (`--yes`), keeps
   the previous script as `refresh-test-db.sh.pre-321backup`, never replaces it while it
   runs, and checks `/etc/cron.d/pg-refresh`. `--skip-refresh-script` opts out.
+- `install.sh` no longer stops on a group-writable checkout (Ubuntu's umask 002 makes
+  `git pull` create 775/664 files). It removes group/other write permission across the
+  app folder itself and gives root-owned leftovers (a `sudo git pull`) back to the
+  service user. Files owned by any other user still stop it.
 
 ## 0.2.1 — 2026-12-02
 

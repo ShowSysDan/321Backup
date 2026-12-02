@@ -535,8 +535,8 @@ can. If that copy is all there is, type the text to restore it anyway (side by s
 safest).
 
 **`install.sh` refuses to run.** It says why: a job is running (wait, or `--force`),
-files in `install.sh` / `deploy/` differ from git or are writable by others (check them
-with `git diff`), a changed helper, sudoers rule or refresh script needs your confirmation (`--yes`
+files in `install.sh` / `deploy/` differ from git (check them with `git diff`), a file in
+the app folder belongs to another user, a changed helper, sudoers rule or refresh script needs your confirmation (`--yes`
 when there is no terminal), or the 02:00 refresh is running right now (wait for
 `=== refresh done`).
 

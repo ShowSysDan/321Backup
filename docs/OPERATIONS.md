@@ -282,8 +282,10 @@ cd ~/321Backup && sudo ./install.sh --uninstall                           # remo
 `install.sh` is safe to run again: it re-installs the requirements, helper, sudoers rule
 and unit, re-checks read access to the dumps and the refresh log, never overwrites
 `.env`, and restarts the service. It refuses while a 321Backup job is running or queued
-(a restart would cut a restore in half; wait, or add `--force`), refuses `install.sh` or
-`deploy/` files that differ from the git checkout or that others can write, and shows
+(a restart would cut a restore in half; wait, or add `--force`), removes group/other write
+permission in the app folder (a umask 002 checkout) and gives root-owned leftovers back
+to the service user, refuses `install.sh` or `deploy/` files that differ from the git
+checkout, and shows
 the difference and asks before it replaces the installed helper, sudoers rule or
 02:00 refresh script `/usr/local/bin/refresh-test-db.sh` (`--yes` answers yes when there
 is no terminal; `--skip-refresh-script` leaves the refresh script alone). The refresh

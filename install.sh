@@ -15,9 +15,11 @@
 # 321Backup runs from this folder (the git checkout in your home, e.g. /home/you/321Backup)
 # as the user who ran `sudo` (no separate system user). Running it again is the upgrade:
 # every step is skipped or repeated safely. What it does:
-#   0. refuses while a 321Backup job is running or queued (a restart would kill it), and
-#      refuses root-run files (install.sh, deploy/) that others can write or that differ
-#      from the git checkout; a changed helper or sudoers rule is shown and confirmed
+#   0. refuses while a 321Backup job is running or queued (a restart would kill it);
+#      removes group/other write permission in the app folder (umask 002 checkouts) and
+#      hands root-owned leftovers back to the run user; refuses root-run files (install.sh,
+#      deploy/) that differ from the git checkout; a changed helper, sudoers rule or
+#      refresh script is shown and confirmed
 #   1. checks the tools 321Backup needs (python3-venv, sudo, lsblk, mkfs.ext4, sgdisk/parted …)
 #   2. creates data/ (SQLite app database) here, /var/lib/321backup (hold flag) owned by the
 #      run user, and /mnt/321backup (drive mounts, root-owned)
@@ -210,13 +212,31 @@ fi
 # live in a folder the service user (and so the login-less web app) can write. Refuse
 # copies others can write, and anything that differs from the git checkout.
 root_files=("$APP_DIR/install.sh" "$APP_DIR/deploy/321backup-helper" "$APP_DIR/deploy/sudoers.321backup" "$APP_DIR/deploy/321backup.service" "$APP_DIR/deploy/refresh-test-db.sh")
+# Ubuntu's default umask (002) makes git checkouts group-writable (775/664), so every
+# `git pull` brings that back. Fix it here instead of failing: as root, take write access
+# away from group and others across the app folder, and give files left owned by root
+# (e.g. after a `sudo git pull`) back to the run user so later pulls work. A file owned
+# by any third user is still refused: someone else changed it.
 for f in "${root_files[@]}" "$APP_DIR/deploy" "$APP_DIR"; do
     [[ -e "$f" ]] || die "$f is missing"
     [[ ! -L "$f" ]] || die "$f is a symbolic link; refusing to install it as root"
+done
+foreign=$(find "$APP_DIR" -xdev \( -path "$APP_DIR/venv" -o -path "$APP_DIR/data" \) -prune -o \
+          ! -user "$RUN_USER" ! -user root -print 2>/dev/null | head -n 5)
+[[ -z "$foreign" ]] || die "files in $APP_DIR belong to another user (first ones below); check who changed them, then: sudo chown -R $RUN_USER:$RUN_GROUP $APP_DIR"$'\n'"$foreign"
+n_root=$(find "$APP_DIR" -xdev -user root ! -type l -print 2>/dev/null | wc -l)
+if ((n_root > 0)); then
+    find "$APP_DIR" -xdev -user root ! -type l -exec chown "$RUN_USER:$RUN_GROUP" {} +
+    info "gave $n_root root-owned file(s) in $APP_DIR back to $RUN_USER (left by a sudo git pull?)"
+fi
+n_gw=$(find "$APP_DIR" -xdev ! -type l -perm /022 -print 2>/dev/null | wc -l)
+if ((n_gw > 0)); then
+    find "$APP_DIR" -xdev ! -type l -perm /022 -exec chmod go-w {} +
+    info "removed group/other write permission from $n_gw file(s) and folder(s) (umask 002 checkout)"
+fi
+for f in "${root_files[@]}" "$APP_DIR/deploy" "$APP_DIR"; do
     perm=$(stat -c '%a' "$f")
-    if (( (8#$perm & 8#022) != 0 )); then
-        die "$f is writable by group or others (mode $perm). Fix: chmod go-w '$f', then run again."
-    fi
+    (( (8#$perm & 8#022) == 0 )) || die "$f is still writable by group or others (mode $perm) after chmod go-w"
 done
 ok "install.sh and deploy/ are writable only by their owner"
 if command -v git >/dev/null 2>&1 && [[ -d "$APP_DIR/.git" ]]; then
