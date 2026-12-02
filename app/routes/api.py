@@ -26,7 +26,8 @@ logger = logging.getLogger(__name__)
 
 api_bp = Blueprint("api", __name__)
 
-JOB_KINDS = ("sync", "scrub", "verify_restore", "restore", "initialize", "source_check", "eject")
+JOB_KINDS = ("sync", "scrub", "verify_restore", "restore", "initialize", "source_check", "eject",
+             "repair", "fsck")
 JOB_STATUSES = ("queued", "running", "ok", "warning", "failed", "cancelled", "skipped")
 _ACTIVE = ("queued", "running")
 MAX_NOTES = 2000
@@ -199,6 +200,10 @@ def build_status() -> dict:
     def events():
         return [e.to_dict() for e in Event.query.order_by(Event.id.desc()).limit(15)]
 
+    def alerts():
+        from app.services.alerts import current_alerts
+        return current_alerts(app)
+
     return {
         "now": _iso(datetime.utcnow()),
         "version": app.config.get("APP_VERSION"),
@@ -212,6 +217,7 @@ def build_status() -> dict:
         "last_verify": _section(errors, "last_verify", _last_verify_info),
         "next_runs": _section(errors, "next_runs", next_runs, {}),
         "events": _section(errors, "events", events, []),
+        "alerts": _section(errors, "alerts", alerts, []),
         "errors": errors,
     }
 
@@ -364,6 +370,21 @@ def scrub_drive(drive_id: int):
     return _start_drive_job(drive_id, "scrub", "scrub.run_scrub")
 
 
+@api_bp.route("/drives/<int:drive_id>/fsck", methods=["POST"])
+def fsck_drive(drive_id: int):
+    """'Check & repair filesystem': e2fsck -p on the unmounted drive (a job)."""
+    drive, e = _get_drive(drive_id)
+    if e:
+        return e
+    if not drive.present:
+        return err(f"{drive.name} is not in the dock", 409)
+    if drive.id in busy_ids():
+        return err(f"{drive.name} is in use by a job; wait for it to finish or cancel it", 409)
+    job = jobs.submit("fsck", "repair.run_fsck", drive_id=drive.id, params={"drive_id": drive.id},
+                      trigger="manual")
+    return _job_response(job)
+
+
 @api_bp.route("/drives/<int:drive_id>/eject", methods=["POST"])
 def eject_drive(drive_id: int):
     from app.services import drive_manager
@@ -425,6 +446,12 @@ def initialize_device():
     if kind == "drive":
         return err(f"{dev.get('dev_path')} is already 321Backup drive {dev.get('drive_name')}; "
                    "it cannot be re-initialized from here", 409)
+    if kind in drive_manager.NO_INIT_KINDS:
+        why = {"conflict": "its identity is in question (it carries the marker of a registered drive); "
+                           "resolve that first",
+               "duplicate": "another device in the dock carries the same filesystem; remove one first",
+               "outside_dock": "it is not on the pinned dock"}.get(kind, kind)
+        return err(f"{dev.get('dev_path')} cannot be initialized: {why}", 409)
     if dev.get("busy") or dev.get("mounted"):
         return err("that device is busy", 409)
     if kind != "blank":
@@ -441,15 +468,96 @@ def initialize_device():
         if j.params_dict.get("device_key") == key:
             return err(f"job #{j.id} is already initializing that device", 409)
     expect = {"serial": dev.get("serial") or "", "size_bytes": int(dev.get("size_bytes") or 0),
+              "dev_path": dev.get("dev_path") or "",
               "fs_uuid": dev.get("fs_uuid") or "", "model": dev.get("model") or "", "kind": kind}
     params = {"device_key": key, "name": name, "notes": notes,
-              # A 321-labelled device the poller could not identify (unreadable marker)
-              # can only be re-initialized with force (confirmed above). The job re-checks
-              # that the device is still exactly the one confirmed here (``expect``).
-              "force": kind == "unrecognized", "expect": expect}
+              # A 321-labelled device the poller could not identify (unreadable marker, or
+              # another installation's drive) can only be re-initialized with force
+              # (confirmed above). The job re-checks that the device is still exactly the
+              # one confirmed here (``expect``: serial, size, /dev path, filesystem, kind).
+              "force": kind in ("unrecognized", "adoptable"), "expect": expect,
+              # Only after the serial was typed may the helper erase a disk that is not
+              # completely empty; a "blank" one is re-checked as root first.
+              "erase_foreign": kind != "blank"}
     job = jobs.submit("initialize", "drive_manager.run_initialize", params=params,
                       trigger="manual", dedupe=False)
     return _job_response(job)
+
+
+@api_bp.route("/devices/adopt", methods=["POST"])
+def adopt_device():
+    """Register an 'adoptable' device (a valid 321Backup marker this installation does not
+    know: another install, or a database restored from an old copy). Nothing on the drive
+    is changed here; its marker is updated on the first mount."""
+    from app.services import drive_manager
+    from app.services.drives import get_backend
+    from app.services.events import event
+    body = _body()
+    key = str(body.get("device_key") or "")
+    name = str(body.get("name") or "").strip()
+    if not DRIVE_NAME_RE.match(name):
+        return err("Name must be 1-12 characters: letters, digits, _ or -")
+    if str(body.get("confirm") or "").strip() != name:
+        return err("Type the drive name again to confirm")
+    if Drive.query.filter(Drive.name == name).first():
+        return err(f"a drive named {name!r} already exists", 409)
+    snap = next((d for d in drive_manager.current_devices() if d.get("key") == key), None)
+    if snap is None or snap.get("kind") != "adoptable":
+        return err("that device is not an unregistered 321Backup drive (refresh the page)", 409)
+    dev = get_backend(_app()).find(key)
+    marker = drive_manager.probed_marker(dev) if dev is not None else None
+    if dev is None or marker is None or dev.fs_uuid != snap.get("fs_uuid") or dev.serial != snap.get("serial"):
+        return err("that device changed or left the dock; nothing was adopted", 409)
+    if Drive.query.filter(Drive.uuid == marker["uuid"]).first():
+        return err("a drive with that marker is already registered", 409)
+    drive = drive_manager.register_from_marker(dev, {**marker, "name": name},
+                                               notes=f"Adopted on {datetime.utcnow():%Y-%m-%d} "
+                                                     f"(marker name {marker.get('name')!r}).")
+    db.session.commit()
+    event("WARNING", "DRIVE_ADOPTED", f"{dev.dev_path} adopted as {name} by {request.remote_addr}; it is "
+          "synced, checked and pruned like the other drives from now on", drive=name, serial=dev.serial)
+    drive_manager.poll(_app())
+    return jsonify({"ok": True, "drive": drive_state(db.session.get(Drive, drive.id))})
+
+
+@api_bp.route("/devices/accept", methods=["POST"])
+def accept_device():
+    """Resolve an identity conflict: 'this device really is <drive>' (e.g. the drive was
+    cloned onto a new SSD). Re-points the Drive to this filesystem and serial."""
+    from app.services import drive_manager
+    from app.services.drives import get_backend
+    from app.services.events import event
+    body = _body()
+    key = str(body.get("device_key") or "")
+    snap = next((d for d in drive_manager.current_devices() if d.get("key") == key), None)
+    if snap is None or snap.get("kind") != "conflict" or not snap.get("drive_id"):
+        return err("that device has no identity conflict to resolve (refresh the page)", 409)
+    drive = db.session.get(Drive, snap["drive_id"])
+    if drive is None:
+        return err("the drive it claims to be no longer exists", 409)
+    if str(body.get("confirm") or "").strip() != drive.name:
+        return err(f"Type {drive.name} to confirm this device is that drive")
+    dev = get_backend(_app()).find(key)
+    if dev is None or dev.fs_uuid != snap.get("fs_uuid"):
+        return err("that device changed or left the dock; nothing was changed", 409)
+    others = [d for d in get_backend(_app()).list_devices()
+              if d.key != key and drive.fs_uuid and d.fs_uuid == drive.fs_uuid]
+    if others:
+        return err(f"{drive.name} itself is in the dock as {others[0].dev_path}; remove one of the two first", 409)
+    marker = drive_manager.probed_marker(dev)
+    if snap.get("fs_uuid") != drive.fs_uuid and (marker is None or marker.get("uuid") != drive.uuid):
+        return err("that device does not carry the marker of this drive", 409)
+    old_fs, old_serial = drive.fs_uuid, drive.serial
+    drive.fs_uuid, drive.serial = dev.fs_uuid, dev.serial or drive.serial
+    drive.unsafe_removal_at = None
+    db.session.commit()
+    event("WARNING", "DRIVE_IDENTITY_ACCEPTED",
+          f"{dev.dev_path} accepted as {drive.name} by {request.remote_addr} (filesystem {old_fs} → {dev.fs_uuid}, "
+          f"serial {old_serial or '-'} → {dev.serial or '-'}); its nights are re-checked", drive=drive.name)
+    drive_manager.poll(_app())
+    jobs.submit("scrub", "scrub.run_scrub", drive_id=drive.id,
+                params={"drive_id": drive.id, "nights": None, "due_only": False}, trigger="manual")
+    return jsonify({"ok": True, "drive": drive_state(drive)})
 
 
 # ── Nights / source ──────────────────────────────────────────────────────
@@ -562,13 +670,25 @@ def restore():
     if mode == "replace" and str(body.get("confirm") or "").strip() != "REPLACE":
         return err("Type REPLACE to confirm overwriting the local test databases")
 
+    from app.services import restore as restore_svc
+    from app.services import source as source_svc
     known: list[str] = []
     drive_id = None
+    allow_unchecked = allow_untrusted = False
     if source == "headset":
         sn = SourceNight.query.filter(SourceNight.night == night).first()
         if sn is None or not sn.present:
             return err(f"night {night} is not on headset", 409)
         known = sn.database_list
+        problem = restore_svc.headset_night_problem(_app(), night)
+        if problem:
+            # A damaged or still-running dump can leave a database half restored: only with
+            # a second, typed confirmation (the night's date). Unchecked nights are checked
+            # by the restore job itself before anything is restored.
+            if str(body.get("confirm_unchecked") or "").strip() != night.isoformat():
+                return _needs_confirm(f"{problem}. To restore it anyway, type the night's date "
+                                      f"({night.isoformat()}) to confirm", "unchecked", night.isoformat())
+            allow_unchecked = True
     else:
         drive_id = _as_id(body.get("drive_id"))
         if drive_id is None:
@@ -583,6 +703,15 @@ def restore():
             return err(f"{drive.name} has no good copy of {night}", 409)
         sn = SourceNight.query.filter(SourceNight.night == night).first()
         known = sn.database_list if sn else []
+        if str(body.get("confirm_untrusted") or "").strip() == drive.name:
+            allow_untrusted = True
+        elif not (dn.origin == "copied" and dn.manifest_sha256) and not (sn and source_svc.get_sums(sn)):
+            # Found on the drive, never copied by this installation, and headset has nothing
+            # to compare it with: the restore job would refuse it.
+            return _needs_confirm(f"{drive.name}'s copy of {night} was not made by this installation and cannot "
+                                  "be checked against headset (a forged or foreign copy would look the same). To "
+                                  f"restore it anyway (globals.sql is then never applied), type {drive.name} "
+                                  "to confirm", "untrusted", drive.name)
 
     databases = body.get("databases")
     if databases in (None, "", []):
@@ -602,10 +731,18 @@ def restore():
     params = {"source": source, "night": night.isoformat(), "drive_id": drive_id,
               "databases": databases, "mode": mode,
               "include_globals": _as_bool(body.get("include_globals")),
-              "hold": _as_bool(body.get("hold"))}
+              "hold": _as_bool(body.get("hold")),
+              "allow_unchecked": allow_unchecked, "allow_untrusted": allow_untrusted}
     job = jobs.submit("restore", "restore.run_restore", drive_id=drive_id, night=night,
                       params=params, trigger="manual", dedupe=False)
     return _job_response(job)
+
+
+def _needs_confirm(message: str, what: str, text: str):
+    """409 telling the Restore page to ask for a typed confirmation and send it back."""
+    resp = jsonify({"error": message, "needs_confirm": what, "confirm_text": text})
+    resp.status_code = 409
+    return resp
 
 
 @api_bp.route("/hold", methods=["GET"])

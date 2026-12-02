@@ -49,16 +49,17 @@
             <input class="form-check-input" type="radio" name="r-mode" id="r-mode-suffix" value="suffix" checked>
             <label class="form-check-label" for="r-mode-suffix">
               <strong>Side by side</strong> <span class="badge bg-success">safe</span>
-              <div class="small text-secondary">Restores as <code>&lt;db&gt;_rYYYYMMDD</code> next to the test copy. Nothing existing is touched
-                (an older restore with the same name is replaced).</div>
+              <div class="small text-secondary">Restores as <code>&lt;db&gt;_rYYYYMMDD</code> next to the test copy. Nothing existing is touched:
+                if that name is taken by an earlier restore, it is kept and <code>_2</code>, <code>_3</code>… is used.</div>
             </label>
           </div>
           <div class="form-check mt-1">
             <input class="form-check-input" type="radio" name="r-mode" id="r-mode-replace" value="replace">
             <label class="form-check-label" for="r-mode-replace">
               <strong>Replace</strong> <span class="badge bg-danger">DANGER</span>
-              <div class="small text-secondary">Drops the local test databases with the same names and restores over them.
-                Testers using the test copy lose their connections and any changes they made.</div>
+              <div class="small text-secondary">Replaces the local test databases with the same names. The dump is read in full
+                first, the current database is kept as <code>&lt;db&gt;_321old</code> until the restore has succeeded, and it is
+                put back if anything fails. Testers using the test copy lose their connections and any changes they made.</div>
             </label>
           </div>
           <div class="danger-zone rounded p-2 mt-2 d-none" id="r-replace-box">
@@ -71,18 +72,20 @@
         <div class="form-check form-switch mt-3">
           <input class="form-check-input" type="checkbox" id="r-globals">
           <label class="form-check-label" for="r-globals"><strong>Include globals</strong>
-            <span class="small text-secondary d-block">Apply <code>globals.sql</code> (roles, tablespaces) first. Existing roles are kept.</span></label>
+            <span class="small text-secondary d-block">Apply <code>globals.sql</code> (roles, tablespaces) first. Existing roles are kept.
+              Refused for a drive copy 321Backup cannot verify.</span></label>
         </div>
         <div class="form-check form-switch mt-2">
           <input class="form-check-input" type="checkbox" id="r-hold">
           <label class="form-check-label" for="r-hold"><strong>Pause the 02:00 refresh (hold)</strong>
-            <span class="small text-secondary d-block">Writes the hold flag so tonight's refresh-test-db.sh run skips and does not
-              drop what you are restoring. Stays on until you release it here or on the dashboard.</span></label>
+            <span class="small text-secondary d-block">Once the night has been checked, writes the hold flag so the 02:00
+              refresh-test-db.sh run still makes its dumps but does not drop what you are restoring. Stays on until you
+              release it here or on the dashboard (or the restore fails before changing anything).</span></label>
         </div>
         {% if hold and not hold.script_patched %}
         <div class="alert alert-warning py-2 small mt-2 mb-0">
           <i class="bi bi-exclamation-triangle me-1"></i>
-          refresh-test-db.sh does not check the hold flag yet — the hold has <strong>no effect</strong> until the one-line
+          refresh-test-db.sh does not check the hold flag yet — the hold has <strong>no effect</strong> until the small
           patch in <code>docs/SCRIPT_PATCH.md</code> is applied.
         </div>
         {% endif %}

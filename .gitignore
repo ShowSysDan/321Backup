@@ -13,3 +13,6 @@ devdata/
 .vscode/
 .idea/
 *.swp
+
+# app state (production SQLite lives here)
+data/

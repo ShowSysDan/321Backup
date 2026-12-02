@@ -75,6 +75,18 @@ def create_app(config_name: str = "default") -> Flask:
         if exc is not None:
             db.session.rollback()
 
+    @app.context_processor
+    def _global_alerts():
+        # Shown on every page (base.html): early removals, identity problems, a
+        # stopped job runner... Never breaks a page.
+        try:
+            from app.services.alerts import current_alerts
+            return {"global_alerts": current_alerts(app)}
+        except Exception:
+            logger.exception("alerts failed")
+            db.session.rollback()
+            return {"global_alerts": []}
+
     from app.routes.guard import init_guard
     init_guard(app)
 
@@ -95,6 +107,8 @@ def create_app(config_name: str = "default") -> Flask:
         jobs.init_runner(app)
         from app.services.scheduler import init_scheduler
         init_scheduler(app)
+        from app.services import watchdog
+        watchdog.start(app)
         from app.services.events import event
         event("INFO", "APP_START", f"321Backup {__version__} started")
 
@@ -103,9 +117,11 @@ def create_app(config_name: str = "default") -> Flask:
 
 def _register_job_handlers() -> None:
     from app.services.jobs import register_handler
-    from app.services import drive_manager, restore, scrub, source, sync
+    from app.services import drive_manager, repair, restore, scrub, source, sync
 
     register_handler("sync.run_sync", sync.run_sync)
+    register_handler("repair.run_repair", repair.run_repair)
+    register_handler("repair.run_fsck", repair.run_fsck)
     register_handler("scrub.run_scrub", scrub.run_scrub)
     register_handler("restore.run_verify_restore", restore.run_verify_restore)
     register_handler("restore.run_restore", restore.run_restore)

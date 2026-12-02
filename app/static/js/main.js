@@ -205,9 +205,15 @@ window.B321 = (() => {
       sync: ['POST', `/api/drives/${driveId}/sync`, `Sync of ${name} queued`],
       scrub: ['POST', `/api/drives/${driveId}/scrub`, `File verification of ${name} queued`],
       eject: ['POST', `/api/drives/${driveId}/eject`, `${name} is safe to remove`],
+      fsck: ['POST', `/api/drives/${driveId}/fsck`, `Filesystem check of ${name} queued`],
     };
     const m = map[what];
     if (!m) return Promise.resolve(null);
+    if (what === 'fsck' && !window.confirm(`Check and repair the filesystem of ${name}?\n\n`
+      + 'This runs e2fsck -p on the unmounted drive: it only makes repairs that are safe to do '
+      + 'automatically. It can take several minutes; do not remove the drive until it has finished.')) {
+      return Promise.resolve(null);
+    }
     return action(btn, m[0], m[1], {}, m[2]);
   }
 

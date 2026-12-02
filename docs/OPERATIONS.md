@@ -10,9 +10,10 @@ The normal day needs no clicks:
 | Time (headset local) | What happens |
 |---|---|
 | 02:00 | `refresh-test-db.sh` dumps the databases to `/home/pgbackups/YYYY-MM-DD/` and rebuilds the test copies. |
-| 03:30 | **Daily sync.** The source catalog is checked, then every 321Backup SSD in the dock gets the new night(s). A **scrub** is queued for any drive that has not been re-checked for 30 days. |
+| 03:30 | **Daily sync.** The refresh log is checked (a failed or missing 02:00 run is reported), the source catalog is checked, then every 321Backup SSD in the dock gets the new night(s). A **scrub** is queued for any drive that has not been re-checked for 30 days. If 321Backup was not running at 03:30, the daily sync runs about 90 s after it starts. |
 | every 10 s | The dock is polled. A drive that is plugged in is synced after 30 s. |
 | every 5 min | Health is pushed to Uptime Kuma. |
+| every minute | A watchdog checks that the job runner and the scheduler are alive (and restarts them if not) and looks for jobs that seem hung. |
 | Sunday 23:00 | **Weekly verify restore** of the newest SSD copy, compared with the test databases. |
 
 Check the **dashboard** once a day. Look at the health line, the "Last 02:00 refresh"
@@ -31,20 +32,98 @@ Jobs run **one at a time**. A job queued behind a long copy waits; it is not stu
 3. Plug in the drive coming back from off-site. After 30 s it is synced
    automatically (`SYNC_ON_INSERT`), so it catches up on every night it missed that
    is still on headset, newest first.
-4. Pulling a drive in the middle of a copy is safe for the other nights. The
-   unfinished `*.partial` folder is deleted on the next sync, and the job is
-   marked failed.
+4. Pulling a drive that is **in use** is reported loudly: a red banner on every page,
+   an ERROR in syslog (`DRIVE_REMOVED_UNSAFELY`), Uptime Kuma DOWN, and the job fails
+   with "*Blue-1 was removed from the dock during the copy — <night> on Blue-1 is
+   incomplete. Put Blue-1 back in the dock to repair it*". The other nights on it are
+   not affected. Put the drive back: see [Drive removed too early](#drive-removed-too-early).
 
 New SSD: plug it in. It shows as **blank** in the dock panel; click **Initialize…**,
 give it a name (1–12 characters, written on its label too) and type the name again.
 An SSD that holds other data shows as **foreign**. To erase it you must also type its
 serial number (or its device path), so you cannot erase the wrong disk by accident.
 The initialize job checks again, just before it erases anything, that the device is
-still the one you confirmed (serial, size, filesystem). If you swapped disks while the
-job was waiting in the queue, it refuses and erases nothing.
+still the one you confirmed (serial, size, /dev path, filesystem). If you swapped
+disks while the job was waiting in the queue, it refuses and erases nothing. The
+privileged helper checks serial and size once more as root, refuses anything that is
+not a USB disk on the pinned dock, and, for a disk shown as blank, refuses if it finds
+any signature or data at either end (then confirm with the serial number).
+
+321Backup **never takes over a disk by itself**. Only drives it initialized (or that
+you adopted) are mounted, synced, checked or pruned, and only when both the
+filesystem UUID and the marker on the drive match what it recorded. Everything else
+is only listed:
+
+| Dock panel shows | Meaning | What to do |
+|---|---|---|
+| a drive name | A registered 321Backup drive. | Nothing. |
+| **Blank drive** | No filesystem, no partitions. | **Initialize…** to use it. |
+| **Foreign drive** | Holds other data. | Leave it, or **Initialize…** with its serial to erase it. |
+| **Unrecognized 321Backup drive** | `321B-*` label, but no readable marker (damaged, or a half-finished initialize). | **Initialize…** with its serial if it is expendable. |
+| **Unregistered 321Backup drive** | A valid 321Backup drive this installation does not know (another 321Backup install, or the app database was lost). | **Adopt…** (type the name twice) to use it with its nights, or erase it. A drive this installation initialized itself is re-registered automatically after a database loss (WARNING `DRIVE_ADOPTED`). |
+| **Identity conflict** | Carries the marker of a registered drive but is not the disk recorded for it (a copied marker, or that drive restored onto a new SSD). | If it really is that drive: **This is Blue-1…** and type the name; its nights are re-checked. Otherwise remove it. It can never be initialized from here. |
+| **Duplicate drive** | Two devices carry the same filesystem (a `dd` copy). Neither is used. | Remove one. |
+| **Not on the pinned dock** | The disk does not match the pin in `/etc/321backup/helper.conf`. | Nothing (it is ignored), or change the pin as root. |
 
 Retiring a drive: unplug it, then use **Forget** on its page. This removes only its
 records; the SSD itself is untouched.
+
+## Drive removed too early
+
+When a drive leaves the dock while it is mounted, or while a job is using or waiting
+for it, 321Backup records it on the drive (`removed too early` on the Drives page) and
+reports it until it is fixed. When the drive is plugged in again, a **repair** job runs
+before anything else uses it:
+
+1. If the drive was not cleanly unmounted, `e2fsck -p` checks its filesystem first
+   (only safe, automatic repairs).
+2. Unfinished `*.partial` copies are removed.
+3. A night the interrupted job was deleting (pruning) is deleted for good: half a
+   night is no backup. A verified copy that was only waiting to be renamed into place
+   is re-checked and kept.
+4. The nights the interrupted job was writing, and the newest night, are re-verified
+   in full. A damaged night is marked **corrupt** and kept.
+5. The sync that follows copies every corrupt or missing night again while headset
+   still has it. A bad copy is replaced only once its replacement has been verified.
+   A corrupt night is otherwise kept for inspection until it is the oldest night on the
+   drive and room is needed: a bad copy older than every good night is always deleted
+   before any good night is pruned.
+
+The banner and the Kuma problem go away when the repair has finished. If the repair
+job fails, its log says why: usually the filesystem needs a manual repair (below).
+
+The same repair runs after 321Backup itself stopped while it was using a drive
+(crash, `kill -9`, power cut): at start-up, drives left mounted are unmounted, jobs
+that were running are marked failed (`JOB_INTERRUPTED`), and every drive in the dock is
+treated as just plugged in.
+
+## Recovering a damaged drive
+
+**Check & repair filesystem** on a drive's page runs `e2fsck -p` on the unmounted
+drive. Use it when the drive was pulled while busy, will not mount, or a sync reports
+read errors. Exit 0 means clean; 1 or 2 means errors were fixed, and every night on
+the drive is then re-checked automatically. Anything worse means `e2fsck` wants a
+person: the drive page shows **The filesystem needs a manual repair**, Kuma is DOWN,
+and 321Backup does not use the drive until a check passes.
+
+Manual repair (as root on headset, with the drive in the dock and nothing using it):
+
+1. Find the drive's partition: `lsblk -o NAME,LABEL,SERIAL,SIZE,MOUNTPOINTS` (label
+   `321B-<name>`). Make sure it is not mounted (`findmnt /dev/sdX1` prints nothing).
+2. Look first, change nothing: `e2fsck -fn /dev/sdX1`.
+3. Repair: `e2fsck -fy /dev/sdX1`. Files `e2fsck` cannot place end up in
+   `lost+found`; 321Backup never uses them.
+4. Press **Check & repair filesystem** again. When it reports clean, the drive is used
+   again; its nights are re-verified and bad ones replaced from headset.
+5. If `e2fsck` cannot repair it, or the SSD keeps failing: copy off any night you
+   still need. Mount it read-only (`mkdir -p /mnt/rescue && mount -o ro,noload /dev/sdX1
+   /mnt/rescue`), copy the night folders from `/mnt/rescue/321backup/nights/`, check
+   each copy with `sha256sum -c SHA256SUMS` inside the folder, then `umount /mnt/rescue`.
+   Then retire the drive (**Forget**) or erase it with **Initialize…** (serial
+   confirmation) and let the next sync fill it.
+
+Never run `e2fsck` on a mounted filesystem, and never run `mkfs` by hand on a drive in
+the dock: use **Initialize…**, which checks that it is the disk you meant.
 
 ## What each status means
 
@@ -79,7 +158,7 @@ again.
 
 | Status | Meaning |
 |---|---|
-| ok | Copied and verified (the *verified* time shows the last check; empty means adopted from a drive's manifest and not yet re-checked on this system). |
+| ok | Copied and verified (the *verified* time shows the last check; empty means adopted from a drive's manifest and not yet re-checked on this system). The row also records the *origin*: **copied** by this installation (always restorable), or **adopted** from the drive (restorable without confirmation only while headset's checksums for that night match). A scrub never changes the origin. |
 | corrupt | A scrub (or the restore check) found a file that does not match its checksum, or a dump that does not read. The copy is **kept** for inspection. The next sync replaces it if headset still has that night. |
 | missing | The drive was re-initialized; the record is kept for history. |
 
@@ -97,7 +176,18 @@ can explain, or a comparison the 02:00 refresh overlapped (marked *inconclusive*
 *failed* = the restore reported errors, or tables are missing or empty.
 
 **Hold**: the dashboard shows a banner while the 02:00 refresh is held for a
-recovery. Release it when the recovery is finished, or every night stays stale.
+recovery. With the current script patch, nights are still dumped and copied while
+held; only the test databases are not refreshed. Release it when the recovery is
+finished. A restore that fails before it changed anything releases the hold it set.
+
+**Restores that ask for a second confirmation.** Restoring a headset night that is
+**invalid** or still running asks you to type the night's date; restoring a drive copy
+321Backup cannot vouch for (adopted, and headset has no matching checksums) asks for the
+drive's name. Replace restores never drop the live database first: it is kept as
+`<db>_321old` until the restore succeeded and is put back on failure. If a job reports
+`RESTORE_ROLLBACK_FAILED`, rename it back by hand:
+`psql -d postgres -c 'ALTER DATABASE "<db>_321old" RENAME TO "<db>"'` (after dropping a
+half-restored `<db>`).
 
 ## Uptime Kuma
 
@@ -107,49 +197,118 @@ reason(s). The most common ones, and what clears them:
 | Message | Clears when |
 |---|---|
 | `newest source night … refresh failed` / `invalid` | The next 02:00 run succeeds (see `/var/log/pg-refresh.log`). |
-| `last daily sync failed (Blue-1)` | That drive syncs fine again: plug it back in, or press **Sync**. |
+| `today's 02:00 refresh did not run` / `failed` / `started but never finished` | Today's refresh log shows a clean run (checked from 03:15; not reported while the refresh is held on purpose). |
+| `last daily sync failed (Blue-1)` / `last sync failed (Blue-1)` | That drive syncs fine again: plug it back in, or press **Sync**. Insert and manual syncs count too. |
+| `Blue-1 removed too early` | Blue-1 is back in the dock and its repair job has finished. |
+| `Blue-1 filesystem needs repair` | **Check & repair filesystem** reports clean (see [Recovering a damaged drive](#recovering-a-damaged-drive)). |
+| `two copies of Blue-1 in the dock` / `identity conflict on …` | The copy is removed, or the conflict is confirmed on the dashboard. |
+| `job #N running for over 6 h` | The job ends (cancel it on its page, or restart 321backup). `JOB_STUCK_HOURS` sets the limit. |
+| `job runner error` / `scheduler problem` | The watchdog restarted it, or after `sudo systemctl restart 321backup`. |
+| `daily sync has not run since …` | The next daily sync runs (it also runs shortly after a restart if 03:30 was missed). |
+| `refresh hold set for N h` | The hold is released on the dashboard. |
+| `hold flag path not in the refresh script` | `HOLD_FLAG_PATH` in `.env` and `HOLD=` in the patched script name the same file (docs/SCRIPT_PATCH.md). |
 | `corrupt copy: Blue-1 2026-11-30` | A sync replaces the copy (while headset still has the night), or 7 days after it was found if it cannot be replaced. |
 | `last scrub failed (Blue-1)` | A later sync or scrub of that drive succeeds. |
-| `last verify restore failed` | The next verify restore passes (run one from the **Verify** page). |
+| `last verify restore failed` | The next verify restore passes (run one from the **Verify** page). A table restored empty while the test copy has rows, or a dump without table data, fails it. |
 | `no drive received a night for N h` | An SSD is docked and synced. |
 
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| Every night shows log **unknown** and nothing is copied | backup321 cannot read `/var/log/pg-refresh.log` (or the path is wrong) | `sudo setfacl -m u:backup321:r /var/log/pg-refresh.log`; check **Settings → Refresh log**; re-run `sudo ./install.sh` to re-check. If logrotate re-creates the file, add the ACL there too (or use `create 0644`). |
-| No nights at all on the Nights page | backup321 cannot read `/home/pgbackups`, or `SOURCE_ROOT` is wrong | `sudo setfacl -R -m u:backup321:rX /home/pgbackups && sudo setfacl -R -d -m u:backup321:rX /home/pgbackups` |
+| Every night shows log **unknown** and nothing is copied | The service user cannot read `/var/log/pg-refresh.log` (or `REFRESH_LOG` in `.env` is wrong) | Re-run `sudo ./install.sh` in the app folder: it checks and grants read access (`setfacl -m u:<user>:r`). If logrotate re-creates the file, the ACL can be lost: use `create 0644` there, or re-run install.sh. |
+| No nights at all on the Nights page | The service user cannot read `/home/pgbackups`, or `SOURCE_ROOT` is wrong | Re-run `sudo ./install.sh`, or by hand: `sudo setfacl -R -m u:<user>:rX /home/pgbackups && sudo setfacl -R -d -m u:<user>:rX /home/pgbackups` |
 | A night is **invalid**: `SHA256SUMS: extra: …` | The refresh script wrote a file after its checksum step, or hashes only some files | Make the checksum step hash every file and run last (docs/SCRIPT_PATCH.md §2). |
 | A night is **invalid**: `pg_restore -l failed` / `unreadable` | The dump is truncated (disk full during `pg_dump`, killed job) | Check the refresh log and free space on headset. That night cannot be copied; the next good night will be. |
 | Sync fails: `newest night … does not fit` | The SSD is too small for one night plus the 10% reserve | Use a bigger SSD, or lower **Free-space reserve** carefully. |
 | Sync log: `pruning is paused …` | An earlier copy to this drive failed verification | Check the drive, cable and dock bay (move it to another bay), then run **Sync** by hand. |
 | Sync fails: `could not remount … the copy is discarded` | Something keeps the drive's filesystem busy (a shell `cd`'d into `/mnt/321backup/…`, an indexer) | `sudo fuser -vm /mnt/321backup/*` to find it, close it, run **Sync** again. |
 | Sync waits, then fails: `still being read by the backup explorer` | A long CSV export from that drive was still streaming | Let the export finish (or close its tab), then sync again. |
-| Drive shows **unrecognized** | A `321B-*` filesystem without a readable marker (another 321Backup install, or a damaged marker) | Its data cannot be identified. If it is expendable: **Initialize…** with the serial confirmation. |
-| A drive appears twice / **DRIVE_DUPLICATE** event | A byte-for-byte clone of a docked drive | Remove the clone, or re-initialize it. |
-| Mount errors / `sudo: a password is required` | Helper or sudoers not installed, or the unit has `NoNewPrivileges` | Re-run `sudo ./install.sh`; do not add sandboxing options to the unit. |
+| Drive shows **unrecognized** | A `321B-*` filesystem without a readable marker (a damaged marker or an interrupted initialize) | There is no repair button for it (only registered drives have one). If it may hold nights you need, check it by hand ([Recovering a damaged drive](#recovering-a-damaged-drive), steps 1 to 3, and step 5 to copy nights off). Only if it is expendable: **Initialize…** with the serial confirmation. |
+| A registered drive fails every sync with `marker missing or unreadable` | Its marker file was damaged | Run **Check & repair filesystem**. If the marker is still unreadable, copy off the nights you need (step 5 below), then **Forget** the drive and initialize it again. |
+| Drive shows **unregistered** / `DRIVE_ADOPTABLE` | A drive from another 321Backup install, or this app's database was replaced | **Adopt…** it if you want its nights kept and used, or erase it. |
+| **DRIVE_DUPLICATE** / **duplicate** in the dock | A byte-for-byte clone of a docked drive | Remove the clone, or re-initialize it once the original is out of the dock. |
+| **DRIVE_IDENTITY_CONFLICT** | A device carries a registered drive's marker but another filesystem or serial | Remove it; or, if it is that drive restored onto a new SSD, confirm it on the dashboard. |
+| A disk is ignored: **not on the pinned dock** | The pin in `/etc/321backup/helper.conf` does not match it (moved the dock to another USB port?) | Fix the pin as root (`ls -l /dev/disk/by-path`), then `sudo systemctl restart 321backup`. |
+| A setting cannot be saved: *can only be changed in …/.env* | Paths, programs, drive filters and alert destinations are not editable over the web | Edit `.env` in the app folder (e.g. `~/321Backup/.env`), then `sudo systemctl restart 321backup`. |
+| Banner: *settings moved to .env* | An older version stored those settings in the database | Copy the values into `.env`, restart. |
+| Mount errors / `sudo: a password is required` | Helper or sudoers not installed (or installed for another user), or the unit has `NoNewPrivileges` | Re-run `sudo ./install.sh` from the app folder as the service user; do not add sandboxing options to the unit. |
+| Verify / restore fails: `Peer authentication failed` or `role … does not exist` for the service user | `LOCAL_PG_USER` in `.env` is not the service user's name, or the role is missing | Set `LOCAL_PG_USER=<user>` in `.env`, re-run `sudo ./install.sh` (it creates the role), restart. |
 | Weekly verify **skipped**: `no SSD in the dock` | No SSD was docked on Sunday at 23:00 | Dock a synced SSD and press **Run verify restore now** on the Verify page. |
 | Weekly verify **skipped**: `newest night … h old` | The docked SSD has not received last night's dump | Sync it first, then run the verify. |
 | Verify / replace restore refused near 02:00 | Restores never overlap the 02:00 refresh (01:45 until its `=== refresh done`) | Wait until the refresh is done, or use *suffix* mode. |
 | Verify **failed**: `role … does not exist` | `globals.sql` was not applied and a role is missing locally | The verify applies globals when needed; check the log for the first error. |
 | Restore fails: `LOCAL_PG_HOST … is not local` | The setting points at another server | Restores only ever go to the local cluster: empty (socket), a socket folder, or localhost. |
-| Hold cannot be set or released: `does not look like a hold flag` | `HOLD_FLAG_PATH` points at an existing file that is not a hold flag | Point the setting back at `/var/lib/321backup/hold-refresh`. 321Backup never overwrites or deletes other files. |
-| Pages return `Untrusted Host header` | The browser uses a name or IP address that is not in `TRUSTED_HOSTS` | Add it to `TRUSTED_HOSTS` in `/opt/321Backup/.env`, then `sudo systemctl restart 321backup`. |
-| Kuma never changes | Wrong push URL, or Kuma unreachable from headset | **Settings → Uptime Kuma → Test** shows the exact error. |
-| Nothing in syslog | Wrong host, port or protocol, or a firewall | **Settings → Syslog → Test**; try `rfc3164` if the lines arrive garbled. |
-| Jobs stuck in **queued** after a restart | Not possible: jobs left over from a previous run are marked *failed (interrupted by an app restart)* at start-up | Start them again. A cut-off copy is cleaned up by the next sync. |
+| Hold cannot be set or released: `does not look like a hold flag` | `HOLD_FLAG_PATH` (in `.env`) points at an existing file that is not a hold flag | Point it back at `/var/lib/321backup/hold-refresh`. 321Backup never overwrites or deletes other files. |
+| Pages return `Untrusted Host header` | The browser uses a name or IP address that is not in `TRUSTED_HOSTS` | Add it to `TRUSTED_HOSTS` in `.env`, then `sudo systemctl restart 321backup`. |
+| Service keeps restarting, then `start request repeated too quickly` | A start-up error (bad `.env` line, `data/` not writable, missing `SECRET_KEY`) | `journalctl -u 321backup -n 200`, fix it, then `sudo systemctl reset-failed 321backup && sudo systemctl start 321backup`. |
+| Kuma never changes | Wrong push URL (`KUMA_PUSH_URL` in `.env`), or Kuma unreachable from headset | **Settings → Uptime Kuma → Test** shows the HTTP status or connection error. |
+| Nothing in syslog | Wrong host, port or protocol, or a firewall | **Settings → Syslog → Test**; try `rfc3164` if the lines arrive garbled. While the server cannot be reached the banner says *syslog unreachable*; lines are queued (up to 2000) and then dropped, never blocking a job. |
+| Banner *invalid settings in .env* | A `.env` value with a comment on the same line (systemd keeps it as part of the value) | Put the comment on its own line, restart. |
+| Banner *full-read verify is off* | `FULL_READ_VERIFY=false` in `.env` | Remove it (or set `true`) unless you are testing, restart. |
+| Every night **unknown** after a log rotation | logrotate re-created `/var/log/pg-refresh.log` without the ACL | Re-run `sudo ./install.sh`; it prints the line to add to the logrotate rule (`create 0644 root root` or a `postrotate` `setfacl`). |
+| Jobs stuck in **queued** after a restart | Not possible: jobs left over from a previous run are marked failed at start-up (`JOB_INTERRUPTED`) | Drives in the dock are repaired and synced automatically; start other jobs again. |
+| `HOLD_LEFT_SET` / `HOLD_STILL_SET` at start-up | The 02:00 refresh hold is still set (a restore that set it was interrupted) | Finish the recovery, then **Release hold** on the dashboard. It is never released automatically. |
 
 ## Service management
 
+321Backup runs as the user who installed it, from the git checkout in that user's home
+(below `~/321Backup`), as the systemd service `321backup`.
+
 ```bash
-sudo systemctl status 321backup
-sudo journalctl -u 321backup -f                 # app log
-journalctl -t 321backup-helper                  # privileged mount/umount/init actions
-sudo systemctl restart 321backup                # after editing .env
-cd /opt/321Backup && sudo git pull && sudo ./install.sh   # update
+systemctl status 321backup
+journalctl -u 321backup -f                      # app log
+journalctl -t 321backup-helper                  # privileged probe/mount/umount/fsck/init actions
+sudo systemctl restart 321backup                # after editing .env or /etc/321backup/helper.conf
 ```
 
-The app database is `/var/lib/321backup/321backup.db` (SQLite). Back it up with
-`sqlite3 /var/lib/321backup/321backup.db ".backup /somewhere/321backup.db"`. It holds
-settings and history only. Losing it loses no backups: every SSD carries its own
-manifests, and is adopted again when it is plugged in.
+| What | Where |
+|---|---|
+| Code, venv, configuration | `~/321Backup/`, `~/321Backup/venv/`, `~/321Backup/.env` (mode 0600) |
+| App database | `~/321Backup/data/321backup.db` (unless `DATABASE_URL` is set) |
+| Hold flag | `/var/lib/321backup/hold-refresh` (folder owned by the service user) |
+| Drive mounts | `/mnt/321backup/<filesystem uuid>` (root-owned; only while a job uses the drive) |
+| Helper, dock pin, install id | `/usr/local/sbin/321backup-helper`, `/etc/321backup/helper.conf`, `/etc/321backup/install-id` |
+| sudoers rule, unit | `/etc/sudoers.d/321backup`, `/etc/systemd/system/321backup.service` |
+
+### Install, upgrade, uninstall
+
+```bash
+git clone <repo-url> ~/321Backup && cd ~/321Backup && sudo ./install.sh   # install
+cd ~/321Backup && git pull && sudo ./install.sh                           # upgrade
+cd ~/321Backup && sudo ./install.sh --uninstall                           # remove
+```
+
+`install.sh` is safe to run again: it re-installs the requirements, helper, sudoers rule
+and unit, re-checks read access to the dumps and the refresh log, never overwrites
+`.env`, and restarts the service. It refuses while a 321Backup job is running or queued
+(a restart would cut a restore in half; wait, or add `--force`), refuses `install.sh` or
+`deploy/` files that differ from the git checkout or that others can write, and shows
+the difference and asks before it replaces the installed helper or sudoers rule (`--yes`
+answers yes when there is no terminal). It also warns when a logrotate rule would
+re-create `/var/log/pg-refresh.log` without the read ACL, and prints what to add. `--uninstall` stops the service, unmounts
+any drive still mounted and removes the unit, helper and sudoers rule; it keeps the app
+folder, `.env`, the database, `/etc/321backup`, the PostgreSQL role and every SSD. See
+the [README](../README.md#install) for each step and for moving from an older
+`/opt/321Backup` install.
+
+### App database
+
+It holds settings and history only. Back it up with
+`sqlite3 ~/321Backup/data/321backup.db ".backup /somewhere/321backup.db"` (or copy it
+while the service is stopped). Losing it loses no backups: every SSD carries its own
+manifests, and a drive this installation initialized is registered again when it is
+plugged in (its marker carries `/etc/321backup/install-id`; keep that file). Drives
+from another installation must be adopted on the dashboard.
+
+After such a loss the nights on the SSDs are *adopted* (found on the drive, not copied
+by this database). A night headset still has is checked against headset's checksums and
+restores normally. A night headset no longer has cannot be checked against anything,
+so restoring it asks you to type the drive's name, and its `globals.sql` is not applied
+(create missing roles by hand). This is deliberate: an SSD that was out of the building
+could carry a forged night.
+
+Housekeeping: events beyond the newest 5000 and log lines of jobs that finished more
+than 180 days ago are deleted daily at 04:10. Job rows themselves are kept. Rows of
+source nights whose folder is gone are kept too (one small row per day), because their
+checksums are what drive copies of those nights are checked against.

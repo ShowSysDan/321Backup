@@ -1,38 +1,56 @@
 #!/bin/bash
-# install.sh — install or update 321Backup on headset (Ubuntu). Idempotent: run it
-# again after every `git pull`.
+# install.sh — install, upgrade or remove 321Backup on headset (Ubuntu).
 #
-#   sudo ./install.sh            install / update and (re)start the service
-#   sudo ./install.sh --no-start install / update but leave the service stopped
+#   cd ~/321Backup && sudo ./install.sh            install / upgrade, then (re)start the service
+#   sudo ./install.sh --no-start                   install / upgrade, leave the service stopped
+#   sudo ./install.sh --user NAME                  run the service as NAME instead of you
+#   sudo ./install.sh --uninstall                  remove the service, helper and sudoers rule
+#                                                  (keeps the app folder, data, .env and drives)
+#   sudo ./install.sh --force                      install even while a job runs, or with
+#                                                  uncommitted changes to install.sh / deploy/
+#   sudo ./install.sh --yes                        do not ask before installing a changed
+#                                                  helper or sudoers rule (non-interactive)
 #
-# What it does (each step is skipped when already done):
+# 321Backup runs from this folder (the git checkout in your home, e.g. /home/you/321Backup)
+# as the user who ran `sudo` (no separate system user). Running it again is the upgrade:
+# every step is skipped or repeated safely. What it does:
+#   0. refuses while a 321Backup job is running or queued (a restart would kill it), and
+#      refuses root-run files (install.sh, deploy/) that others can write or that differ
+#      from the git checkout; a changed helper or sudoers rule is shown and confirmed
 #   1. checks the tools 321Backup needs (python3-venv, sudo, lsblk, mkfs.ext4, sgdisk/parted …)
-#   2. creates the system user backup321 and the folders /var/lib/321backup, /mnt/321backup
-#   3. creates the venv in this folder and installs requirements.txt
-#   4. creates .env (random SECRET_KEY, TRUSTED_HOSTS from this machine's names) if missing
-#   5. installs deploy/321backup-helper as /usr/local/sbin/321backup-helper (root:root 0755)
-#   6. installs deploy/sudoers.321backup as /etc/sudoers.d/321backup after `visudo -cf`
-#   7. creates the PostgreSQL role backup321 (SUPERUSER, peer auth) if it is missing
-#   8. checks that backup321 can read SOURCE_ROOT and REFRESH_LOG
-#   9. writes /etc/systemd/system/321backup.service from deploy/321backup.service
-#      (gunicorn --workers 1 --threads 8 --timeout 300 on 0.0.0.0:5321), enables and starts it
-#
-# The app folder (this folder) must stay readable by backup321, e.g. /opt/321Backup.
+#   2. creates data/ (SQLite app database) here, /var/lib/321backup (hold flag) owned by the
+#      run user, and /mnt/321backup (drive mounts, root-owned)
+#   3. creates venv/ here as the run user and installs requirements.txt
+#   4. creates .env (random SECRET_KEY, LOCAL_PG_USER, TRUSTED_HOSTS) if missing; never
+#      overwrites an existing one, only appends SECRET_KEY / LOCAL_PG_USER when they are missing
+#   5. installs deploy/321backup-helper as /usr/local/sbin/321backup-helper (root:root 0755),
+#      /etc/321backup/helper.conf (dock pin, empty at first) and /etc/321backup/install-id
+#   6. installs the sudoers rule /etc/sudoers.d/321backup (run user → helper only) after visudo -cf
+#   7. creates the PostgreSQL role named after the run user (SUPERUSER, peer auth) if missing
+#   8. checks the run user can read SOURCE_ROOT and REFRESH_LOG, and grants it with ACLs if not;
+#      warns when a logrotate rule would re-create the log without that ACL
+#   9. writes /etc/systemd/system/321backup.service from deploy/321backup.service, enables
+#      and (re)starts it, and prints the address of the web page
 set -euo pipefail
 export LC_ALL=C
 
-readonly SVC_USER=backup321
+readonly SERVICE=321backup
+readonly PORT=5321
 readonly STATE_DIR=/var/lib/321backup
 readonly MOUNT_ROOT=/mnt/321backup
+readonly ETC_DIR=/etc/321backup
 readonly HELPER_DST=/usr/local/sbin/321backup-helper
 readonly SUDOERS_DST=/etc/sudoers.d/321backup
 readonly UNIT_DST=/etc/systemd/system/321backup.service
-readonly SERVICE=321backup
-readonly PORT=5321
+readonly OLD_DB=/var/lib/321backup/321backup.db     # default app database before 0.2.0
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly APP_DIR
 START=1
+UNINSTALL=0
+FORCE=0
+ASSUME_YES=0
+RUN_USER=${SUDO_USER:-}
 
 if [[ -t 1 ]]; then
     C_OK=$'\e[32m'; C_WARN=$'\e[33m'; C_ERR=$'\e[31m'; C_STEP=$'\e[1;36m'; C_OFF=$'\e[0m'
@@ -47,35 +65,192 @@ warn() { echo "  ${C_WARN}WARN${C_OFF} $*"; WARNINGS+=("$*"); }
 die()  { echo "  ${C_ERR}FAIL${C_OFF} $*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '4,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
-for arg in "$@"; do
-    case "$arg" in
-        --no-start) START=0 ;;
-        -h|--help)  usage 0 ;;
-        *)          echo "unknown option: $arg" >&2; usage 1 ;;
+while (($#)); do
+    case "$1" in
+        --no-start)  START=0 ;;
+        --uninstall) UNINSTALL=1 ;;
+        --force)     FORCE=1 ;;
+        --yes|-y)    ASSUME_YES=1 ;;
+        --user)      [[ $# -ge 2 ]] || usage 1; RUN_USER=$2; shift ;;
+        --user=*)    RUN_USER=${1#--user=} ;;
+        -h|--help)   usage 0 ;;
+        *)           echo "unknown option: $1" >&2; usage 1 ;;
     esac
+    shift
 done
 
-[[ $EUID -eq 0 ]] || die "run as root: sudo $0"
-[[ "$APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "install folder '$APP_DIR' must be a plain path (no spaces)"
-[[ -f "$APP_DIR/run.py" && -f "$APP_DIR/requirements.txt" ]] || die "$APP_DIR does not look like 321Backup"
+[[ $EUID -eq 0 ]] || die "run it with sudo: sudo $0"
 
-# Value of KEY from .env (last assignment wins), without quotes; empty if unset.
+# ── --uninstall ──────────────────────────────────────────────────────────
+if ((UNINSTALL)); then
+    step "Removing the 321Backup service"
+    if [[ -f "$UNIT_DST" ]]; then
+        systemctl disable --now "$SERVICE" >/dev/null 2>&1 || true
+        rm -f "$UNIT_DST"
+        systemctl daemon-reload
+        ok "stopped and removed $UNIT_DST"
+    else
+        ok "no $UNIT_DST"
+    fi
+    # The app unmounts drives when a job ends; unmount anything still left so the
+    # drives can be pulled safely.
+    while read -r target; do
+        [[ "$target" == "$MOUNT_ROOT"/* ]] || continue
+        sync -f "$target" 2>/dev/null || sync
+        if umount "$target" 2>/dev/null; then
+            rmdir "$target" 2>/dev/null || true
+            ok "unmounted $target"
+        else
+            warn "could not unmount $target (busy?); unmount it before pulling that drive"
+        fi
+    done < <(findmnt -rn -o TARGET 2>/dev/null || true)
+    rm -f "$SUDOERS_DST" && ok "removed $SUDOERS_DST"
+    rm -f "$HELPER_DST" && ok "removed $HELPER_DST"
+    if [[ -e "$STATE_DIR/hold-refresh" ]]; then
+        warn "the 02:00 refresh hold is still SET ($STATE_DIR/hold-refresh): the patched refresh-test-db.sh skips every night until you delete that file"
+    fi
+    step "Left in place (remove by hand if you really want them gone)"
+    info "$APP_DIR (code, venv/, .env, data/321backup.db = settings and history)"
+    info "$STATE_DIR (hold flag), $MOUNT_ROOT (empty mount folder)"
+    info "$ETC_DIR (dock pin and install-id: keep install-id if you may reinstall,"
+    info "  so drives initialized here are recognized again)"
+    info "the PostgreSQL role, the read ACLs on the dump folder and refresh log,"
+    info "  and every backup on the SSDs"
+    info "To undo the refresh-script patch, see $APP_DIR/docs/SCRIPT_PATCH.md"
+    if ((${#WARNINGS[@]})); then
+        echo; echo "${C_WARN}${#WARNINGS[@]} warning(s):${C_OFF}"
+        for w in "${WARNINGS[@]}"; do echo "  - $w"; done
+    fi
+    exit 0
+fi
+
+# ── who runs it, and where ───────────────────────────────────────────────
+[[ -n "$RUN_USER" && "$RUN_USER" != root ]] \
+    || die "run it with sudo from your own account (sudo ./install.sh), or name the user: sudo ./install.sh --user NAME. The service does not run as root."
+[[ "$RUN_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] || die "user name '$RUN_USER' is not a plain Linux user name"
+id -u "$RUN_USER" >/dev/null 2>&1 || die "user '$RUN_USER' does not exist"
+[[ "$(id -u "$RUN_USER")" != 0 ]] || die "the service must not run as a uid 0 account"
+RUN_GROUP=$(id -gn "$RUN_USER")
+RUN_HOME=$(getent passwd "$RUN_USER" | cut -d: -f6)
+readonly RUN_USER RUN_GROUP RUN_HOME
+
+[[ "$APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "app folder '$APP_DIR' must be a plain path (no spaces or special characters)"
+[[ -f "$APP_DIR/run.py" && -f "$APP_DIR/requirements.txt" && -f "$APP_DIR/deploy/321backup-helper" ]] \
+    || die "$APP_DIR does not look like 321Backup"
+[[ "$(stat -c %U "$APP_DIR")" == "$RUN_USER" ]] \
+    || die "$APP_DIR is owned by $(stat -c %U "$APP_DIR"), not $RUN_USER. Clone 321Backup as $RUN_USER (git clone … ~/321Backup) and run sudo ./install.sh from there."
+[[ "$APP_DIR" == "$RUN_HOME"/* ]] || info "note: $APP_DIR is not inside $RUN_HOME (that is fine, but unusual)"
+
+# Run a command as the run user, with its own HOME, from a neutral folder.
+as_user() { (cd / && runuser -u "$RUN_USER" -- env HOME="$RUN_HOME" "$@"); }
+
+# Value of KEY from .env (last assignment wins), without quotes or a trailing " # comment";
+# empty if unset. (systemd itself keeps such a comment as part of the value: the app then
+# refuses the setting and shows a banner, and the check below warns about it.)
 env_get() {
     [[ -f "$APP_DIR/.env" ]] || return 0
     sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*//p" "$APP_DIR/.env" | tail -n 1 \
-        | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
+        | sed -e 's/[[:space:]][[:space:]]*#.*$//' -e 's/[[:space:]]*$//' \
+              -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/"
 }
 
-as_svc() { runuser -u "$SVC_USER" -- "$@"; }
+echo "321Backup: app folder $APP_DIR, service user $RUN_USER (group $RUN_GROUP)"
+
+# ── 0. safety checks before changing anything ───────────────────────────
+step "Safety checks"
+# a) A restart kills a running job (a recovery restore half done, a sync mid-copy).
+app_db() {
+    local url
+    url=$(env_get DATABASE_URL)
+    if [[ "$url" == sqlite:///* ]]; then echo "${url#sqlite:///}"; return; fi
+    [[ -f "$APP_DIR/data/321backup.db" ]] && { echo "$APP_DIR/data/321backup.db"; return; }
+    [[ -f "$OLD_DB" ]] && echo "$OLD_DB"
+}
+db_path=$(app_db || true)
+if [[ -n "$db_path" && -f "$db_path" ]] && systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+    busy=$(python3 - "$db_path" <<'PY' 2>/dev/null || true
+import sqlite3, sys
+try:
+    c = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True, timeout=5)
+    rows = c.execute("SELECT id, kind, status FROM jobs WHERE status IN ('running', 'queued') ORDER BY id").fetchall()
+    print(", ".join(f"#{i} {k} ({s})" for i, k, s in rows))
+except Exception:
+    pass
+PY
+)
+    if [[ -n "$busy" ]]; then
+        if ((FORCE)); then
+            warn "jobs still running or queued: $busy. --force given: they are interrupted by the restart"
+        else
+            die "321Backup is busy: $busy. Restarting now would interrupt it (a restore would be left half done). Wait until it finishes (dashboard, Jobs page), or run again with --force."
+        fi
+    else
+        ok "no job is running or queued"
+    fi
+else
+    ok "service not running (or no app database yet): no job to interrupt"
+fi
+
+# b) install.sh and deploy/ are installed as ROOT (helper, sudoers rule, unit), but they
+# live in a folder the service user (and so the login-less web app) can write. Refuse
+# copies others can write, and anything that differs from the git checkout.
+root_files=("$APP_DIR/install.sh" "$APP_DIR/deploy/321backup-helper" "$APP_DIR/deploy/sudoers.321backup" "$APP_DIR/deploy/321backup.service")
+for f in "${root_files[@]}" "$APP_DIR/deploy" "$APP_DIR"; do
+    [[ -e "$f" ]] || die "$f is missing"
+    [[ ! -L "$f" ]] || die "$f is a symbolic link; refusing to install it as root"
+    perm=$(stat -c '%a' "$f")
+    if (( (8#$perm & 8#022) != 0 )); then
+        die "$f is writable by group or others (mode $perm). Fix: chmod go-w '$f', then run again."
+    fi
+done
+ok "install.sh and deploy/ are writable only by their owner"
+if command -v git >/dev/null 2>&1 && [[ -d "$APP_DIR/.git" ]]; then
+    if changed=$(as_user git -C "$APP_DIR" status --porcelain -- install.sh deploy/ 2>/dev/null); then
+        if [[ -n "$changed" ]]; then
+            if ((FORCE)); then
+                warn "uncommitted changes to files installed as root (--force given):"$'\n'"$changed"
+            else
+                echo "$changed" | sed 's/^/       /'
+                die "install.sh or deploy/ differ from the git checkout (above). These files run or are installed as root: check them (git -C $APP_DIR diff -- install.sh deploy/), then commit or 'git checkout -- install.sh deploy/', or run again with --force."
+            fi
+        else
+            ok "install.sh and deploy/ match the git checkout ($(as_user git -C "$APP_DIR" log -1 --format='%h %cs' 2>/dev/null || echo '?'))"
+        fi
+    else
+        warn "could not ask git whether install.sh / deploy/ were changed; check them yourself"
+    fi
+else
+    warn "not a git checkout: cannot check install.sh / deploy/ against it"
+fi
+
+# Ask before replacing root-run code with something different (shows the change).
+confirm_change() {    # confirm_change <installed file> <new file> <what>
+    local cur=$1 new=$2 what=$3
+    [[ -f "$cur" ]] || return 0
+    cmp -s "$cur" "$new" && return 0
+    echo "       The $what changes (installed as root):"
+    diff -u "$cur" "$new" | sed 's/^/       /' | head -n 200 || true
+    if ((ASSUME_YES)); then
+        info "--yes given: installing it"
+        return 0
+    fi
+    if [[ -t 0 ]]; then
+        local answer
+        read -r -p "       Install this new $what? [y/N] " answer
+        [[ "$answer" == [yY]* ]] && return 0
+        die "not installed: the $what was not confirmed"
+    fi
+    die "the $what changes and there is no terminal to confirm it; read the diff above and run again with --yes"
+}
 
 # ── 1. tools ─────────────────────────────────────────────────────────────
 step "Checking required tools"
 missing=()
-for t in python3 sudo visudo lsblk wipefs mkfs.ext4 flock logger mountpoint runuser udevadm; do
+for t in python3 sudo visudo lsblk wipefs mkfs.ext4 e2fsck debugfs blkid findmnt flock logger mountpoint runuser udevadm cmp getent; do
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
 done
 ((${#missing[@]} == 0)) || die "missing: ${missing[*]} (apt install python3 python3-venv sudo util-linux e2fsprogs udev)"
@@ -87,142 +262,261 @@ fi
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' \
     || die "python3 must be 3.10 or newer (found $(python3 -V 2>&1))"
 python3 -c 'import venv, ensurepip' 2>/dev/null || die "python3 venv support missing (apt install python3-venv)"
+command -v setfacl >/dev/null 2>&1 || info "setfacl not found (apt install acl); read access is then only checked, not granted"
 ok "tools present"
 
-# ── 2. user and folders ──────────────────────────────────────────────────
-step "Service user and folders"
-if id -u "$SVC_USER" >/dev/null 2>&1; then
-    ok "user $SVC_USER exists"
-else
-    useradd --system --user-group --home-dir "$STATE_DIR" --no-create-home \
-            --shell /usr/sbin/nologin --comment "321Backup service" "$SVC_USER"
-    ok "created system user $SVC_USER"
+# ── 2. folders ───────────────────────────────────────────────────────────
+step "Folders"
+install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0750 "$APP_DIR/data"
+ok "$APP_DIR/data (app database)"
+# The hold flag lives outside the home folder so the 02:00 refresh script (root) finds it
+# at a fixed path. 0755: the flag must stay readable by root and postgres.
+if [[ -d "$STATE_DIR" && "$(stat -c %U "$STATE_DIR")" != "$RUN_USER" ]]; then
+    # Upgrade from an install that ran as another user (backup321): stop it first, so it
+    # does not lose write access to its own files while it is still running.
+    if systemctl is-active --quiet "$SERVICE" 2>/dev/null; then
+        systemctl stop "$SERVICE" && info "stopped the running $SERVICE (it ran as $(stat -c %U "$STATE_DIR"))"
+    fi
+    chown -R "$RUN_USER:$RUN_GROUP" "$STATE_DIR"
+    info "$STATE_DIR was owned by another user; now owned by $RUN_USER"
 fi
-install -d -o "$SVC_USER" -g "$SVC_USER" -m 0750 "$STATE_DIR"
+install -d -o "$RUN_USER" -g "$RUN_GROUP" -m 0755 "$STATE_DIR"
+ok "$STATE_DIR (02:00 refresh hold flag)"
 install -d -o root -g root -m 0755 "$MOUNT_ROOT"
-ok "$STATE_DIR (app database, hold flag) and $MOUNT_ROOT (drive mounts)"
-as_svc test -r "$APP_DIR/run.py" -a -x "$APP_DIR" \
-    || die "$SVC_USER cannot read $APP_DIR; install 321Backup somewhere like /opt/321Backup"
+mnt_stat=$(stat -c '%u %a' "$MOUNT_ROOT")
+[[ "$mnt_stat" == "0 755" ]] || { chown root:root "$MOUNT_ROOT"; chmod 0755 "$MOUNT_ROOT"; warn "$MOUNT_ROOT reset to root:root 0755"; }
+ok "$MOUNT_ROOT (drive mounts, root-owned)"
 
 # ── 3. venv ──────────────────────────────────────────────────────────────
 step "Python virtualenv"
+if [[ -d "$APP_DIR/venv" && "$(stat -c %U "$APP_DIR/venv")" != "$RUN_USER" ]]; then
+    chown -R "$RUN_USER:$RUN_GROUP" "$APP_DIR/venv"
+    info "venv/ was owned by another user; now owned by $RUN_USER"
+fi
 if [[ ! -x "$APP_DIR/venv/bin/python" ]]; then
-    python3 -m venv "$APP_DIR/venv"
+    as_user python3 -m venv "$APP_DIR/venv"
     ok "created $APP_DIR/venv"
 fi
-"$APP_DIR/venv/bin/python" -m pip install --quiet --disable-pip-version-check -r "$APP_DIR/requirements.txt"
-"$APP_DIR/venv/bin/python" -c 'import flask, flask_sqlalchemy, sqlalchemy, apscheduler, gunicorn, dotenv' \
+as_user "$APP_DIR/venv/bin/python" -m pip install --quiet --disable-pip-version-check -r "$APP_DIR/requirements.txt" \
+    || die "pip install -r requirements.txt failed (see above)"
+as_user "$APP_DIR/venv/bin/python" -c 'import flask, flask_sqlalchemy, sqlalchemy, apscheduler, gunicorn, dotenv' \
     || die "venv is missing packages after pip install"
 ok "requirements installed ($("$APP_DIR/venv/bin/python" -V))"
 
 # ── 4. .env ──────────────────────────────────────────────────────────────
 step "Configuration (.env)"
-if [[ ! -f "$APP_DIR/.env" ]]; then
+env_file="$APP_DIR/.env"
+if [[ ! -f "$env_file" ]]; then
     secret=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
     hosts=$( { hostname; hostname -f 2>/dev/null || true; hostname -I 2>/dev/null | tr ' ' '\n'; } \
              | grep -v '^$' | sort -u | paste -sd, -)
     sed -e "s/^SECRET_KEY=.*/SECRET_KEY=$secret/" \
         -e "s/^FLASK_ENV=.*/FLASK_ENV=production/" \
+        -e "s/^LOCAL_PG_USER=.*/LOCAL_PG_USER=$RUN_USER/" \
         -e "s/^# TRUSTED_HOSTS=.*/TRUSTED_HOSTS=$hosts/" \
-        "$APP_DIR/.env.example" > "$APP_DIR/.env"
-    ok "created .env (TRUSTED_HOSTS=$hosts)"
+        "$APP_DIR/.env.example" > "$env_file"
+    ok "created .env (LOCAL_PG_USER=$RUN_USER, TRUSTED_HOSTS=$hosts)"
 else
-    ok ".env exists (left as is)"
+    ok ".env exists (not overwritten)"
+    case "$(env_get SECRET_KEY)" in
+        ""|change-me*)
+            printf '\n# added by install.sh %s\nSECRET_KEY=%s\n' "$(date +%F)" \
+                "$(python3 -c 'import secrets; print(secrets.token_hex(32))')" >> "$env_file"
+            ok "appended a random SECRET_KEY to .env (it had none)" ;;
+    esac
+    if ! grep -Eq '^[[:space:]]*LOCAL_PG_USER[[:space:]]*=' "$env_file"; then
+        printf '\n# added by install.sh %s: PostgreSQL role for restores (peer auth)\nLOCAL_PG_USER=%s\n' \
+            "$(date +%F)" "$RUN_USER" >> "$env_file"
+        ok "appended LOCAL_PG_USER=$RUN_USER to .env"
+    elif [[ "$(env_get LOCAL_PG_USER)" != "$RUN_USER" ]]; then
+        warn ".env: LOCAL_PG_USER=$(env_get LOCAL_PG_USER), but the service runs as $RUN_USER. Peer authentication only lets $RUN_USER log in as role $RUN_USER: set LOCAL_PG_USER=$RUN_USER unless you configured something else on purpose."
+    fi
 fi
-chown root:"$SVC_USER" "$APP_DIR/.env"
-chmod 0640 "$APP_DIR/.env"
-case "$(env_get SECRET_KEY)" in
-    ""|change-me*) die ".env: SECRET_KEY is not set to a random value" ;;
-esac
-[[ "$(env_get FLASK_ENV)" == production ]] || warn ".env: FLASK_ENV is not 'production'"
+chown "$RUN_USER:$RUN_GROUP" "$env_file"
+chmod 0600 "$env_file"
 [[ -n "$(env_get TRUSTED_HOSTS)" ]] \
     || warn ".env: TRUSTED_HOSTS is not set; only localhost and this machine's own names/IPs are accepted"
+# systemd's EnvironmentFile= keeps "KEY=value   # comment" as the whole value.
+if inline=$(grep -nE '^[[:space:]]*[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=.*[[:space:]]#' "$env_file"); then
+    warn ".env has a comment on the same line as a setting (systemd keeps it as part of the value, and 321Backup then ignores that setting): put each comment on its own line. Lines: $(echo "$inline" | cut -d: -f1 | paste -sd, -)"
+fi
+[[ "$(env_get DRIVE_BACKEND)" != sim ]] || warn ".env: DRIVE_BACKEND=sim (folders, not real drives)"
+
+# Database: the default moved from /var/lib/321backup into data/ in 0.2.0. Carry over an
+# existing database once, so settings, drive records and history are kept.
+new_db="$APP_DIR/data/321backup.db"
+if [[ -z "$(env_get DATABASE_URL)" && -f "$OLD_DB" && ! -e "$new_db" ]]; then
+    systemctl stop "$SERVICE" 2>/dev/null || true
+    python3 - "$OLD_DB" "$new_db" <<'PY' || die "could not copy $OLD_DB to $new_db"
+import sqlite3, sys
+src = sqlite3.connect(f"file:{sys.argv[1]}?mode=ro", uri=True)
+dst = sqlite3.connect(sys.argv[2])
+src.backup(dst)
+dst.close(); src.close()
+PY
+    chown "$RUN_USER:$RUN_GROUP" "$new_db"
+    chmod 0640 "$new_db"
+    ok "copied the app database $OLD_DB to $new_db (the old file is left in place; delete it once all is well)"
+fi
+if [[ -n "$(env_get DATABASE_URL)" ]]; then
+    info "DATABASE_URL is set in .env: $(env_get DATABASE_URL)"
+fi
 
 # ── 5. helper ────────────────────────────────────────────────────────────
 step "Privileged helper"
 bash -n "$APP_DIR/deploy/321backup-helper" || die "deploy/321backup-helper has a syntax error"
+confirm_change "$HELPER_DST" "$APP_DIR/deploy/321backup-helper" "privileged helper ($HELPER_DST)"
 install -o root -g root -m 0755 "$APP_DIR/deploy/321backup-helper" "$HELPER_DST"
 ok "$HELPER_DST (root:root 0755)"
+
+# Root-owned helper configuration (dock pin) and installation id. The web app can read
+# both but never change them.
+install -d -o root -g root -m 0755 "$ETC_DIR"
+if [[ ! -f "$ETC_DIR/helper.conf" ]]; then
+    install -o root -g root -m 0644 /dev/null "$ETC_DIR/helper.conf"
+    cat > "$ETC_DIR/helper.conf" <<'CONF'
+# 321Backup dock pin, read by /usr/local/sbin/321backup-helper (and shown read-only in the app).
+# Empty = any USB disk may be used. Set one or more to allow only the Blackmagic dock:
+#   DRIVE_ALLOWED_PATHS   patterns over /dev/disk/by-path names of the dock's bays,
+#                         e.g. pci-0000:00:14.0-usb-0:2.*   (ls -l /dev/disk/by-path)
+#   DRIVE_ALLOWED_USB_IDS vendor:product of the dock's USB bridge, e.g. 174c:55aa
+#                         (udevadm info -q property -n /dev/sdX | grep -E 'ID_(VENDOR|MODEL)_ID')
+#   DRIVE_ALLOWED_MODELS  patterns over "vendor model" of the SSDs, e.g. Samsung*T7*
+# Patterns are comma-separated, * and ? allowed. Restart 321backup after a change.
+DRIVE_ALLOWED_PATHS=
+DRIVE_ALLOWED_USB_IDS=
+DRIVE_ALLOWED_MODELS=
+CONF
+    ok "created $ETC_DIR/helper.conf (no dock pin yet: see the comments in it)"
+else
+    chown root:root "$ETC_DIR/helper.conf" && chmod 0644 "$ETC_DIR/helper.conf"
+    ok "$ETC_DIR/helper.conf exists (left as is)"
+fi
+if [[ ! -s "$ETC_DIR/install-id" ]]; then
+    python3 -c 'import uuid; print(uuid.uuid4())' > "$ETC_DIR/install-id"
+    ok "created $ETC_DIR/install-id"
+fi
+chown root:root "$ETC_DIR/install-id" && chmod 0644 "$ETC_DIR/install-id"
 
 # ── 6. sudoers ───────────────────────────────────────────────────────────
 step "sudoers"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
-cp "$APP_DIR/deploy/sudoers.321backup" "$tmp"
-visudo -cf "$tmp" >/dev/null || die "deploy/sudoers.321backup does not pass visudo -cf"
+sed "s/@RUN_USER@/$RUN_USER/g" "$APP_DIR/deploy/sudoers.321backup" > "$tmp"
+grep -q '@' <(grep -v '^#' "$tmp") && die "deploy/sudoers.321backup still has a placeholder after filling it in"
+visudo -cf "$tmp" >/dev/null || die "the sudoers rule for $RUN_USER does not pass visudo -cf"
+confirm_change "$SUDOERS_DST" "$tmp" "sudoers rule ($SUDOERS_DST)"
 install -o root -g root -m 0440 "$tmp" "$SUDOERS_DST"
-visudo -c >/dev/null || die "sudoers configuration is invalid after installing $SUDOERS_DST"
-as_svc sudo -n -l "$HELPER_DST" >/dev/null 2>&1 || die "$SVC_USER cannot run $HELPER_DST through sudo"
-ok "$SUDOERS_DST: $SVC_USER may run only $HELPER_DST"
+visudo -c >/dev/null || { rm -f "$SUDOERS_DST"; die "sudoers configuration was invalid with $SUDOERS_DST; removed it again"; }
+as_user sudo -n -l "$HELPER_DST" >/dev/null 2>&1 || die "$RUN_USER cannot run $HELPER_DST through sudo without a password"
+ok "$SUDOERS_DST (0440): $RUN_USER may run $HELPER_DST as root without a password, nothing else"
 
 # ── 7. PostgreSQL role ───────────────────────────────────────────────────
-step "PostgreSQL role $SVC_USER (local cluster only)"
-pushd / >/dev/null          # psql as postgres/backup321 must not need access to this folder
-if id -u postgres >/dev/null 2>&1 && command -v psql >/dev/null 2>&1; then
-    have=$(runuser -u postgres -- psql -XAtq -c "SELECT 1 FROM pg_roles WHERE rolname = '$SVC_USER'" 2>/dev/null || echo error)
-    if [[ "$have" == 1 ]]; then
-        ok "role $SVC_USER exists"
-    elif [[ "$have" == error ]]; then
-        warn "cannot connect to the local PostgreSQL as postgres; create the role later: sudo -u postgres createuser --superuser $SVC_USER"
-    else
-        runuser -u postgres -- psql -XAtq -c "CREATE ROLE \"$SVC_USER\" LOGIN SUPERUSER" >/dev/null
-        ok "created role $SVC_USER (SUPERUSER, peer authentication over the Unix socket)"
-    fi
-    if as_svc psql -XAtq -d postgres -c 'SELECT 1' >/dev/null 2>&1; then
-        ok "$SVC_USER can connect to the local cluster"
-    else
-        warn "$SVC_USER cannot connect to the local cluster (check pg_hba.conf allows 'local all all peer')"
+pg_port=$(env_get LOCAL_PG_PORT); pg_port=${pg_port:-5432}
+pg_role=$(env_get LOCAL_PG_USER); pg_role=${pg_role:-$RUN_USER}
+step "PostgreSQL role $pg_role (local cluster, port $pg_port)"
+# Verify and recovery restores drop and create databases, apply globals.sql (roles) and
+# restore objects owned by other roles: that needs SUPERUSER on the local test cluster.
+if [[ ! "$pg_role" =~ ^[a-z_][a-z0-9_-]{0,62}$ ]]; then
+    warn "LOCAL_PG_USER '$pg_role' is not a plain role name; create the role by hand"
+elif id -u postgres >/dev/null 2>&1 && command -v psql >/dev/null 2>&1; then
+    # SQL comes on stdin so psql can quote the role name itself (:'role' / :"role").
+    pg_as_postgres() { (cd / && runuser -u postgres -- psql -XAtq -p "$pg_port" -v role="$pg_role"); }
+    super=$(pg_as_postgres <<<"SELECT rolsuper FROM pg_roles WHERE rolname = :'role'" 2>/dev/null || echo error)
+    case "$super" in
+        t)  ok "role $pg_role exists (superuser)" ;;
+        f)  warn "role $pg_role exists but is not a superuser; verify and recovery restores will fail. If that is fine for you: sudo -u postgres psql -p $pg_port -c 'ALTER ROLE \"$pg_role\" SUPERUSER'" ;;
+        "") if pg_as_postgres <<<'CREATE ROLE :"role" LOGIN SUPERUSER' >/dev/null; then
+                ok "created role $pg_role (LOGIN SUPERUSER, peer authentication over the Unix socket)"
+            else
+                warn "could not create role $pg_role: sudo -u postgres createuser -p $pg_port --superuser $pg_role"
+            fi ;;
+        *)  warn "cannot connect to the local PostgreSQL on port $pg_port as postgres; create the role later: sudo -u postgres createuser -p $pg_port --superuser $pg_role" ;;
+    esac
+    if [[ "$pg_role" == "$RUN_USER" ]] && as_user psql -XAtq -p "$pg_port" -d postgres -c 'SELECT 1' >/dev/null 2>&1; then
+        ok "$RUN_USER can connect to the local cluster as $pg_role"
+    elif [[ "$pg_role" == "$RUN_USER" ]]; then
+        warn "$RUN_USER cannot connect to the local cluster (check pg_hba.conf has 'local all all peer')"
     fi
 else
     warn "PostgreSQL (psql / postgres user) not found; verify and recovery restores will not work"
 fi
-popd >/dev/null
-pgbin=/usr/lib/postgresql/17/bin
-[[ -x "$pgbin/pg_restore" ]] || warn "$pgbin/pg_restore not found; set 'PostgreSQL bin directory' in Settings"
+pgbin=$(env_get PG_BIN_DIR); pgbin=${pgbin:-/usr/lib/postgresql/17/bin}
+[[ -x "$pgbin/pg_restore" ]] || warn "$pgbin/pg_restore not found; set PG_BIN_DIR in .env"
 
 # ── 8. read access to the dumps and the refresh log ─────────────────────
-step "Read access for $SVC_USER"
+step "Read access for $RUN_USER"
 src=$(env_get SOURCE_ROOT); src=${src:-/home/pgbackups}
 log=$(env_get REFRESH_LOG); log=${log:-/var/log/pg-refresh.log}
-if [[ -d "$src" ]]; then
-    if as_svc test -r "$src" -a -x "$src"; then
-        newest=$(find "$src" -mindepth 1 -maxdepth 1 -type d -name '????-??-??' | sort | tail -n 1)
-        if [[ -z "$newest" ]] || as_svc test -r "$newest" -a -x "$newest"; then
-            ok "$src is readable"
-        else
-            warn "$SVC_USER cannot read $newest. Grant it: sudo setfacl -R -m u:$SVC_USER:rX $src && sudo setfacl -R -d -m u:$SVC_USER:rX $src"
-        fi
+can_read_src() {
+    as_user test -r "$src" -a -x "$src" || return 1
+    local newest
+    newest=$(find "$src" -mindepth 1 -maxdepth 1 -type d -name '????-??-??' 2>/dev/null | sort | tail -n 1)
+    [[ -n "$newest" ]] || return 0
+    as_user test -r "$newest" -a -x "$newest" || return 1
+    # every file of the newest night must be readable too
+    [[ -z "$(as_user find "$newest" -maxdepth 1 -type f ! -readable -print -quit 2>/dev/null)" ]]
+}
+if [[ ! -d "$src" ]]; then
+    warn "$src does not exist yet (refresh-test-db.sh writes it); re-run install.sh after the first 02:00 run"
+elif can_read_src; then
+    ok "$src is readable"
+elif command -v setfacl >/dev/null 2>&1; then
+    # An ACL gives only this user read access, without changing owners or modes, and the
+    # default ACL makes the night folders the 02:00 script creates later readable too.
+    setfacl -m "u:$RUN_USER:rX" "$src"
+    setfacl -R -m "u:$RUN_USER:rX" "$src"
+    setfacl -R -d -m "u:$RUN_USER:rX" "$src"
+    if can_read_src; then
+        ok "$src: granted $RUN_USER read access with an ACL (new night folders inherit it; see getfacl $src)"
     else
-        warn "$SVC_USER cannot read $src. Grant it: sudo setfacl -R -m u:$SVC_USER:rX $src && sudo setfacl -R -d -m u:$SVC_USER:rX $src"
+        warn "$RUN_USER still cannot read $src after setfacl (a parent folder may block it, or the filesystem has no ACL support)"
     fi
 else
-    warn "$src does not exist yet (it is written by refresh-test-db.sh)"
+    warn "$RUN_USER cannot read $src. Grant it: sudo apt install acl && sudo setfacl -R -m u:$RUN_USER:rX $src && sudo setfacl -R -d -m u:$RUN_USER:rX $src"
 fi
-if [[ -e "$log" ]]; then
-    if as_svc test -r "$log"; then
-        ok "$log is readable"
-    else
-        warn "$SVC_USER cannot read $log; every night shows 'unknown' and nothing is copied. Fix: sudo setfacl -m u:$SVC_USER:r $log (and in the logrotate config, if any)"
-    fi
+if [[ ! -e "$log" ]]; then
+    warn "$log does not exist yet (refresh-test-db.sh writes it); re-run install.sh after the first 02:00 run"
+elif as_user test -r "$log"; then
+    ok "$log is readable"
+elif command -v setfacl >/dev/null 2>&1 && setfacl -m "u:$RUN_USER:r" "$log" && as_user test -r "$log"; then
+    ok "$log: granted $RUN_USER read access with an ACL"
+    info "if logrotate or the refresh script re-creates this file, the ACL may be lost: re-run"
+    info "sudo ./install.sh to re-check, or let the script create it mode 0644"
 else
-    warn "$log does not exist yet (written by refresh-test-db.sh)"
+    warn "$RUN_USER cannot read $log; every night shows 'unknown' and nothing is copied. Fix: sudo setfacl -m u:$RUN_USER:r $log, or make the file mode 0644"
+fi
+# logrotate's "create" makes a new file without the ACL: from then on 321Backup cannot
+# read the log, every new night is "unknown" and Kuma goes DOWN the next morning.
+if [[ -e "$log" ]]; then
+    rot=$(grep -ls -- "$log" /etc/logrotate.conf /etc/logrotate.d/* 2>/dev/null | head -n 1 || true)
+    if [[ -z "$rot" ]]; then
+        ok "no logrotate rule rotates $log"
+    elif grep -q "setfacl.*u:$RUN_USER" "$rot" || grep -Eq "^[[:space:]]*create[[:space:]]+0?6[0-7]4" "$rot"; then
+        ok "logrotate rule $rot keeps $log readable"
+    else
+        warn "logrotate rotates $log ($rot) and the new file will not have the read ACL for $RUN_USER. Add to that rule either 'create 0644 root root', or: postrotate / setfacl -m u:$RUN_USER:r $log / endscript"
+    fi
 fi
 
 # ── 9. systemd unit ──────────────────────────────────────────────────────
 step "systemd service"
-sed "s|/opt/321Backup|$APP_DIR|g" "$APP_DIR/deploy/321backup.service" > "$UNIT_DST.tmp"
-grep -q -- '--workers 1 ' "$UNIT_DST.tmp" || die "the unit must run gunicorn with --workers 1"
+sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@RUN_USER@|$RUN_USER|g" -e "s|@RUN_GROUP@|$RUN_GROUP|g" \
+    "$APP_DIR/deploy/321backup.service" > "$UNIT_DST.tmp"
+grep -q '@[A-Z_]*@' "$UNIT_DST.tmp" && { rm -f "$UNIT_DST.tmp"; die "deploy/321backup.service has an unknown placeholder"; }
+grep -q -- '--workers 1 ' "$UNIT_DST.tmp" || { rm -f "$UNIT_DST.tmp"; die "the unit must run gunicorn with --workers 1"; }
 chmod 0644 "$UNIT_DST.tmp"
 mv "$UNIT_DST.tmp" "$UNIT_DST"
 systemctl daemon-reload
 systemctl enable "$SERVICE" >/dev/null 2>&1
-ok "$UNIT_DST installed and enabled"
+ok "$UNIT_DST installed and enabled (User=$RUN_USER, WorkingDirectory=$APP_DIR)"
 if ((START)); then
     systemctl restart "$SERVICE"
-    for _ in $(seq 1 20); do
+    for _ in $(seq 1 30); do
         systemctl is-active --quiet "$SERVICE" && break
         sleep 0.5
     done
+    sleep 2   # a start-up error shows up as a quick exit
     if systemctl is-active --quiet "$SERVICE"; then
         ok "$SERVICE is running"
     else
@@ -232,12 +526,24 @@ else
     info "not started (--no-start); start with: sudo systemctl start $SERVICE"
 fi
 
+# ── leftovers from versions before 0.2.0 ────────────────────────────────
+if id -u backup321 >/dev/null 2>&1 && [[ "$RUN_USER" != backup321 ]]; then
+    step "Old service user"
+    info "The system user backup321 (used before 0.2.0) is no longer needed. Once 321Backup"
+    info "works as $RUN_USER, remove it: sudo userdel backup321 ; sudo -u postgres dropuser backup321"
+    info "Drives initialized for backup321 are handed to $RUN_USER the first time they are mounted."
+    if [[ -d /opt/321Backup && "$APP_DIR" != /opt/321Backup ]]; then
+        info "The old app folder /opt/321Backup can be deleted too (copy anything you want from its .env first)."
+    fi
+fi
+
 # ── done ─────────────────────────────────────────────────────────────────
 step "Done"
 ip=$(hostname -I 2>/dev/null | awk '{print $1}')
-info "Open http://${ip:-$(hostname)}:$PORT/ and check Settings (syslog, Uptime Kuma, schedule)."
-info "Patch refresh-test-db.sh for the hold flag and checksums: $APP_DIR/docs/SCRIPT_PATCH.md"
-info "Daily operation and troubleshooting: $APP_DIR/docs/OPERATIONS.md"
+info "Open http://${ip:-$(hostname)}:$PORT/  (also http://$(hostname):$PORT/)"
+info "Then: Settings (syslog, verify schedule), KUMA_PUSH_URL / SYSLOG_HOST in $env_file,"
+info "      the refresh-script patch ($APP_DIR/docs/SCRIPT_PATCH.md),"
+info "      and initialize the SSDs from the dashboard. Details: $APP_DIR/README.md"
 if ((${#WARNINGS[@]})); then
     echo
     echo "${C_WARN}${#WARNINGS[@]} warning(s):${C_OFF}"

@@ -1,4 +1,5 @@
 """pgtools against real pg_dump output: TOC parsing and COPY → CSV export."""
+import pathlib
 import os
 import subprocess
 
@@ -178,7 +179,7 @@ def test_parse_copy_header():
 
 def test_full_read_detects_truncation(app, dump, tmp_path):
     pgtools.full_read(app, dump)
-    data = open(dump, "rb").read()
+    data = pathlib.Path(dump).read_bytes()
     cut = tmp_path / "cut.dump"
     cut.write_bytes(data[: len(data) * 2 // 3])
     pgtools.toc(app, str(cut))            # the TOC at the start still lists...

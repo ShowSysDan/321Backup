@@ -7,7 +7,7 @@ Jobs (ids are stable; ``reschedule`` replaces them in place):
   daily_sync       cron DAILY_SYNC_TIME         queue a source check, then a sync job per present drive
   weekly_verify    cron VERIFY_DAY VERIFY_TIME  queue a verify restore (only while VERIFY_ENABLED)
   kuma_heartbeat   every KUMA_HEARTBEAT_MINUTES kuma.heartbeat(app)
-  events_trim      daily 04:10                  events.trim_events()
+  events_trim      daily 04:10                  events.trim_events(), events.trim_job_logs()
 
 Scheduled functions only *queue* jobs (the single job worker does the disk and
 database work), so they return quickly. Every call runs inside an app context
@@ -37,6 +37,7 @@ logger = logging.getLogger(__name__)
 _scheduler: BackgroundScheduler | None = None
 _app = None
 _lock = threading.Lock()
+_last_poll: float | None = None      # monotonic time of the last dock poll (watchdog)
 
 JOB_IDS = ("drive_poll", "daily_sync", "weekly_verify", "kuma_heartbeat", "events_trim")
 EVENTS_TRIM_TIME = (4, 10)
@@ -118,20 +119,48 @@ def _call(app, name: str, fn, *args) -> None:
 # ── Scheduled task bodies ────────────────────────────────────────────────
 
 def _drive_poll(app) -> None:
+    global _last_poll
+    import time
     from app.services import drive_manager
+    _last_poll = time.monotonic()
     drive_manager.poll(app)
 
 
 def daily_sync(app) -> None:
-    """Queue a source check, then one sync job per present drive (trigger 'schedule')."""
+    """Queue a source check, then one sync job per present drive (trigger 'schedule').
+
+    Also: records the run (the start-up catch-up and health() use it), reports a failed
+    or missing 02:00 refresh, refuses drives whose identity is in doubt (a clone in the
+    dock), and says so when a drive's sync could not be queued because an earlier job
+    for it is still running."""
     from app.models import Drive
-    from app.services import jobs
+    from app.services import drive_manager, jobs, watchdog
     from app.services.events import event
 
+    watchdog.record_daily_run()
+    try:
+        rp = watchdog.refresh_problem(app)
+    except Exception:
+        logger.exception("refresh log check failed")
+        rp = None
+    if rp:
+        event(rp[0], "REFRESH_PROBLEM", rp[1])
     jobs.submit("source_check", "source.run_source_check", params={}, trigger="schedule")
     drives = Drive.query.filter(Drive.present.is_(True)).order_by(Drive.name).all()
+    usable = []
     for d in drives:
-        jobs.submit("sync", "sync.run_sync", drive_id=d.id, params={"drive_id": d.id}, trigger="schedule")
+        if drive_manager.is_ambiguous(d):
+            event("WARNING", "DAILY_SYNC", f"daily sync: {d.name} skipped, two devices in the dock carry its "
+                  "filesystem (remove the copy)", drive=d.name)
+            continue
+        usable.append(d)
+        job = jobs.submit("sync", "sync.run_sync", drive_id=d.id, params={"drive_id": d.id}, trigger="schedule")
+        if getattr(job, "deduped", False) and job.status == "running":
+            event("WARNING", "DAILY_SYNC",
+                  f"daily sync for {d.name} not queued: job #{job.id} ({job.trigger}) is still running since "
+                  f"{job.started_at:%Y-%m-%d %H:%M} UTC" if job.started_at else
+                  f"daily sync for {d.name} not queued: job #{job.id} is still running", drive=d.name, job=job.id)
+    drives = usable
     if drives:
         event("INFO", "DAILY_SYNC", f"daily sync queued for {len(drives)} drive(s)",
               drives=",".join(d.name for d in drives))
@@ -153,10 +182,13 @@ def _kuma_heartbeat(app) -> None:
 
 
 def _events_trim(app) -> None:
-    from app.services.events import trim_events
+    from app.services.events import trim_events, trim_job_logs
     n = trim_events()
     if n:
         logger.info("events: trimmed %d old row(s)", n)
+    n = trim_job_logs()
+    if n:
+        logger.info("job logs: removed %d line(s) of jobs that finished long ago", n)
 
 
 # ── Public API ───────────────────────────────────────────────────────────
@@ -179,10 +211,46 @@ def init_scheduler(app) -> BackgroundScheduler:
         )
         sched.start()
         _scheduler = sched
-        atexit.register(_shutdown)
+        if not getattr(init_scheduler, "_atexit", False):
+            atexit.register(_shutdown)
+            init_scheduler._atexit = True
     reschedule(app)
     logger.info("scheduler started (timezone %s)", _scheduler.timezone)
     return _scheduler
+
+
+def problem() -> str | None:
+    """Why the scheduler is not doing its work, or None (watchdog)."""
+    import time
+    sched = _scheduler
+    if sched is None:
+        return None                      # never started (tests, START_BACKGROUND off)
+    if not sched.running:
+        return "the scheduler has stopped"
+    thread = getattr(sched, "_thread", None)
+    if thread is not None and not thread.is_alive():
+        return "the scheduler thread has died"
+    if _app is not None:
+        from app.services.watchdog import POLL_STALL_SECONDS
+        limit = max(POLL_STALL_SECONDS, 20 * _int(_app, "DRIVE_POLL_SECONDS", 10, 2))
+        if _last_poll is not None and time.monotonic() - _last_poll > limit:
+            return f"the dock has not been polled for {int(time.monotonic() - _last_poll)} s"
+    return None
+
+
+def restart(app) -> BackgroundScheduler:
+    """Throw away a stopped/stuck scheduler and start a fresh one with all jobs."""
+    global _scheduler, _last_poll
+    with _lock:
+        old = _scheduler
+        _scheduler = None
+        _last_poll = None
+    if old is not None:
+        try:
+            old.shutdown(wait=False)
+        except Exception:
+            pass
+    return init_scheduler(app)
 
 
 def _shutdown() -> None:

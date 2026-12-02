@@ -17,6 +17,19 @@ def _date(d):
     return d.isoformat() if d else None
 
 
+def parse_repair_nights(raw) -> dict:
+    """Drive.repair_nights → {night: intent}. Accepts the old list form (intent "write")."""
+    try:
+        v = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return {}
+    if isinstance(v, list):
+        return {str(x): "write" for x in v}
+    if isinstance(v, dict):
+        return {str(k): ("delete" if val == "delete" else "write") for k, val in v.items()}
+    return {}
+
+
 # ── Settings ──────────────────────────────────────────────────────────────
 
 class AppSetting(db.Model):
@@ -59,11 +72,35 @@ class Drive(db.Model):
     # Set (to the reason) when a copy to this drive failed: scheduled/insert syncs then
     # stop pruning old nights until a night is copied and verified again (sync.py).
     prune_hold = db.Column(db.Text)
+    # Set when the drive is mounted read-write and cleared by a clean unmount. Still set
+    # when the drive comes back means it was pulled (or the app died) while mounted: the
+    # next mount runs e2fsck -p first (drive_manager._mount_new).
+    dirty_since = db.Column(db.DateTime)
+    # Set when the drive left the dock while it was not safe to remove (mounted, or a
+    # job was using or waiting for it). Cleared by the repair that runs on reinsert.
+    unsafe_removal_at = db.Column(db.DateTime)
+    unsafe_removal_detail = db.Column(db.Text)
+    # JSON {"YYYY-MM-DD": "write"|"delete"} of the nights a job was writing or deleting
+    # when it stopped unexpectedly (older versions stored a plain list = "write"). The
+    # repair on reinsert re-checks the written ones and finishes deleting the others.
+    repair_nights = db.Column(db.Text)
+    # Last e2fsck result that needs a person: set when e2fsck could not fix everything.
+    fsck_problem = db.Column(db.Text)
+    last_fsck_at = db.Column(db.DateTime)
 
     nights = db.relationship(
         "DriveNight", back_populates="drive", cascade="all, delete-orphan",
         order_by="DriveNight.night.desc()",
     )
+
+    @property
+    def repair_night_intents(self) -> dict:
+        """{night: "write"|"delete"} (a legacy list means "write" for every night)."""
+        return parse_repair_nights(self.repair_nights)
+
+    @property
+    def repair_night_list(self) -> list:
+        return sorted(self.repair_night_intents)
 
     def to_dict(self, include_nights: bool = False) -> dict:
         d = {
@@ -86,6 +123,12 @@ class Drive(db.Model):
             "free_bytes": self.free_bytes,
             "notes": self.notes or "",
             "prune_hold": self.prune_hold or None,
+            "dirty_since": _iso(self.dirty_since),
+            "unsafe_removal_at": _iso(self.unsafe_removal_at),
+            "unsafe_removal_detail": self.unsafe_removal_detail or "",
+            "repair_nights": self.repair_night_list,
+            "fsck_problem": self.fsck_problem or None,
+            "last_fsck_at": _iso(self.last_fsck_at),
             "night_count": len([n for n in self.nights if n.status == "ok"]),
             "newest_night": _date(max((n.night for n in self.nights if n.status == "ok"), default=None)),
             "oldest_night": _date(min((n.night for n in self.nights if n.status == "ok"), default=None)),
@@ -110,6 +153,11 @@ class DriveNight(db.Model):
     status = db.Column(db.String(16), default="ok")  # ok | corrupt | missing | partial
     manifest_sha256 = db.Column(db.String(64))
     detail = db.Column(db.Text)
+    # Where this copy came from: "copied" = written and verified by this installation
+    # (sync._finalize); "adopted" = found on the drive (sync._adopt_night). Set only by
+    # those two and never cleared by a scrub: restores decide trust from it. NULL =
+    # a row from a version before 0.2.1 (treated like "adopted").
+    origin = db.Column(db.String(16))
 
     drive = db.relationship("Drive", back_populates="nights")
 
@@ -124,6 +172,7 @@ class DriveNight(db.Model):
             "verified_at": _iso(self.verified_at),
             "status": self.status,
             "detail": self.detail or "",
+            "origin": self.origin or "unknown",
         }
 
 
@@ -314,3 +363,28 @@ class Event(db.Model):
     def to_dict(self) -> dict:
         return {"id": self.id, "ts": _iso(self.ts), "level": self.level,
                 "code": self.code, "message": self.message}
+
+
+# ── Small persistent state (install id, last daily sync, ...) ─────────────
+
+class AppState(db.Model):
+    __tablename__ = "app_state"
+
+    key = db.Column(db.String(64), primary_key=True)
+    value = db.Column(db.Text)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+def get_state(key: str, default=None):
+    row = db.session.get(AppState, key)
+    return row.value if row is not None else default
+
+
+def set_state(key: str, value) -> None:
+    """Write one state value and commit."""
+    row = db.session.get(AppState, key)
+    if row is None:
+        row = AppState(key=key)
+        db.session.add(row)
+    row.value = None if value is None else str(value)
+    db.session.commit()

@@ -55,6 +55,7 @@ files plus ``SHA256SUMS`` and ``manifest.json``::
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -81,6 +82,7 @@ logger = logging.getLogger(__name__)
 MANIFEST_NAME = integrity.MANIFEST_NAME
 MANIFEST_FORMAT = 1
 PARTIAL_SUFFIX = ".partial"
+REPLACED_SUFFIX = ".replaced"   # a bad copy moved aside while its verified replacement is renamed in
 BLOCK = 4096                    # ext4 block: files are rounded up to this on disk
 META_OVERHEAD = 4 * BLOCK       # folder entry + SHA256SUMS + manifest.json + slack
 CANCEL_CHECK_SECONDS = 2.0      # check_cancel hits the DB; do it at most this often inside copies
@@ -259,14 +261,17 @@ def _parse_night_name(name: str) -> date | None:
         return None
 
 
-def list_drive_dir(ndir: str) -> tuple[dict[date, str], list[str], list[str]]:
+def list_drive_dir(ndir: str, replaced: list | None = None) -> tuple[dict[date, str], list[str], list[str]]:
     """Classify entries of a drive's nights folder:
-    ({night: path}, [stale *.partial paths], [unexpected entry names])."""
+    ({night: path}, [stale *.partial paths], [unexpected entry names]).
+    ``<night>.replaced`` folders (a bad copy set aside by _finalize) are appended to
+    ``replaced`` when a list is given, else reported as unexpected."""
     nights: dict[date, str] = {}
     partials: list[str] = []
     unknown: list[str] = []
     try:
-        entries = list(os.scandir(ndir))
+        with os.scandir(ndir) as it:
+            entries = list(it)
     except FileNotFoundError:
         return nights, partials, unknown
     for e in sorted(entries, key=lambda x: x.name):
@@ -274,6 +279,10 @@ def list_drive_dir(ndir: str) -> tuple[dict[date, str], list[str], list[str]]:
         if is_dir and e.name.endswith(PARTIAL_SUFFIX) and \
                 _parse_night_name(e.name[: -len(PARTIAL_SUFFIX)]) is not None:
             partials.append(e.path)
+            continue
+        if is_dir and replaced is not None and e.name.endswith(REPLACED_SUFFIX) and \
+                _parse_night_name(e.name[: -len(REPLACED_SUFFIX)]) is not None:
+            replaced.append(e.path)
             continue
         d = _parse_night_name(e.name) if is_dir else None
         if d is not None:
@@ -459,8 +468,20 @@ def _adopt_night(drive: Drive, night: date, path: str) -> DriveNight:
         for n, sz in manifest_sizes(m).items():
             if on_disk.get(n) != sz:
                 problems.append(f"size mismatch: {n}")
+    note = ""
+    if m is not None and not problems:
+        # A night folder this system did not write: when headset still has that night,
+        # the copy must be byte-for-byte the same, or it is another server's dump (or a
+        # stale copy) under headset's date and gets replaced by the next sync.
+        sn = SourceNight.query.filter_by(night=night).first()
+        src_sums = source.get_sums(sn) if sn is not None and sn.present else {}
+        if src_sums and not source.sums_known(sn, manifest_sums(m)):
+            problems.append(f"does not match headset's {night.isoformat()} (copied from "
+                            f"{m.get('source_host') or 'another server'}?); it will be replaced")
+        elif m.get("source_host") and m.get("source_host") != socket.gethostname():
+            note = f"; written by {m.get('source_host')}"
     size, count = integrity.dir_size(path)
-    row = DriveNight(drive_id=drive.id, night=night, size_bytes=size, file_count=count)
+    row = DriveNight(drive_id=drive.id, night=night, size_bytes=size, file_count=count, origin="adopted")
     if problems:
         row.status = "corrupt"
         row.detail = ("adopted: " + "; ".join(problems))[:4000]
@@ -469,28 +490,91 @@ def _adopt_night(drive: Drive, night: date, path: str) -> DriveNight:
         row.copied_at = _parse_iso_utc(m.get("copied_at"))
         row.verified_at = None
         row.manifest_sha256 = manifest_sha256(path)
-        row.detail = "adopted from manifest; not yet re-verified on this system"
+        row.detail = "adopted from manifest; not yet re-verified on this system" + note
     return row
+
+
+def _promote_partial(ctx, drive: Drive, ndir: str, ppath: str) -> bool:
+    """A ``<night>.partial`` that already has its manifest.json was verified by the sync
+    that stopped while renaming it into place (crash, drive pulled, I/O error). Re-verify
+    it in full and, if it is intact and no final folder exists, rename it into place.
+    Returns True when it was promoted. Never trusted blindly: the promoted folder is
+    adopted like any folder found on a drive (sync never wrote a row for it)."""
+    from app.services.scrub import verify_night
+    night = _parse_night_name(os.path.basename(ppath)[: -len(PARTIAL_SUFFIX)])
+    final = os.path.join(ndir, night.isoformat())
+    if os.path.lexists(final) or not os.path.isfile(os.path.join(ppath, MANIFEST_NAME)):
+        return False
+    m, problems = load_manifest(ppath, night)
+    if m is None or problems:
+        return False
+    try:
+        problems = verify_night(ctx.app, ppath, night, cancel_cb=throttled_cancel(ctx),
+                                full_read=bool(ctx.app.config.get("FULL_READ_VERIFY", True)))
+    except OSError as exc:
+        ctx.warn(f"could not re-check the unfinished copy {os.path.basename(ppath)} on {drive.name}: {exc}")
+        return False
+    if problems:
+        ctx.warn(f"unfinished copy {os.path.basename(ppath)} on {drive.name} does not verify: "
+                 + "; ".join(problems[:3]))
+        return False
+    os.rename(ppath, final)
+    integrity.fsync_dir(ndir)
+    msg = (f"{night.isoformat()} on {drive.name}: a verified copy was left unfinished (the app or the drive "
+           "stopped while it was being put in place); it was re-checked and put in place")
+    ctx.warn(msg)
+    event("WARNING", "NIGHT_RECOVERED", msg, drive=drive.name, night=night.isoformat())
+    return True
 
 
 def reconcile(ctx, drive: Drive, ndir: str, remove_partials: bool = True) -> dict[date, tuple[DriveNight, str]]:
     """Make DriveNight rows match the folders in ``ndir``. Returns {night: (row, path)}.
-    Commits."""
-    nights, partials, unknown = list_drive_dir(ndir)
+    Commits.
+
+    With ``remove_partials`` (sync, repair): a ``.partial`` that has a manifest (it was
+    verified, then the job stopped before the rename) is re-verified and put in place;
+    other ``.partial`` folders are removed. A ``.replaced`` folder (the bad copy set aside
+    by _finalize) is deleted once its night has a final folder, else moved back."""
+    replaced: list[str] = []
+    nights, partials, unknown = list_drive_dir(ndir, replaced)
+    promoted: set[date] = set()
     for p in partials:
         if remove_partials:
+            if _promote_partial(ctx, drive, ndir, p):
+                promoted.add(_parse_night_name(os.path.basename(p)[: -len(PARTIAL_SUFFIX)]))
+                continue
             shutil.rmtree(p, ignore_errors=True)
             ctx.info(f"removed unfinished copy {os.path.basename(p)}")
         else:
             ctx.info(f"unfinished copy {os.path.basename(p)} present (the next sync removes it)")
+    for rp in replaced:
+        night = _parse_night_name(os.path.basename(rp)[: -len(REPLACED_SUFFIX)])
+        final = os.path.join(ndir, night.isoformat())
+        if not remove_partials:
+            ctx.info(f"{os.path.basename(rp)} present (an old copy set aside; the next sync tidies it up)")
+        elif os.path.lexists(final):
+            shutil.rmtree(rp, ignore_errors=True)
+            ctx.info(f"removed {os.path.basename(rp)} (an old copy already replaced by a verified one)")
+        else:
+            os.rename(rp, final)
+            integrity.fsync_dir(ndir)
+            ctx.warn(f"{night.isoformat()} on {drive.name}: its replacement was never put in place; "
+                     "the previous copy was moved back")
+    if remove_partials and (promoted or replaced):
+        nights, _, unknown = list_drive_dir(ndir)
     for name in unknown:
         ctx.warn(f"unexpected entry in the nights folder of {drive.name}: {name} (left alone)")
 
     rows = {r.night: r for r in DriveNight.query.filter_by(drive_id=drive.id).all()}
-    for d, r in rows.items():
+    for d, r in list(rows.items()):
         if d not in nights:
             ctx.warn(f"{d.isoformat()} is recorded on {drive.name} but its folder is gone; forgetting it")
             db.session.delete(r)
+        elif d in promoted:
+            db.session.delete(r)            # described the copy that was replaced
+            rows.pop(d)
+    if promoted:
+        db.session.flush()
     out: dict[date, tuple[DriveNight, str]] = {}
     for d, path in sorted(nights.items()):
         row = rows.get(d)
@@ -674,10 +758,31 @@ def _finalize(ctx, drive: Drive, p: _Pending, ndir: str) -> None:
     manifest = build_manifest(p.night, p.source_path, p.copied_at, verified_at, p.sums, p.sizes,
                               p.databases, p.tocs, ctx.app.config.get("APP_VERSION", ""))
     msha = write_manifest(path, manifest)
+    aside = None
     if os.path.lexists(final):
-        shutil.rmtree(final)
-    os.rename(path, final)
+        # A bad (corrupt) copy of the same night: replaced only now that the new copy has
+        # been verified from the SSD. It is moved aside first and deleted only once the new
+        # copy is in place, so an error (or a crash) in between never leaves neither.
+        aside = final + REPLACED_SUFFIX
+        if os.path.lexists(aside):
+            shutil.rmtree(aside)
+        os.rename(final, aside)
+    try:
+        os.rename(path, final)
+    except BaseException:
+        if aside is not None and not os.path.lexists(final):
+            try:
+                os.rename(aside, final)     # put the old copy back; the sync fails and retries later
+            except OSError:
+                logger.exception("could not move %s back", aside)
+        raise
     integrity.fsync_dir(ndir)
+    if aside is not None:
+        shutil.rmtree(aside, ignore_errors=True)
+        integrity.fsync_dir(ndir)
+        msg = f"replaced the bad copy of {p.night.isoformat()} on {drive.name} with a verified fresh copy"
+        ctx.warn(msg)
+        event("WARNING", "NIGHT_REPLACED", msg, drive=drive.name, night=p.night.isoformat())
     size, count = integrity.dir_size(final)
     row = DriveNight.query.filter_by(drive_id=drive.id, night=p.night).first()
     if row is None:
@@ -686,6 +791,7 @@ def _finalize(ctx, drive: Drive, p: _Pending, ndir: str) -> None:
     row.size_bytes, row.file_count = size, count
     row.copied_at, row.verified_at = p.copied_at, verified_at
     row.status, row.manifest_sha256, row.detail = "ok", msha, ""
+    row.origin = "copied"
     db.session.commit()
     ns = p.night.isoformat()
     ctx.info(f"{ns} copied and verified on {drive.name} ({_fmt_bytes(size)})")
@@ -699,6 +805,23 @@ class _Outcome:
     pruned: list[date] = field(default_factory=list)
     replaced: list[date] = field(default_factory=list)
     not_copied: list[tuple[date, str]] = field(default_factory=list)
+
+
+def scrub_still_docked(app, drive: Drive) -> bool:
+    from app.services.scrub import still_docked
+    return still_docked(app, drive)
+
+
+def _source_gone(app, sn: SourceNight) -> str | None:
+    """Why a failed copy is headset's doing (the night folder or one of its files went
+    away during the copy, e.g. the 12-day rotation), or None."""
+    src = source.night_path(app, sn.night)
+    if not os.path.isdir(src):
+        return "the night was removed from headset during the copy"
+    for name in source.get_sums(sn):
+        if not os.path.isfile(os.path.join(src, name)):
+            return f"{name} was removed from headset during the copy"
+    return None
 
 
 class _NoFit(Exception):
@@ -745,6 +868,22 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
     total, free = backend.statvfs(mp)
     pct = app.config.get("RESERVE_PERCENT", 10)
     plan = plan_sync(total, free, pct, plan_on_drive, candidates, discard=discard)
+    # A bad copy older than every good night on the drive is the first thing to delete
+    # for room, never a good night (e.g. a night left half-deleted by a crash during a
+    # prune). Re-plan with such copies prunable instead of re-copied when the first plan
+    # would prune a good night.
+    old_bad = sorted(d for d in discard if ok_on and d < min(ok_on))
+    if plan.prune and old_bad and plan_on_drive is on_drive:
+        cands2 = {d: v for d, v in candidates.items() if d not in old_bad}
+        disc2 = {d: v for d, v in discard.items() if d not in old_bad}
+        on_drive = dict(on_drive)
+        on_drive.update({d: bad_on[d] for d in old_bad})
+        plan_on_drive = on_drive
+        candidates, discard = cands2, disc2
+        plan = plan_sync(total, free, pct, plan_on_drive, candidates, discard=discard)
+        ctx.info("bad cop" + ("y" if len(old_bad) == 1 else "ies") + " of "
+                 + ", ".join(d.isoformat() for d in old_bad)
+                 + " (older than every good night) are deleted first if room is needed")
     ctx.info(f"{name}: {_fmt_bytes(total)} total, {_fmt_bytes(free)} free, reserve {pct}% "
              f"({_fmt_bytes(plan.reserve)}); {len(ok_on)} good night(s) on drive, "
              f"{len(candidates)} eligible night(s) not on it")
@@ -780,6 +919,11 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
     cur_mp = mp
 
     def fail(d: date, msg: str, code: str, drive_fault: bool = True) -> None:
+        if drive_fault and not scrub_still_docked(app, drive):
+            # Not a bad drive: it was pulled out. Say so plainly, and do not pause pruning.
+            msg = (f"{name} was removed from the dock during the copy — {d.isoformat()} on {name} is "
+                   f"incomplete. Put {name} back in the dock to repair it ({msg})")
+            code, drive_fault = "DRIVE_REMOVED_DURING_JOB", False
         out.failures.append(msg[:2000])
         ctx.error(msg)
         event("ERROR", code, msg[:1000], drive=name, night=d.isoformat())
@@ -794,18 +938,27 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
         ctx.check_cancel()
         ns = d.isoformat()
         need = candidates[d]
-        if d in plan.discard:
-            row, path = entries[d]
-            _remove_night(ctx, drive, d, path, row, "NIGHT_REPLACED", "WARNING",
-                          f"bad copy ({row.status}) is replaced by a fresh copy")
-            out.replaced.append(d)
         _, free_now = backend.statvfs(cur_mp)
         while prune_queue and free_now - need < plan.reserve:
             ctx.check_cancel()
             p = prune_queue.pop(0)
             row, path = entries[p]
-            _remove_night(ctx, drive, p, path, row, "NIGHT_PRUNED", "INFO", "oldest night pruned to make room")
+            drive_manager.mark_nights_touched(drive_id, [p], True, intent="delete")
+            why = ("oldest night pruned to make room" if row.status == "ok"
+                   else f"bad copy ({row.status}) older than every good night, deleted to make room")
+            _remove_night(ctx, drive, p, path, row, "NIGHT_PRUNED", "INFO", why)
+            drive_manager.mark_nights_touched(drive_id, [p], False)
             out.pruned.append(p)
+            _, free_now = backend.statvfs(cur_mp)
+        if d in plan.discard and free_now - need < plan.reserve:
+            # Only when there is no other way to make room: the bad copy goes before its
+            # replacement is verified. Otherwise it stays until the new copy has passed.
+            row, path = entries[d]
+            drive_manager.mark_nights_touched(drive_id, [d], True, intent="delete")
+            _remove_night(ctx, drive, d, path, row, "NIGHT_REPLACED", "WARNING",
+                          f"bad copy ({row.status}) removed to make room for a fresh copy")
+            drive_manager.mark_nights_touched(drive_id, [d], False)
+            out.replaced.append(d)
             _, free_now = backend.statvfs(cur_mp)
         if free_now - need < plan.reserve:
             why = (f"needs {_fmt_bytes(need)}, only {_fmt_bytes(free_now)} free with a "
@@ -816,13 +969,28 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
                 raise _NoFit(f"night {ns} does not fit on {name}: {why}")
             break
 
+        drive_manager.mark_nights_touched(drive_id, [d], True)
         try:
             pending = _copy_night(ctx, src_by_night[d], ndir, prog, cancel_cb)
         except _NightError as exc:          # the source changed or has no sums: not the drive's fault
             fail(d, str(exc), "NIGHT_COPY_FAILED", drive_fault=False)
             break
         except (OSError, pgtools.PgToolError) as exc:
-            fail(d, f"{ns}: copy failed: {exc}", "NIGHT_COPY_FAILED")
+            gone = _source_gone(app, src_by_night[d])
+            if gone:
+                fail(d, f"{ns}: {gone}; it was not copied", "NIGHT_COPY_FAILED", drive_fault=False)
+            elif isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                # A full drive is a planning problem, not a bad drive: no prune hold.
+                free_now = 0
+                try:
+                    _, free_now = backend.statvfs(cur_mp)
+                except Exception:
+                    pass
+                fail(d, f"{name} is full: {exc.strerror or exc} while copying {ns} ({_fmt_bytes(free_now)} free "
+                        f"now, {_fmt_bytes(need)} were expected to fit). The unfinished copy was removed; the next "
+                        "sync plans again with the real free space", "SYNC_NO_SPACE", drive_fault=False)
+            else:
+                fail(d, f"{ns}: copy failed: {exc}", "NIGHT_COPY_FAILED")
             break
 
         partial = os.path.join(ndir, pending.name)
@@ -843,6 +1011,8 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
             if problems:
                 fail(d, f"{ns}: verification failed on {name}: " + "; ".join(problems), "NIGHT_VERIFY_FAILED")
                 break
+            if d in plan.discard and d not in out.replaced:
+                out.replaced.append(d)      # the bad copy is swapped out by _finalize
             _finalize(ctx, drive, pending, ndir)
             partial = None
             out.copied.append(d)
@@ -850,6 +1020,8 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
         finally:
             if partial is not None:      # failed, cancelled or aborted before it was finalized
                 shutil.rmtree(partial, ignore_errors=True)
+            if partial is None or not os.path.lexists(partial):
+                drive_manager.mark_nights_touched(drive_id, [d], False)
 
 
 def run_sync(ctx, drive_id) -> str:
@@ -897,6 +1069,11 @@ def run_sync(ctx, drive_id) -> str:
         event("ERROR", "SYNC_NO_SPACE", str(exc), drive=name)
     except Exception as exc:
         status, result_exc = "failed", exc
+        if drive.fs_uuid and not scrub_still_docked(app, drive):
+            msg = (f"{name} was removed from the dock during the sync; what it was writing is incomplete. "
+                   f"Put {name} back in the dock to repair it ({type(exc).__name__}: {exc})")
+            event("ERROR", "DRIVE_REMOVED_DURING_JOB", msg[:1000], drive=name)
+            result_exc = RuntimeError(msg)
 
     db.session.rollback()
     drive = db.session.get(Drive, int(drive_id))

@@ -1,4 +1,5 @@
 """Refresh-log parsing and integrity primitives (pure / filesystem only)."""
+import pathlib
 import gzip
 import hashlib
 import os
@@ -100,7 +101,7 @@ def test_sums_round_trip(tmp_path):
     assert set(sums) == set(files)
     for n, data in files.items():
         assert sums[n] == hashlib.sha256(data).hexdigest()
-    text = open(os.path.join(d, "SHA256SUMS")).read()
+    text = pathlib.Path(os.path.join(d, "SHA256SUMS")).read_text()
     assert text.splitlines()[0].endswith("  ProductionDatabase.dump")   # sorted, two spaces
     assert integrity.read_sums(d) == sums
     assert integrity.verify_dir(d, sums) == []
@@ -114,7 +115,7 @@ def test_detects_mismatch_missing_extra(tmp_path):
     with open(os.path.join(d, "a.dump"), "r+b") as fh:       # flip one byte, same size
         fh.write(b"X")
     os.remove(os.path.join(d, "b.sql"))
-    open(os.path.join(d, "c.txt"), "wb").write(b"new")
+    pathlib.Path(os.path.join(d, "c.txt")).write_bytes(b"new")
     problems = integrity.verify_dir(d, sums)
     assert "hash mismatch: a.dump" in problems
     assert "missing: b.sql" in problems

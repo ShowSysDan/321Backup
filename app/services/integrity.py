@@ -34,6 +34,11 @@ _HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 # "<hex><space><space|*><name>"  — the second char is sha256sum's text/binary mode marker.
 _LINE_RE = re.compile(r"^([0-9a-fA-F]{64}) [ *](.+)$")
 
+class UnreadableError(OSError):
+    """A file could not be read at all (I/O error, device gone). This says nothing about
+    whether the data is intact, so callers that judge a copy must not call it corrupt."""
+
+
 CancelCb = Callable[[], None] | None
 ProgressCb = Callable[[int], None] | None
 
@@ -220,7 +225,8 @@ def read_sums(dir_path: str) -> dict[str, str] | None:
 # ── Verification ─────────────────────────────────────────────────────────
 
 def verify_dir(dir_path: str, expected: dict[str, str], cancel_cb: CancelCb = None,
-               sizes: dict[str, int] | None = None, progress_cb: ProgressCb = None) -> list[str]:
+               sizes: dict[str, int] | None = None, progress_cb: ProgressCb = None,
+               raise_unreadable: bool = False) -> list[str]:
     """Compare the folder's data files with ``expected`` (name→hex).
 
     Returns human-readable problems ([] = intact):
@@ -229,12 +235,18 @@ def verify_dir(dir_path: str, expected: dict[str, str], cancel_cb: CancelCb = No
       * ``size mismatch: <name> (<actual> != <expected>)``  only when ``sizes`` is given (cheap pre-check;
         the file is then not hashed)
       * ``hash mismatch: <name>``
-      * ``unreadable: <name>: <error>``
+      * ``unreadable: <name>: <error>``  (or UnreadableError with ``raise_unreadable``:
+        scrubs and restores use that, because an I/O error is not proof of corruption)
     ``progress_cb`` receives cumulative bytes hashed."""
     problems: list[str] = []
     if not os.path.isdir(dir_path):
         return [f"missing directory: {dir_path}"]
-    present = set(list_data_files(dir_path))
+    try:
+        present = set(list_data_files(dir_path))
+    except OSError as exc:
+        if raise_unreadable:
+            raise UnreadableError(exc.errno, f"cannot list {dir_path}: {exc.strerror or exc}") from exc
+        return [f"unreadable directory: {exc.strerror or exc}"]
     for name in sorted(present - set(expected)):
         problems.append(f"extra: {name}")
     base = 0
@@ -254,6 +266,8 @@ def verify_dir(dir_path: str, expected: dict[str, str], cancel_cb: CancelCb = No
             cb = (lambda n, b=base: progress_cb(b + n)) if progress_cb else None
             actual = sha256_file(path, cancel_cb=cancel_cb, progress_cb=cb)
         except OSError as exc:
+            if raise_unreadable:
+                raise UnreadableError(exc.errno, f"cannot read {name}: {exc.strerror or exc}") from exc
             problems.append(f"unreadable: {name}: {exc.strerror or exc}")
             continue
         base += actual_size

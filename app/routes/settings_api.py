@@ -12,6 +12,12 @@ immediately. A PUT validates every key first-to-last, writes the valid ones
 all changed keys, so saving a whole group reschedules / reconfigures syslog a
 single time. Sensitive keys sent as '***' or '' are left unchanged; JSON null
 clears them.
+
+Locked settings (paths, programs, drive backend and filters, local PostgreSQL
+connection, syslog/Kuma destinations) cannot be changed here: they come from
+.env in the app folder (settings_service.LOCKED_KEYS). Trying is refused (400 for
+that key) and logged as a WARNING event with the client address. Every accepted
+change is logged with the client address too.
 """
 import logging
 
@@ -20,6 +26,8 @@ from flask import Blueprint, current_app, jsonify, request
 from app import db
 from app.routes._helpers import err
 from app.services.settings_service import (
+    ENV_FILE_HINT,
+    LOCKED_KEYS,
     SCHEMA_MAP,
     all_settings_dicts,
     apply_side_effects,
@@ -46,6 +54,8 @@ def put_settings():
 
     errors: dict[str, str] = {}
     cleaned: dict[str, str] = {}
+    refused: list[str] = []
+    client = request.remote_addr or "?"
     for key, raw in body.items():
         schema = SCHEMA_MAP.get(key)
         if schema is None:
@@ -54,11 +64,20 @@ def put_settings():
         if isinstance(raw, (dict, list)):
             errors[key] = f"{schema['label']}: invalid value"
             continue
-        if schema.get("sensitive"):
-            if raw is None:
-                raw = ""            # explicit null clears a sensitive value
-            elif str(raw).strip() in ("", "***"):
-                continue            # placeholder / untouched field: keep the stored secret
+        if schema.get("sensitive") and raw is not None and str(raw).strip() in ("", "***"):
+            continue                # placeholder / untouched field: keep the stored secret
+        if key in LOCKED_KEYS:
+            current = app.config.get(key)
+            shown = "" if current is None else (("true" if current else "false")
+                                                if isinstance(current, bool) else str(current))
+            if not schema.get("sensitive") and str(raw if raw is not None else "").strip() == shown:
+                continue            # unchanged read-only field sent back by a form: ignore
+            errors[key] = (f"{schema['label']} can only be changed in {ENV_FILE_HINT} "
+                           "(then restart 321backup); it is read-only here")
+            refused.append(key)
+            continue
+        if schema.get("sensitive") and raw is None:
+            raw = ""                # explicit null clears a sensitive value
         ok, value, msg = validate(key, raw)
         if not ok:
             errors[key] = msg
@@ -81,13 +100,13 @@ def put_settings():
         if app.config.get(key) != current:
             changed.append(key)
 
+    from app.services.events import event
+    if refused:
+        event("WARNING", "SETTINGS_REFUSED",
+              f"refused a change to read-only setting(s) {', '.join(refused)} from {client}", client=client)
     if changed:
         apply_side_effects(app, changed)
-        try:
-            from app.services.events import event
-            event("INFO", "SETTINGS_CHANGED", ", ".join(changed))
-        except Exception:
-            pass
+        event("INFO", "SETTINGS_CHANGED", f"{', '.join(changed)} changed from {client}", client=client)
 
     payload = {"updated": changed, "saved": sorted(cleaned.keys() - errors.keys()),
                "errors": list(errors.values()), "error_keys": errors}

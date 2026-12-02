@@ -203,7 +203,9 @@ def settings():
     from app.services.settings_service import grouped_settings
     errors: list = []
     groups = _safe(errors, "Settings", grouped_settings, {})
-    return render_template("settings.html", setting_groups=groups, page_errors=errors)
+    from app.services.settings_service import ENV_FILE_HINT
+    return render_template("settings.html", setting_groups=groups, page_errors=errors,
+                           env_file_hint=ENV_FILE_HINT)
 
 
 @main_bp.app_errorhandler(404)

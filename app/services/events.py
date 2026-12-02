@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 _log = logging.getLogger("321backup.events")
 _LEVELS = {"INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
 MAX_EVENTS = 5000
+JOB_LOG_KEEP_DAYS = 180     # log lines of finished jobs; the Job rows themselves are kept
 
 
 def _fmt_value(v) -> str:
@@ -63,5 +64,20 @@ def trim_events(keep: int = MAX_EVENTS, older_than_days: int = 180) -> int:
         n += Event.query.filter(Event.id <= cutoff_id).delete(synchronize_session=False)
     n += Event.query.filter(Event.ts < datetime.utcnow() - timedelta(days=older_than_days)).delete(
         synchronize_session=False)
+    db.session.commit()
+    return n
+
+
+def trim_job_logs(older_than_days: int = JOB_LOG_KEEP_DAYS) -> int:
+    """Delete the log lines of jobs that finished more than ``older_than_days`` ago.
+    Without this, job_logs grows by every line every job ever wrote. The Job rows
+    (kind, status, summary, times) are kept, so the job list stays complete."""
+    from sqlalchemy import select
+    from app import db
+    from app.models import Job, JobLog
+
+    cutoff = datetime.utcnow() - timedelta(days=older_than_days)
+    old = select(Job.id).where(Job.finished_at.isnot(None), Job.finished_at < cutoff)
+    n = JobLog.query.filter(JobLog.job_id.in_(old)).delete(synchronize_session=False)
     db.session.commit()
     return n

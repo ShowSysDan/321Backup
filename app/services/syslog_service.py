@@ -11,14 +11,18 @@ handler to that logger based on the SYSLOG_* settings:
 
 The remote handler builds complete syslog frames itself (PRI, timestamp,
 hostname, tag) because Python's SysLogHandler sends neither a timestamp nor a
-hostname, which most syslog servers then fill in badly. Failures to send never
-raise into the caller: a dead syslog server must not stop a backup.
+hostname, which most syslog servers then fill in badly. Frames go through a
+bounded queue to one sender thread, so a dead or silent syslog server never
+slows down or blocks the caller; failures are counted and shown as a (non-DOWN)
+alert, never raised.
 """
 import logging
 import logging.handlers
 import os
+import queue
 import socket
 import threading
+import time
 from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
@@ -61,59 +65,168 @@ def build_frame(fmt: str, facility: int, levelno: int, tag: str, msg: str,
     return f"<{pri}>1 {ts} {host} {tag} {pid} - - ﻿{msg}".encode("utf-8", "replace")
 
 
+QUEUE_MAX = 2000                # frames waiting for the sender; more are dropped (and counted)
+CONNECT_TIMEOUT = 3
+BACKOFF_MAX = 60                # seconds between reconnect attempts while the server is down
+PROBLEM_AFTER = 60              # report "syslog unreachable" after this many seconds of failures
+
+_current: "RemoteSyslogHandler | None" = None
+
+
 class RemoteSyslogHandler(logging.Handler):
+    """Sends frames from ONE background thread through a bounded queue.
+
+    emit() never touches the network: it only queues the frame (dropping it when the
+    queue is full). A syslog server that does not answer therefore never slows a job,
+    a page or a dock poll, and never holds a caller's lock (OPS-2). The sender
+    reconnects with a growing pause, resolves the host again after a failure, and
+    records since when sending fails (problem())."""
+
     def __init__(self, host: str, port: int, protocol: str, facility: int, tag: str, fmt: str):
         super().__init__()
         self.host, self.port, self.protocol = host, port, protocol
         self.facility, self.tag, self.fmt = facility, tag, fmt
         self._sock = None
+        self._addr = None
+        self._closed = False
         self._lock_io = threading.Lock()
+        self._queue: "queue.Queue[bytes | None]" = queue.Queue(maxsize=QUEUE_MAX)
+        self._thread: threading.Thread | None = None
+        self._start_lock = threading.Lock()
+        self.dropped = 0
+        self.failing_since: float | None = None
+        self.last_error = ""
+
+    # ── network (sender thread, or the Test button) ──
+    def _resolve(self):
+        infos = socket.getaddrinfo(self.host, self.port, 0,
+                                   socket.SOCK_STREAM if self.protocol == "tcp" else socket.SOCK_DGRAM)
+        return infos[0][0], infos[0][4]
 
     def _connect(self):
+        if self._addr is None:
+            self._addr = self._resolve()
+        family, addr = self._addr
         if self.protocol == "tcp":
-            s = socket.create_connection((self.host, self.port), timeout=3)
+            s = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                s.settimeout(CONNECT_TIMEOUT)
+                s.connect(addr)
+            except BaseException:
+                s.close()
+                raise
         else:
-            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            s.settimeout(3)
+            s = socket.socket(family, socket.SOCK_DGRAM)
+            s.settimeout(CONNECT_TIMEOUT)
         return s
 
+    def _send(self, sock, data: bytes) -> None:
+        if self.protocol == "tcp":
+            sock.sendall(data + b"\n")  # RFC 6587 non-transparent framing
+        else:
+            sock.sendto(data, self._addr[1])
+
+    def _drop_sock(self) -> None:
+        try:
+            if self._sock:
+                self._sock.close()
+        except OSError:
+            pass
+        self._sock = None
+        self._addr = None             # resolve again next time (DNS may have changed)
+
     def send_raw(self, data: bytes) -> None:
+        """Send one frame now (sender thread, or the settings Test button). Raises OSError."""
         with self._lock_io:
+            if self._closed:
+                # A line logged while a settings change replaced this handler: send it on a
+                # socket of its own and close it, so nothing stays open on a closed handler.
+                with self._connect() as sock:
+                    self._send(sock, data)
+                self._addr = None
+                return
             for attempt in (1, 2):
                 try:
                     if self._sock is None:
                         self._sock = self._connect()
-                    if self.protocol == "tcp":
-                        self._sock.sendall(data + b"\n")  # RFC 6587 non-transparent framing
-                    else:
-                        self._sock.sendto(data, (self.host, self.port))
+                    self._send(self._sock, data)
                     return
                 except OSError:
-                    try:
-                        if self._sock:
-                            self._sock.close()
-                    except OSError:
-                        pass
-                    self._sock = None
+                    self._drop_sock()
                     if attempt == 2:
                         raise
+
+    def _run(self) -> None:
+        backoff = 0.0
+        while True:
+            data = self._queue.get()
+            if data is None:
+                return
+            if backoff:
+                time.sleep(backoff)
+            try:
+                self.send_raw(data)
+                backoff = 0.0
+                self.failing_since = None
+            except OSError as exc:
+                self.dropped += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                if self.failing_since is None:
+                    self.failing_since = time.time()
+                backoff = min(BACKOFF_MAX, max(1.0, backoff * 2))
+
+    def _ensure_thread(self) -> None:
+        if self._thread is not None and self._thread.is_alive():
+            return
+        with self._start_lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True, name="syslog-sender")
+                self._thread.start()
 
     def emit(self, record):
         try:
             frame = build_frame(self.fmt, self.facility, record.levelno, self.tag, self.format(record))
-            self.send_raw(frame)
+            if self._closed:
+                self.send_raw(frame)
+                return
+            self._ensure_thread()
+            try:
+                self._queue.put_nowait(frame)
+            except queue.Full:
+                self.dropped += 1
         except Exception:
-            self.handleError(record)
+            self.dropped += 1          # never print tracebacks for a syslog problem
 
-    def close(self):
+    def handleError(self, record):    # counted in emit(); nothing on stderr
+        self.dropped += 1
+
+    def problem(self) -> str | None:
+        since = self.failing_since
+        if since is None or time.time() - since < PROBLEM_AFTER:
+            return None
+        when = datetime.fromtimestamp(since, timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        return (f"cannot send to the syslog server {self.host}:{self.port}/{self.protocol} since {when} "
+                f"({self.last_error}); {self.dropped} line(s) dropped. The event feed and job logs in 321Backup "
+                "are complete")
+
+    def close(self, flush_seconds: float = 2.0):
+        t = self._thread
+        if t is not None and t.is_alive():
+            try:
+                self._queue.put(None, timeout=flush_seconds)
+            except queue.Full:
+                pass
+            t.join(flush_seconds)      # lines already queued go out first
         with self._lock_io:
-            if self._sock:
-                try:
-                    self._sock.close()
-                except OSError:
-                    pass
-                self._sock = None
+            self._closed = True
+            self._drop_sock()
         super().close()
+
+
+def problem() -> str | None:
+    """'syslog unreachable since …' while the remote syslog server cannot be reached."""
+    h = _current
+    return h.problem() if h is not None and not h._closed else None
 
 
 def _remove_existing(target: logging.Logger) -> None:
@@ -127,6 +240,10 @@ def _remove_existing(target: logging.Logger) -> None:
 
 
 def apply_syslog_config(app):
+    global _current
+    _current = None
+    # A failing handler must never print a traceback per line to stderr/journald.
+    logging.raiseExceptions = False
     cfg = app.config
     app_log = logging.getLogger(APP_LOGGER)
     app_log.setLevel(logging.INFO)
@@ -161,6 +278,8 @@ def apply_syslog_config(app):
     handler.setLevel(logging.INFO)
     handler._321backup_syslog = True
     app_log.addHandler(handler)
+    if isinstance(handler, RemoteSyslogHandler):
+        _current = handler
     logger.info("syslog: → %s (facility=%s, format=%s, tag=%s)", target,
                 cfg.get("SYSLOG_FACILITY"), fmt, tag)
     return handler

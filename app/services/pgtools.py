@@ -68,11 +68,28 @@ def bin(app, name: str) -> str:  # noqa: A001 - name fixed by the module contrac
     if bin_dir:
         cand = os.path.join(bin_dir, name)
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            _check_trusted(cand)
             return cand
     found = shutil.which(name)
     if found:
+        _check_trusted(found)
         return found
     raise PgToolError(f"{name} not found in PG_BIN_DIR ({bin_dir or 'unset'}) or PATH")
+
+
+def _check_trusted(path: str) -> None:
+    """A PostgreSQL program is only run when it and its folder are owned by root (or the
+    service user itself) and nobody else can write to them: anyone able to replace
+    pg_restore would otherwise run code as the service user."""
+    me = os.geteuid()
+    for p in (os.path.realpath(path), os.path.dirname(os.path.realpath(path))):
+        try:
+            st = os.stat(p)
+        except OSError as exc:
+            raise PgToolError(f"cannot check {p}: {exc}") from exc
+        if st.st_uid not in (0, me) or st.st_mode & 0o022:
+            raise PgToolError(f"refusing to run {path}: {p} is writable by other users or not owned "
+                              "by root (fix its ownership/permissions, or point PG_BIN_DIR elsewhere in .env)")
 
 
 def _env() -> dict:

@@ -41,6 +41,13 @@ def _reset_module_state() -> None:
         drive_manager._claimed.clear()
         drive_manager._probe_cache.clear()
         drive_manager._devices = []
+        drive_manager._ambiguous_fs.clear()
+        drive_manager._reported.clear()
+    drive_manager._startup_scan = False
+    drive_manager._install_id = None
+    jobs._runner_error = None
+    from app.services import watchdog
+    watchdog._stuck_reported.clear()
     while not jobs._queue.empty():
         try:
             jobs._queue.get_nowait()
@@ -115,8 +122,9 @@ def _midday_clock(monkeypatch):
     """Restores refuse to overlap the 02:00 refresh (restore.refresh_conflict); pin the
     clock it reads to midday so the suite does not depend on when it runs."""
     from datetime import datetime, time
-    from app.services import restore
+    from app.services import restore, watchdog
     monkeypatch.setattr(restore, "_clock", lambda: datetime.combine(date.today(), time(12, 0)))
+    monkeypatch.setattr(watchdog, "_now", lambda: datetime.combine(date.today(), time(12, 0)))
 
 
 @pytest.fixture

@@ -29,6 +29,9 @@
             {% if drive.busy %}disabled{% endif %}><i class="bi bi-shield-check me-1"></i>Verify files</button>
     <button class="btn btn-sm btn-outline-secondary" data-drive-action="eject" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
             {% if drive.busy %}disabled{% endif %}><i class="bi bi-eject me-1"></i>Eject</button>
+    <button class="btn btn-sm btn-outline-danger" data-drive-action="fsck" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
+            title="Run e2fsck -p (safe automatic repairs) on the unmounted drive"
+            {% if drive.busy %}disabled{% endif %}><i class="bi bi-wrench-adjustable me-1"></i>Check &amp; repair filesystem</button>
     {% else %}
     <button class="btn btn-sm btn-outline-danger btn-forget" data-drive-id="{{ drive.id }}" data-name="{{ drive.name }}"
             data-redirect="{{ url_for('main.drives') }}"><i class="bi bi-trash me-1"></i>Forget</button>
@@ -67,6 +70,37 @@
           <dt class="col-5 text-secondary fw-normal">Last sync</dt><dd class="col-7">{{ ts(drive.last_sync_at) }} {% if drive.last_sync_status %}{{ status_badge(drive.last_sync_status) }}{% endif %}</dd>
           <dt class="col-5 text-secondary fw-normal">Last verify</dt><dd class="col-7">{{ ts(drive.last_scrub_at) }}</dd>
         </dl>
+        {% if drive.unsafe_removal_at %}
+        <div class="alert alert-danger py-2 small mt-3 mb-0">
+          <i class="bi bi-exclamation-octagon-fill me-1"></i><strong>Removed too early</strong>
+          ({{ drive.unsafe_removal_detail or 'while in use' }}) at {{ ts(drive.unsafe_removal_at) }}.
+          {% if drive.present %}It is being checked and repaired: the filesystem is checked, unfinished copies are
+          removed, and the nights it was writing are re-verified and copied again if headset still has them.
+          {% else %}Put it back in the dock: it is checked and repaired automatically before it is used again.{% endif %}
+          {% if drive.repair_nights %}<div class="text-secondary mt-1">Nights to re-check: {{ drive.repair_nights | join(', ') }}</div>{% endif %}
+        </div>
+        {% endif %}
+        {% if drive.fsck_problem %}
+        <div class="alert alert-danger py-2 small mt-3 mb-0">
+          <i class="bi bi-wrench-adjustable me-1"></i><strong>The filesystem needs a manual repair.</strong>
+          {{ drive.fsck_problem }}. 321Backup does not use this drive until it is fixed. Follow
+          "Recovering a damaged drive" in docs/OPERATIONS.md; after a successful repair press
+          <strong>Check &amp; repair filesystem</strong> again.
+        </div>
+        {% elif drive.dirty_since and not drive.busy %}
+        <div class="alert alert-warning py-2 small mt-3 mb-0">
+          <i class="bi bi-exclamation-triangle-fill me-1"></i>Not cleanly unmounted (since {{ ts(drive.dirty_since) }}):
+          the filesystem is checked with e2fsck -p before its next use.
+        </div>
+        {% endif %}
+        {% if drive.present %}
+        <div class="form-text text-secondary mt-3">
+          <strong>Check &amp; repair filesystem</strong> runs <code>e2fsck -p</code> on the unmounted drive. It
+          only makes repairs that are safe to do automatically; if it finds more, it says so and the drive is not
+          used until someone repairs it by hand. Use it when the drive was pulled while busy or will not mount.
+          Last check: {{ ts(drive.last_fsck_at) }}.
+        </div>
+        {% endif %}
         {% if drive.prune_hold %}
         <div class="alert alert-warning py-2 small mt-3 mb-0">
           <i class="bi bi-pause-circle-fill me-1"></i><strong>Pruning paused.</strong>

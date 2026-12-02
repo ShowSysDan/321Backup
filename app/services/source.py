@@ -11,9 +11,10 @@ plus one ``<db>.dump`` per database, pg_dump -Fc) and logs to ``REFRESH_LOG``::
 
 ``scan()`` mirrors every such folder into a ``SourceNight`` row and re-checks a
 night (``check_night``) only when its folder changed, its log status changed or
-it was never checked: every dump must list with ``pg_restore -l`` (and, with
-FULL_READ_VERIFY, decompress end to end, which catches a truncated dump whose
-TOC still lists), globals.sql
+it was never checked: every dump must list with ``pg_restore -l`` AND decompress
+end to end (always, whatever FULL_READ_VERIFY says: it catches a truncated dump
+whose TOC still lists), must carry table data when it has tables (a schema-only
+dump is refused), globals.sql
 must contain roles, and the folder must match a ``SHA256SUMS`` — the script's
 own if it wrote one (``sums_origin='script'``), otherwise sums computed by the
 app and kept in the catalog only (``sums_origin='app'``). The app NEVER writes
@@ -22,7 +23,12 @@ into SOURCE_ROOT.
 ``SourceNight.detail`` JSON::
 
     {"problems": [...], "warnings": [...], "sums": {name: hex}, "sizes": {name: bytes},
-     "toc": {db: {archive_created, dbname, ..., table_count, table_data_count}}}
+     "toc": {db: {archive_created, dbname, ..., table_count, table_data_count}},
+     "sums_history": [{"sums": {...}, "until": "<UTC ISO>"}, ...]}
+
+``sums_history`` keeps the earlier checksums of a night whose folder was rewritten
+under the same date (someone re-ran the refresh by hand). A drive copy made before
+the rewrite still matches one of them, so it stays restorable (DL-1).
 
 ``valid`` means the folder itself is intact (no problems). Whether the refresh
 run finished cleanly is ``log_status``; ``eligible_nights`` combines both.
@@ -34,7 +40,7 @@ import json
 import logging
 import os
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from app import db
 from app.models import SourceNight
@@ -47,6 +53,8 @@ logger = logging.getLogger(__name__)
 NIGHT_RE = r"^\d{4}-\d{2}-\d{2}$"
 _NIGHT_RE = re.compile(NIGHT_RE)
 GLOBALS_NAME = "globals.sql"
+FUTURE_NIGHT_DAYS = 1           # folders dated later than tomorrow are ignored (wrong clock)
+_future_reported: set[str] = set()
 
 _TS = r"^(\d{4}-\d{2}-\d{2})[ T]\d{2}:\d{2}:\d{2}\S*\s+"
 _START_RE = re.compile(_TS + r"=== refresh start\b(?:\s*->\s*(\S.*?))?\s*$")
@@ -148,6 +156,55 @@ def get_sums(night_row: SourceNight) -> dict[str, str]:
     return dict(sums) if isinstance(sums, dict) else {}
 
 
+SUMS_HISTORY_MAX = 10
+SHRINK_WARN_RATIO = 0.5         # a dump less than half the size of the previous night's is reported
+
+
+def _lower(sums: dict) -> dict:
+    return {str(k): str(v).lower() for k, v in (sums or {}).items()}
+
+
+def sums_history(night_row: SourceNight) -> list[dict]:
+    """Every earlier set of checksums recorded for the night (oldest first)."""
+    h = night_row.detail_dict.get("sums_history") if night_row is not None else None
+    out = []
+    for e in h if isinstance(h, list) else []:
+        if isinstance(e, dict) and isinstance(e.get("sums"), dict):
+            out.append(e)
+    return out
+
+
+def sums_known(night_row: SourceNight, sums: dict) -> str | None:
+    """Do ``sums`` equal headset's checksums for this night, now or at any earlier check?
+    Returns "current", "earlier" or None."""
+    if night_row is None or not sums:
+        return None
+    want = _lower(sums)
+    cur = get_sums(night_row)
+    if cur and _lower(cur) == want:
+        return "current"
+    for e in sums_history(night_row):
+        if _lower(e["sums"]) == want:
+            return "earlier"
+    return None
+
+
+def _carry_history(old: dict, new: dict) -> bool:
+    """Copy sums_history from the night's previous detail into the new one, adding the
+    previous sums when they differ from the new ones. Returns True when the night's
+    content changed (previous sums known and different)."""
+    hist = [e for e in (old.get("sums_history") or []) if isinstance(e, dict) and isinstance(e.get("sums"), dict)]
+    prev = old.get("sums") if isinstance(old.get("sums"), dict) else {}
+    changed = False
+    if prev and _lower(prev) != _lower(new.get("sums") or {}):
+        if not any(_lower(e["sums"]) == _lower(prev) for e in hist):
+            hist.append({"sums": prev, "until": datetime.utcnow().replace(microsecond=0).isoformat() + "Z"})
+        changed = bool(new.get("sums"))
+    if hist:
+        new["sums_history"] = hist[-SUMS_HISTORY_MAX:]
+    return changed
+
+
 def get_sizes(night_row: SourceNight) -> dict[str, int]:
     """name→size recorded when the night was checked, {} if unknown."""
     sizes = night_row.detail_dict.get("sizes") if night_row is not None else None
@@ -207,6 +264,29 @@ def check_night(app, night: SourceNight, ctx=None, progress_cb=None) -> list[str
     return problems
 
 
+def check_night_changed(app, night: SourceNight, old_detail: dict, ctx=None) -> None:
+    """After a re-check: if the night's checksums changed and a drive holds a copy of the
+    night, say so. Drive copies made before the change stay restorable (sums_history)
+    and are NOT replaced by the sync."""
+    from app.models import DriveNight
+    copies = DriveNight.query.filter_by(night=night.night).all()
+    if not copies:
+        return
+    names = ", ".join(sorted({c.drive.name for c in copies if c.drive is not None})) or "a drive"
+    msg = (f"night {night.night.isoformat()} was rewritten on headset after it was copied to {names} "
+           "(the refresh was run again under the same date?). The drive copies keep the earlier dump and "
+           "stay restorable; headset now has a different one")
+    _ctx_log(ctx, msg, "WARNING")
+    event("WARNING", "NIGHT_CHANGED_ON_HEADSET", msg, night=night.night.isoformat())
+
+
+def _previous_dump_sizes(night: SourceNight) -> dict[str, int]:
+    """Sizes of the dumps of the newest earlier VALID night, for the shrink check."""
+    prev = (SourceNight.query.filter(SourceNight.night < night.night, SourceNight.valid.is_(True))
+            .order_by(SourceNight.night.desc()).first())
+    return get_sizes(prev) if prev is not None else {}
+
+
 def _check_night(app, night: SourceNight, ctx, progress_cb) -> list[str]:
     cancel_cb = ctx.check_cancel if ctx is not None else None
     ns = night.night.isoformat()
@@ -214,11 +294,16 @@ def _check_night(app, night: SourceNight, ctx, progress_cb) -> list[str]:
     problems: list[str] = []
     warnings: list[str] = []
     detail: dict = {"problems": problems, "warnings": warnings, "sums": {}, "sizes": {}, "toc": {}}
+    old_detail = night.detail_dict
 
     if not os.path.isdir(path):
         problems.append("folder missing")
         night.present = False
         night.valid = False
+        # Keep the checksums last seen: drive copies of a rotated night are checked against them.
+        detail["sums"] = old_detail.get("sums") if isinstance(old_detail.get("sums"), dict) else {}
+        detail["sizes"] = old_detail.get("sizes") if isinstance(old_detail.get("sizes"), dict) else {}
+        _carry_history(old_detail, detail)
         night.detail = json.dumps(detail)
         return problems
 
@@ -237,6 +322,7 @@ def _check_night(app, night: SourceNight, ctx, progress_cb) -> list[str]:
         night.valid = False
         night.sums_origin = None
         detail["sizes"] = integrity.file_sizes(path, names)
+        _carry_history(old_detail, detail)       # a re-run: the earlier sums go to the history
         night.detail = json.dumps(detail)
         return problems
     if night.log_status == "failed":
@@ -255,13 +341,17 @@ def _check_night(app, night: SourceNight, ctx, progress_cb) -> list[str]:
             continue
         summary = pgtools.toc_summary(t)
         detail["toc"][dbname] = summary
-        if app.config.get("FULL_READ_VERIFY", True):
-            # pg_restore -l only reads the TOC at the start of the archive: a dump cut short
-            # (disk full, killed pg_dump) still lists fine. Decompressing it end to end does not.
-            try:
-                pgtools.full_read(app, dump, cancel_cb=cancel_cb)
-            except pgtools.PgToolError as exc:
-                problems.append(f"{dbname}.dump: unreadable: {exc}")
+        # Always, whatever FULL_READ_VERIFY says (this runs once per night): pg_restore -l
+        # only reads the TOC at the start of the archive, so a dump cut short (disk full,
+        # killed pg_dump) still lists fine. Decompressing it end to end does not.
+        try:
+            pgtools.full_read(app, dump, cancel_cb=cancel_cb)
+        except pgtools.PgToolError as exc:
+            problems.append(f"{dbname}.dump: unreadable: {exc}")
+        if (summary.get("table_count") or 0) > 0 and not (summary.get("table_data_count") or 0):
+            # pg_dump -s (or a wrong option): the dump restores to empty tables.
+            problems.append(f"{dbname}.dump has {summary.get('table_count')} table(s) but no table data "
+                            "(a schema-only dump?); it would restore empty tables")
         if summary.get("format") and summary["format"].upper() != "CUSTOM":
             problems.append(f"{dbname}.dump: format {summary['format']} (expected CUSTOM)")
         if summary.get("dbname") and summary["dbname"] != dbname:
@@ -293,6 +383,15 @@ def _check_night(app, night: SourceNight, ctx, progress_cb) -> list[str]:
                 done += os.path.getsize(fp)
             night.sums_origin = "app"
     detail["sizes"] = integrity.file_sizes(path, names)
+    prev_sizes = _previous_dump_sizes(night)
+    for name, sz in detail["sizes"].items():
+        before_sz = prev_sizes.get(name)
+        if name.endswith(".dump") and before_sz and sz < before_sz * SHRINK_WARN_RATIO:
+            msg = (f"{name} is {sz} bytes, less than half of the previous night's {before_sz} bytes: check that "
+                   "the dump is complete")
+            warnings.append(msg)
+            event("WARNING", "NIGHT_SHRUNK", msg, night=ns)
+    content_changed = _carry_history(old_detail, detail)
 
     after = _stat_dir(path)
     if after != before:
@@ -302,6 +401,8 @@ def _check_night(app, night: SourceNight, ctx, progress_cb) -> list[str]:
 
     night.valid = not problems
     night.detail = json.dumps(detail)
+    if content_changed:
+        check_night_changed(app, night, old_detail, ctx)
     return problems
 
 
@@ -325,15 +426,26 @@ def scan(app, ctx=None, force: bool = False, only=None, check: bool = True) -> l
     rows = {r.night: r for r in SourceNight.query.all()}
 
     found: dict[date, os.DirEntry] = {}
+    latest_ok = date.today() + timedelta(days=FUTURE_NIGHT_DAYS)
     try:
         with os.scandir(root) as it:
             for e in it:
                 if not _NIGHT_RE.match(e.name) or not e.is_dir(follow_symlinks=False):
                     continue
                 try:
-                    found[date.fromisoformat(e.name)] = e
+                    d = date.fromisoformat(e.name)
                 except ValueError:
                     continue
+                if d > latest_ok:
+                    # A wrong clock at 02:00: such a folder would always look newest, hide a
+                    # dead refresh from the staleness check and never be pruned.
+                    _ctx_log(ctx, f"ignoring night folder {e.name}: it is dated in the future", "WARNING")
+                    if e.name not in _future_reported:
+                        _future_reported.add(e.name)
+                        event("WARNING", "NIGHT_FUTURE", f"ignoring {os.path.join(root, e.name)}: dated in the "
+                              "future (was the clock wrong at 02:00?)", night=e.name)
+                    continue
+                found[d] = e
     except FileNotFoundError:
         _ctx_log(ctx, f"source folder {root} does not exist", "WARNING")
     except OSError as exc:
@@ -416,7 +528,8 @@ def scan(app, ctx=None, force: bool = False, only=None, check: bool = True) -> l
 def eligible_nights(app) -> list[SourceNight]:
     """Nights that may be copied to drives, newest first: present, valid, not still running,
     and — when REQUIRE_REFRESH_DONE — logged as done."""
-    q = SourceNight.query.filter(SourceNight.present.is_(True), SourceNight.valid.is_(True))
+    q = SourceNight.query.filter(SourceNight.present.is_(True), SourceNight.valid.is_(True),
+                                 SourceNight.night <= date.today() + timedelta(days=FUTURE_NIGHT_DAYS))
     if app.config.get("REQUIRE_REFRESH_DONE", True):
         q = q.filter(SourceNight.log_status == "done")
     else:

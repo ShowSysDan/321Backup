@@ -16,6 +16,16 @@ The worker calls handler(ctx, **job.params). Outcome:
   * raises anything else    → "failed"
 
 Each finished sync/scrub/verify/restore job pushes its result to Uptime Kuma.
+
+Robustness:
+  * ``run_job_now`` guards the whole life cycle: a failure to record the end of a
+    job (database error) is retried, and if it still fails the runner reports
+    itself broken (``runner_error()``; health() goes DOWN) instead of leaving a
+    job "running" for ever.
+  * ``submit(dedupe=...)`` never merges into a stale row (a "running" job this
+    process is not running): such a row is closed as failed first.
+  * ``worker_alive()`` / ``ensure_worker()`` let the watchdog (scheduler.py)
+    notice a dead worker thread and start a new one.
 """
 from __future__ import annotations
 
@@ -38,6 +48,8 @@ _current_job_id: int | None = None
 _cancel_flags: set[int] = set()
 _app = None
 _lock = threading.Lock()
+_runner_error: str | None = None       # set when the runner could not record a job's end
+FINISH_ATTEMPTS = 3
 
 
 class JobCancelled(Exception):
@@ -129,9 +141,31 @@ def register_handler(name: str, fn) -> None:
     _handlers[name] = fn
 
 
+def _close_stale(job) -> bool:
+    """A 'running' row this process is not running can never finish (its end could not
+    be recorded, or it belongs to a dead worker): mark it failed. Returns True if closed."""
+    from app import db
+    if job.status != "running" or job.id == _current_job_id:
+        return False
+    job.status = "failed"
+    job.finished_at = datetime.utcnow()
+    job.summary = "lost by the job runner (it never recorded an end); closed"
+    db.session.commit()
+    logger.error("job %s was 'running' but not being run; marked failed", job.id)
+    try:
+        from app.services.events import event
+        event("ERROR", "JOB_LOST", f"{job.kind} job #{job.id} was stuck as running and was closed", job=job.id)
+    except Exception:
+        pass
+    return True
+
+
 def submit(kind: str, handler: str, *, drive_id=None, night=None, params: dict | None = None,
-           trigger: str = "manual", dedupe: bool = True):
-    """Queue a job. With dedupe, an identical queued/running (kind, drive_id) job is returned instead."""
+           trigger: str = "manual", dedupe: bool | str = True):
+    """Queue a job. With dedupe=True an identical queued/running (kind, drive_id) job is
+    returned instead; with dedupe="queued" only a queued one is (a running job may be
+    past the point where it could do the new work, e.g. a sync whose drive was pulled
+    and reinserted). The returned existing job has ``deduped = True``."""
     from app import db
     from app.models import Job
 
@@ -139,10 +173,13 @@ def submit(kind: str, handler: str, *, drive_id=None, night=None, params: dict |
         raise ValueError(f"no job handler registered as {handler!r}")
     with _lock:
         if dedupe:
-            existing = (Job.query.filter(Job.kind == kind, Job.drive_id == drive_id,
-                                         Job.status.in_(("queued", "running")))
-                        .order_by(Job.id.desc()).first())
-            if existing:
+            statuses = ("queued",) if dedupe == "queued" else ("queued", "running")
+            for existing in (Job.query.filter(Job.kind == kind, Job.drive_id == drive_id,
+                                              Job.status.in_(statuses))
+                             .order_by(Job.id.desc()).all()):
+                if _close_stale(existing):
+                    continue
+                existing.deduped = True
                 return existing
         job = Job(kind=kind, handler=handler, drive_id=drive_id, night=night,
                   params=json.dumps(params or {}, default=str), trigger=trigger, status="queued")
@@ -190,21 +227,72 @@ def busy_drive_ids() -> set[int]:
 
 # ── Worker ───────────────────────────────────────────────────────────────
 
-def _finish(job_id: int, status: str, summary: str) -> None:
+def runner_error() -> str | None:
+    """Why the job runner is not trustworthy right now (health() reports it), or None."""
+    if _runner_error:
+        return _runner_error
+    if _worker is not None and not _worker.is_alive():
+        return "the job worker thread has stopped"
+    return None
+
+
+def worker_alive() -> bool:
+    return _worker is None or _worker.is_alive()
+
+
+def ensure_worker(app) -> bool:
+    """Start a new worker thread if the old one died. Returns True if one was started."""
+    global _worker
+    if _worker is None or _worker.is_alive():
+        return False
+    _worker = threading.Thread(target=_worker_loop, args=(app,), name="321backup-jobs", daemon=True)
+    _worker.start()
+    return True
+
+
+def _record_end(job_id: int, status: str, summary: str):
     from app import db
     from app.models import Job
-    from app.services.events import event
 
     db.session.rollback()
     job = db.session.get(Job, job_id)
     if job is None:
-        return
+        return None
     job.status = status
     job.summary = (summary or "")[:512]
     job.finished_at = datetime.utcnow()
     if status in ("ok", "warning"):
         job.progress = 100
     db.session.commit()
+    return job
+
+
+def _finish(job_id: int, status: str, summary: str) -> None:
+    global _runner_error
+    import time
+    from app import db
+    from app.services.events import event
+
+    job = None
+    for attempt in range(FINISH_ATTEMPTS):
+        try:
+            job = _record_end(job_id, status, summary)
+            break
+        except Exception as exc:
+            try:
+                db.session.rollback()
+            except Exception:
+                pass
+            logger.error("job %s: could not record its end (attempt %d): %s", job_id, attempt + 1, exc)
+            if attempt + 1 == FINISH_ATTEMPTS:
+                _runner_error = (f"could not record the end of job #{job_id} ({type(exc).__name__}: {exc}); "
+                                 "check the app database and disk space, then restart 321backup")
+                event("ERROR", "JOB_RUNNER_ERROR", _runner_error, persist=False, job=job_id)
+                return
+            time.sleep(0.2 * (attempt + 1))
+    if job is None:
+        return
+    _runner_error = None
 
     level = {"ok": "INFO", "skipped": "INFO", "warning": "WARNING",
              "cancelled": "WARNING"}.get(status, "ERROR")
@@ -230,12 +318,20 @@ def run_job_now(app, job_id: int) -> str:
     if job is None or job.status != "queued":
         return job.status if job else "missing"
     fn = _handlers.get(job.handler)
-    job.status = "running"
-    job.started_at = datetime.utcnow()
-    db.session.commit()
-    params = job.params_dict
+    _current_job_id = job_id          # before the row says "running" (see _close_stale)
+    try:
+        job.status = "running"
+        job.started_at = datetime.utcnow()
+        db.session.commit()
+        params = job.params_dict
+    except Exception as exc:
+        db.session.rollback()
+        _current_job_id = None
+        logger.exception("job %s could not be started", job_id)
+        _finish(job_id, "failed", f"could not start: {type(exc).__name__}: {exc}")
+        return "failed"
     ctx = JobContext(app, job_id)
-    _current_job_id = job_id
+    summary, status = "interrupted", "failed"
     try:
         if fn is None:
             raise RuntimeError(f"unknown handler {job.handler}")
@@ -251,12 +347,16 @@ def run_job_now(app, job_id: int) -> str:
     except Exception as exc:
         db.session.rollback()
         summary, status = f"{type(exc).__name__}: {exc}", "failed"
-        ctx.error(summary)
+        try:
+            ctx.error(summary)
+        except Exception:
+            pass
         logger.error("job %s failed:\n%s", job_id, traceback.format_exc())
     finally:
         _current_job_id = None
         _cancel_flags.discard(job_id)
-    _finish(job_id, status, summary)
+        # Always record the end, whatever happened above (including BaseException).
+        _finish(job_id, status, summary)
     return status
 
 
@@ -278,19 +378,31 @@ def _worker_loop(app):
             _queue.task_done()
 
 
-def recover_interrupted(app) -> None:
-    """Jobs left queued/running by a previous process can never finish: fail them."""
+def recover_interrupted(app) -> list:
+    """Jobs left queued/running by a previous process can never finish: fail them, with
+    an ERROR event for each job that was running (WARNING for queued ones). Returns the
+    jobs closed. The drives they used keep their dirty flag / repair list, so they are
+    checked before their next use (drive_manager)."""
     from app import db
     from app.models import Job
+    from app.services.events import event
 
     stale = Job.query.filter(Job.status.in_(("queued", "running"))).all()
     for j in stale:
+        was = j.status
         j.status = "failed"
         j.finished_at = datetime.utcnow()
-        j.summary = "interrupted by an app restart"
+        j.summary = ("interrupted: 321Backup stopped while this job was running" if was == "running"
+                     else "not started: 321Backup stopped while this job was queued")
     if stale:
         db.session.commit()
         logger.warning("jobs: marked %d interrupted job(s) failed", len(stale))
+        for j in stale:
+            running = j.summary.startswith("interrupted")
+            event("ERROR" if running else "WARNING", "JOB_INTERRUPTED",
+                  f"{j.kind} job #{j.id}" + (f" on {j.drive.name}" if j.drive else "") + f": {j.summary}",
+                  job=j.id)
+    return stale
 
 
 def init_runner(app) -> None:
@@ -299,7 +411,12 @@ def init_runner(app) -> None:
     if _worker is not None:
         return
     with app.app_context():
-        recover_interrupted(app)
+        stale = recover_interrupted(app)
+        try:
+            from app.services import watchdog
+            watchdog.startup_recovery(app, stale)
+        except Exception:
+            logger.exception("start-up recovery failed")
     _worker = threading.Thread(target=_worker_loop, args=(app,), name="321backup-jobs", daemon=True)
     _worker.start()
 

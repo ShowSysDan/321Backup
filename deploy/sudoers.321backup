@@ -1,4 +1,5 @@
-# /etc/sudoers.d/321backup  (install with: install -m 0440 -o root -g root, then visudo -cf)
-# The 321Backup service user may run exactly one command as root, without a password:
-# the privileged helper, which validates all of its own arguments.
-backup321 ALL=(root) NOPASSWD: /usr/local/sbin/321backup-helper
+# /etc/sudoers.d/321backup — TEMPLATE. install.sh replaces @RUN_USER@ with the user the
+# service runs as, checks the result with visudo -cf and installs it root:root 0440.
+# That user may run exactly one command as root without a password: the privileged
+# helper, which validates all of its own arguments.
+@RUN_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/321backup-helper

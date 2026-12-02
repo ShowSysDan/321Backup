@@ -1,4 +1,5 @@
 """Simulated dock: initialize, poll insert/remove, sync-on-insert, eject, markers."""
+import pathlib
 import json
 import os
 
@@ -30,10 +31,11 @@ def test_initialize_blank_drive(app, sim_drive):
     assert d.present and d.fs_uuid and d.capacity_bytes == 128 * 1024 ** 2 and d.notes == "offsite A"
     assert d.model == "Samsung T7" and d.bay == "2"
     fs = os.path.join(app.config["SIM_DRIVE_ROOT"], "ssd-a", "fs")
-    marker = json.load(open(os.path.join(fs, ".321backup", "drive.json")))
-    assert marker["uuid"] == d.uuid and marker["name"] == "Blue-1" and marker["format"] == 1
+    marker = json.loads(pathlib.Path(os.path.join(fs, ".321backup", "drive.json")).read_text())
+    assert marker["uuid"] == d.uuid and marker["name"] == "Blue-1" and marker["format"] == 2
+    assert marker["fs_uuid"] == d.fs_uuid and marker["install_id"] == drive_manager.install_id()
     assert os.path.isdir(os.path.join(fs, "321backup", "nights"))
-    assert open(os.path.join(app.config["SIM_DRIVE_ROOT"], "ssd-a", "label")).read().strip() == "321B-Blue-1"
+    assert pathlib.Path(os.path.join(app.config["SIM_DRIVE_ROOT"], "ssd-a", "label")).read_text().strip() == "321B-Blue-1"
     assert not os.path.exists(os.path.join(app.config["SIM_DRIVE_ROOT"], "ssd-a", ".mounted")), \
         "drives are left unmounted"
     drive_manager.poll(app)
@@ -146,13 +148,13 @@ def test_adopt_from_marker_and_unrecognized(app, initialized_drive, sim_drive):
     assert adopted.name == "Blue-1" and adopted.present
     # A 321-labelled filesystem with no marker is "unrecognized" and never adopted.
     dd = sim_drive("strange")
-    open(os.path.join(dd, "label"), "w").write("321B-Strange")
+    pathlib.Path(os.path.join(dd, "label")).write_text("321B-Strange")
     os.makedirs(os.path.join(dd, "fs"))
     drive_manager.poll(app)
     assert devices_by_key()["strange"]["kind"] == "unrecognized"
     assert Event.query.filter_by(code="DRIVE_UNRECOGNIZED").count() == 1
     foreign = sim_drive("foreign")
-    open(os.path.join(foreign, "fstype"), "w").write("exfat")
+    pathlib.Path(os.path.join(foreign, "fstype")).write_text("exfat")
     drive_manager.poll(app)
     assert devices_by_key()["foreign"]["kind"] == "foreign"
 
@@ -182,9 +184,9 @@ def test_mounted_context_and_eject(app, initialized_drive):
 def test_mount_refuses_wrong_marker(app, initialized_drive):
     d = initialized_drive("Blue-1")
     marker = os.path.join(app.config["SIM_DRIVE_ROOT"], "blue-1", "fs", ".321backup", "drive.json")
-    m = json.load(open(marker))
+    m = json.loads(pathlib.Path(marker).read_text())
     m["uuid"] = "00000000-0000-0000-0000-000000000000"
-    json.dump(m, open(marker, "w"))
+    pathlib.Path(marker).write_text(json.dumps(m))
     with pytest.raises(Exception, match="carries drive"):
         with drive_manager.mounted(app, d):
             pass

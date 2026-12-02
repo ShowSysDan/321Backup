@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import threading
+import time
 from collections import OrderedDict
 from contextlib import ExitStack
 
@@ -185,6 +186,20 @@ def _explore_error(exc: _ExploreError):
     return err(str(exc), exc.code)
 
 
+# At most this many pg_restore processes run for the explorer at once (headset has
+# 4 GB RAM and gunicorn 8 threads); more requests get 429. A CSV export holds its
+# slot (and the drive mount) until it has finished, but never longer than
+# CSV_MAX_SECONDS: a slow or stalled reader cannot keep an SSD mounted all day.
+EXPLORE_SLOTS = 2
+CSV_MAX_SECONDS = 1800
+_slots = threading.BoundedSemaphore(EXPLORE_SLOTS)
+
+
+def _take_slot() -> None:
+    if not _slots.acquire(blocking=False):
+        raise _ExploreError("the backup explorer is busy with other requests; try again in a moment", 429)
+
+
 @explore_bp.route("/toc", methods=["GET"])
 def toc():
     from app.services import drive_manager
@@ -196,6 +211,7 @@ def toc():
     dbname = request.args.get("db") or ""
     if not DB_NAME_RE.match(dbname):
         raise _ExploreError("invalid database name")
+    _take_slot()
     try:
         if drive is None:
             path = _dump_path(_headset_dir(night), dbname)
@@ -208,6 +224,8 @@ def toc():
         return err(f"pg_restore could not read the dump: {exc}", 422)
     except DriveError as exc:
         return err(str(exc), 409)
+    finally:
+        _slots.release()
 
 
 # ── Files of a night copy ────────────────────────────────────────────────
@@ -301,7 +319,9 @@ def csv_export():
     if not schema or not table:
         raise _ExploreError("schema and table are required")
 
+    _take_slot()
     stack = ExitStack()
+    stack.callback(_slots.release)
     released = {"done": False}
 
     def release():
@@ -339,10 +359,14 @@ def csv_export():
         raise
 
     def stream():
+        started = time.monotonic()
         try:
             if first:
                 yield first
             for chunk in gen:
+                if time.monotonic() - started > CSV_MAX_SECONDS:
+                    logger.warning("CSV export of %s.%s stopped after %d s", schema, table, CSV_MAX_SECONDS)
+                    break
                 yield chunk
         finally:
             release()

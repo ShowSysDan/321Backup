@@ -9,7 +9,10 @@ Each non-hidden subdirectory of SIM_DRIVE_ROOT is one "device" in the dock:
         fstype       filesystem type (default "ext4" when a label exists)
         fs_uuid      filesystem UUID, written at initialize (created on first sight
                      for hand-made labelled fixtures)
-        model, bay   optional, shown in the UI
+        model, bay   optional, shown in the UI ("bay" also stands in for the
+                     /dev/disk/by-path name the dock pin matches)
+        vendor       optional
+        fsck_exit    optional: exit code the simulated e2fsck -p returns (default 0)
         .mounted     present only while "mounted"; holds the mount path
         fs/          the filesystem contents
 
@@ -26,7 +29,7 @@ import re
 import shutil
 import uuid
 
-from .base import DEFAULT_SIM_CAPACITY, DeviceInfo, DriveBackend, DriveError, fs_label_for
+from .base import DEFAULT_SIM_CAPACITY, DeviceInfo, DriveBackend, DriveError, fs_label_for, parse_marker_text
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,12}$")
 MOUNTED_FILE = ".mounted"
@@ -65,6 +68,7 @@ class SimBackend(DriveBackend):
     def __init__(self, root: str, exclude=()):
         self.root = os.path.abspath(root)
         self.exclude = set(exclude or ())
+        self.fsck_calls: list[str] = []      # device keys checked (tests look at this)
 
     def _dir(self, dev: DeviceInfo) -> str:
         d = os.path.abspath(dev.dev_path)
@@ -113,6 +117,8 @@ class SimBackend(DriveBackend):
                 mountpoint=os.path.join(d, FS_DIR) if mounted else None,
                 bay=(_read(os.path.join(d, "bay")) or None),
                 partitions=1 if fstype else 0,
+                vendor=_read(os.path.join(d, "vendor")) or "",
+                by_path=(_read(os.path.join(d, "bay")) or None),
             ))
         return out
 
@@ -145,12 +151,21 @@ class SimBackend(DriveBackend):
         except OSError as exc:
             raise DriveError(f"unmount {mount_path}: {exc}") from exc
 
-    def initialize(self, dev: DeviceInfo, name: str) -> None:
+    def initialize(self, dev: DeviceInfo, name: str, erase_foreign: bool = False) -> None:
         if not _NAME_RE.match(name or ""):
             raise DriveError(f"invalid drive name {name!r}")
         d = self._dir(dev)
         if os.path.exists(os.path.join(d, MOUNTED_FILE)):
             raise DriveError(f"{dev.dev_path} is mounted; unmount it first")
+        fs = os.path.join(d, FS_DIR)
+        has_data = False
+        if os.path.isdir(fs):
+            with os.scandir(fs) as it:        # closed even when any() stops early
+                has_data = any(True for _ in it)
+        if not erase_foreign and (has_data or _read(os.path.join(d, "label")) or _read(os.path.join(d, "fstype"))):
+            # Same rule as the helper: without the serial confirmation only a really
+            # empty device is erased.
+            raise DriveError(f"{dev.dev_path} is not empty; confirm erasing it with its serial number")
         shutil.rmtree(os.path.join(d, FS_DIR), ignore_errors=True)
         for f in ("label", "fstype", "fs_uuid"):
             try:
@@ -161,6 +176,31 @@ class SimBackend(DriveBackend):
         _write(os.path.join(d, "fstype"), "ext4")
         _write(os.path.join(d, "fs_uuid"), str(uuid.uuid4()))
         _write(os.path.join(d, "label"), fs_label_for(name))
+
+    def probe_marker(self, dev: DeviceInfo) -> dict | None:
+        d = self._dir(dev)
+        if not (_read(os.path.join(d, "label")) or _read(os.path.join(d, "fstype"))):
+            return None
+        path = os.path.join(d, FS_DIR, ".321backup", "drive.json")
+        if os.path.islink(path) or os.path.islink(os.path.dirname(path)):
+            return None
+        text = _read(path)
+        return parse_marker_text(text) if text else None
+
+    def fsck(self, dev: DeviceInfo) -> tuple[int, str]:
+        d = self._dir(dev)
+        if os.path.exists(os.path.join(d, MOUNTED_FILE)):
+            raise DriveError(f"{dev.dev_path} is mounted; it must be unmounted for a filesystem check")
+        if not (_read(os.path.join(d, "label")) or _read(os.path.join(d, "fstype"))):
+            raise DriveError(f"{dev.dev_path} has no filesystem")
+        self.fsck_calls.append(dev.key)
+        raw = _read(os.path.join(d, "fsck_exit")) or "0"
+        try:
+            code = int(raw)
+        except ValueError:
+            code = 8
+        msg = {0: "clean", 1: "errors corrected"}.get(code, "UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY")
+        return code, f"e2fsck -p {dev.key}: {msg} (simulated)"
 
     def statvfs(self, mount_path: str) -> tuple[int, int]:
         mp = os.path.abspath(mount_path)

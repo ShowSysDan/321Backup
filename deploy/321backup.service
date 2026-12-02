@@ -1,36 +1,47 @@
-# /etc/systemd/system/321backup.service — written by install.sh (which replaces
-# /opt/321Backup with the real install folder). Keep these rules if you edit it:
+# /etc/systemd/system/321backup.service — TEMPLATE. install.sh fills in @APP_DIR@ (the repo
+# checkout, e.g. /home/<user>/321Backup), @RUN_USER@ and @RUN_GROUP@ (the user who ran
+# `sudo ./install.sh`) and writes the result. Re-run install.sh rather than editing the
+# installed copy. Keep these rules if you change this template:
 #
-#   * --workers 1: the job runner, drive poller and scheduler live inside the one
-#     worker process. A second worker would run a second scheduler and job queue,
+#   * --workers 1: the job runner, drive poller, scheduler and watchdog live inside the
+#     one worker process. A second worker would run a second scheduler and job queue,
 #     and two syncs could prune and copy the same drive at once. Never --preload.
-#   * gthread + --threads 8: a long CSV export or TOC request must not block the
-#     dashboard or the worker heartbeat (the default sync worker is killed after 30 s,
-#     taking a running copy job with it).
+#   * gthread + --threads 8: CSV exports from the backup explorer can stream for up to
+#     30 minutes, and two can run at once; the other threads keep the dashboard and the
+#     API answering. --timeout is the worker heartbeat, not a request limit: jobs run in
+#     their own thread and are not affected by it.
+#   * The app is built with the production config whatever FLASK_ENV says in .env.
 #   * NO NoNewPrivileges=, PrivateTmp=, ProtectSystem=, ProtectHome=, PrivateDevices=
 #     or other mount-namespace options: drives are mounted through sudo and the
 #     privileged helper, which needs new privileges, and mounts made inside a private
 #     mount namespace would be invisible to (and stranded from) the rest of headset.
+#     ProtectHome would also hide the app itself, which lives in the user's home.
+#   * Restart=always: a crashed process is back within seconds. On start-up the app marks
+#     interrupted jobs failed, unmounts drives left mounted and repairs docked drives.
+#     (The app does not send sd_notify heartbeats, so there is no WatchdogSec=; its own
+#     watchdog thread restarts a dead job runner or scheduler inside the process.)
 [Unit]
 Description=321Backup - nightly dump copies to grab-and-go SSDs
-Documentation=file:///opt/321Backup/README.md file:///opt/321Backup/docs/OPERATIONS.md
+Documentation=file://@APP_DIR@/README.md file://@APP_DIR@/docs/OPERATIONS.md
 After=network-online.target postgresql.service
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
 
 [Service]
 Type=simple
-User=backup321
-Group=backup321
-WorkingDirectory=/opt/321Backup
-EnvironmentFile=/opt/321Backup/.env
+User=@RUN_USER@
+Group=@RUN_GROUP@
+WorkingDirectory=@APP_DIR@
+EnvironmentFile=@APP_DIR@/.env
 Environment=PYTHONUNBUFFERED=1
-# Creates /var/lib/321backup (owned by backup321): SQLite DB and the hold flag live here.
-StateDirectory=321backup
-StateDirectoryMode=0750
-ExecStart=/opt/321Backup/venv/bin/gunicorn --workers 1 --worker-class gthread --threads 8 --timeout 300 --graceful-timeout 60 --bind 0.0.0.0:5321 --access-logfile - run:app
-Restart=on-failure
+# Hold flag (/var/lib/321backup/hold-refresh) must stay readable by the refresh script.
+UMask=0022
+ExecStart=@APP_DIR@/venv/bin/gunicorn --workers 1 --worker-class gthread --threads 8 --timeout 120 --graceful-timeout 60 --bind 0.0.0.0:5321 --access-logfile - 'app:create_app("production")'
+Restart=always
 RestartSec=5
-# A copy that is interrupted is cleaned up on the next start (*.partial folders are removed).
+# A copy that is interrupted is cleaned up on the next start (*.partial folders are removed,
+# or re-verified and put in place when they were already complete).
 TimeoutStopSec=90
 KillMode=mixed
 

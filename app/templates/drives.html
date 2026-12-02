@@ -31,8 +31,11 @@
               {% if d.present %}
                 <span class="text-success"><i class="bi bi-hdd-rack me-1"></i>in dock{% if d.bay %} (bay {{ d.bay }}){% endif %}</span>
                 {% if d.busy %}<div><span class="badge bg-danger">in use</span></div>{% endif %}
+                {% if d.unsafe_removal_at %}<div><span class="badge bg-danger" title="{{ d.unsafe_removal_detail }}">removed too early</span></div>{% endif %}
+                {% if d.fsck_problem %}<div><span class="badge bg-danger">filesystem needs repair</span></div>{% endif %}
               {% else %}
                 <span class="text-secondary"><i class="bi bi-geo-alt me-1"></i>offsite since {{ ts(d.last_seen) }}</span>
+                {% if d.unsafe_removal_at %}<div><span class="badge bg-danger" title="{{ d.unsafe_removal_detail }}">removed too early: put it back to repair</span></div>{% endif %}
               {% endif %}
             </td>
             <td class="tabular">{{ d.night_count }}</td>

@@ -2,8 +2,11 @@
 Uptime Kuma push monitor.
 
 ``push(app, "up"|"down", msg)`` sends ``GET <KUMA_PUSH_URL>?status=..&msg=..&ping=..``
-(3 s timeout, stdlib urllib). It never raises: reporting must not break the
-operation being reported. Any status/msg/ping already in the configured URL
+(stdlib urllib). It never raises and never takes longer than PUSH_DEADLINE
+seconds: the request runs in a short-lived thread, and a server that answers
+slowly or drips its response is abandoned (OPS-3), so the job worker, the
+heartbeat and the watchdog can never hang on Kuma. While an abandoned request is
+still hanging, further pushes are skipped rather than piling up threads. Any status/msg/ping already in the configured URL
 (Kuma's UI shows the URL with ``?status=up&msg=OK&ping=``) is replaced, other
 query parameters are kept. The push URL contains the monitor token, so it is
 never logged — only its host.
@@ -24,12 +27,21 @@ next heartbeat takes back). health() is DOWN when:
   * a drive holds a CORRUPT copy that a sync could replace (the night is still
     on headset) or that a scrub found in the last CORRUPT_ALERT_DAYS days, or
     the last scrub of a drive failed with no good sync/scrub of it since;
-  * no drive received a night within KUMA_STALE_HOURS.
+  * no drive received a night within KUMA_STALE_HOURS;
+  * the last sync of a drive failed (any trigger: a drive pulled mid-copy after an
+    insert sync counts too) and it has not synced fine since;
+  * anything in alerts.collect() marked ``down``: a drive removed too early and not
+    yet repaired, a filesystem e2fsck could not fix, two copies of a drive in the
+    dock, an identity conflict, a job running longer than JOB_STUCK_HOURS, a dead
+    job runner or scheduler, today's 02:00 refresh failed or missing, an overdue
+    daily sync, or a refresh hold older than 20 h.
 """
 from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -37,7 +49,9 @@ from datetime import datetime, time as dtime, timedelta
 
 logger = logging.getLogger(__name__)
 
-TIMEOUT_SECONDS = 3
+TIMEOUT_SECONDS = 3            # per socket operation
+PUSH_DEADLINE = 10             # whole push, from connect to the last byte read
+MAX_HANGING = 2                # abandoned push threads still running before pushes are skipped
 MSG_MAX = 250
 SOURCE_STALE_HOURS = 30
 DAILY_BATCH_WINDOW = timedelta(hours=1)   # sync jobs queued by one daily run
@@ -71,14 +85,12 @@ def push(app, status: str, msg: str, ping_ms=None) -> tuple[bool, str]:
         version = app.config.get("APP_VERSION", "")
         req = urllib.request.Request(url, method="GET", headers={"User-Agent": f"321Backup/{version}"})
         try:
-            with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
-                body = resp.read(4096).decode("utf-8", "replace")
-                code = resp.status
+            code, body = _request_with_deadline(req, host)
         except urllib.error.HTTPError as exc:
-            body = exc.read(4096).decode("utf-8", "replace") if exc.fp else ""
-            detail = _kuma_msg(body) or exc.reason
+            body = getattr(exc, "body_text", "")
+            detail = _kuma_msg(body) or ("redirect (not followed)" if 300 <= exc.code < 400 else "")
             logger.warning("kuma push to %s failed: HTTP %s %s", host, exc.code, detail)
-            return False, f"HTTP {exc.code}: {detail}"
+            return False, f"HTTP {exc.code}" + (f": {detail}" if detail else "")
         except (urllib.error.URLError, OSError) as exc:
             reason = getattr(exc, "reason", exc)
             logger.warning("kuma push to %s failed: %s", host, reason)
@@ -97,14 +109,83 @@ def push(app, status: str, msg: str, ping_ms=None) -> tuple[bool, str]:
         return False, f"push failed: {type(exc).__name__}: {exc}"
 
 
+_hanging_lock = threading.Lock()
+_hanging: list[threading.Thread] = []
+
+
+class PushTimeout(OSError):
+    pass
+
+
+def _read_limited(resp, deadline: float, limit: int = 4096) -> bytes:
+    """Read at most ``limit`` bytes, giving up at ``deadline`` (a dripping response)."""
+    chunks, n = [], 0
+    while n < limit:
+        if time.monotonic() > deadline:
+            raise PushTimeout(f"response still incomplete after {PUSH_DEADLINE} s")
+        b = resp.read1(min(512, limit - n)) if hasattr(resp, "read1") else resp.read(limit - n)
+        if not b:
+            break
+        chunks.append(b)
+        n += len(b)
+    return b"".join(chunks)
+
+
+def _request_with_deadline(req, host: str) -> tuple[int, str]:
+    """(HTTP status, body) of ``req``, or an exception, within PUSH_DEADLINE seconds."""
+    with _hanging_lock:
+        _hanging[:] = [t for t in _hanging if t.is_alive()]
+        if len(_hanging) >= MAX_HANGING:
+            raise PushTimeout(f"an earlier push to {host} is still waiting for an answer; skipped")
+    result: dict = {}
+    deadline = time.monotonic() + PUSH_DEADLINE
+
+    def work():
+        try:
+            with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as resp:
+                result["body"] = _read_limited(resp, deadline).decode("utf-8", "replace")
+                result["code"] = resp.status
+        except BaseException as exc:          # handed to the caller
+            if isinstance(exc, urllib.error.HTTPError):
+                try:
+                    exc.body_text = _read_limited(exc, deadline).decode("utf-8", "replace") if exc.fp else ""
+                except Exception:
+                    exc.body_text = ""
+            result["exc"] = exc
+
+    t = threading.Thread(target=work, daemon=True, name="kuma-push")
+    t.start()
+    t.join(PUSH_DEADLINE + 0.5)
+    if t.is_alive():
+        with _hanging_lock:
+            _hanging.append(t)
+        raise PushTimeout(f"no complete answer within {PUSH_DEADLINE} s")
+    if "exc" in result:
+        raise result["exc"]
+    return result["code"], result["body"]
+
+
 def _kuma_msg(body: str) -> str:
+    """Kuma's own JSON "msg" (e.g. "Monitor not found or not active."). Any other
+    response body is never passed on: the push target is a server-side request, and
+    echoing bodies would turn the Test button into a reader of internal pages."""
     try:
         data = json.loads(body)
     except ValueError:
-        return body.strip()[:200]
+        return ""
     if isinstance(data, dict):
-        return str(data.get("msg") or "")[:200]
+        return " ".join(str(data.get("msg") or "").split())[:120]
     return ""
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Kuma answers a push directly; a redirect is reported, never followed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _night_age_hours(night) -> float:
@@ -161,6 +242,25 @@ def health(app) -> tuple[bool, str]:
         if failed:
             names = ", ".join(sorted({j.drive.name if j.drive else f"#{j.id}" for j in failed}))
             problems.append(f"last daily sync failed ({names})")
+            daily_failed_drives = {j.drive_id for j in failed}
+        else:
+            daily_failed_drives = set()
+    else:
+        daily_failed_drives = set()
+
+    # Any trigger: the newest finished sync of each drive failed and nothing fixed it since.
+    other_failed = []
+    for (drive_id,) in Job.query.filter(Job.kind == "sync", Job.drive_id.isnot(None)) \
+            .with_entities(Job.drive_id).distinct().all():
+        if drive_id in daily_failed_drives:
+            continue
+        last = (Job.query.filter(Job.kind == "sync", Job.drive_id == drive_id,
+                                 Job.status.in_(("ok", "warning", "failed", "skipped")))
+                .order_by(Job.id.desc()).first())
+        if last is not None and last.status == "failed" and not _fixed_since(last, ("sync",), _GOOD + ("skipped",)):
+            other_failed.append(last.drive.name if last.drive else f"#{last.id}")
+    if other_failed:
+        problems.append(f"last sync failed ({', '.join(sorted(other_failed))})")
 
     # Last verify restore.
     last_verify = (Job.query.filter(Job.kind == "verify_restore",
@@ -207,6 +307,15 @@ def health(app) -> tuple[bool, str]:
         # report the newest night held by any drive instead.
         newest_held = (_newest_good_night() or newest_copy.night)
         notes.append(f"newest copy {newest_held.isoformat()}")
+
+    try:
+        from app.services import alerts
+        for a in alerts.collect(app):
+            if a.down and a.short not in problems:
+                problems.append(a.short)
+    except Exception as exc:
+        logger.exception("alerts for health failed")
+        problems.append(f"health check incomplete ({type(exc).__name__})")
 
     if problems:
         return False, "; ".join(problems)

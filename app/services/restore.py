@@ -23,13 +23,28 @@ Two job handlers:
   optionally setting the *hold flag* first so the 02:00 refresh does not wipe
   the recovered databases (requires the patch in docs/SCRIPT_PATCH.md).
 
-Restore semantics follow refresh-test-db.sh: an existing target is dropped
-``WITH (FORCE)`` (PG13+); original names are recreated by ``pg_restore
---create -d postgres`` (keeps the dump's owner/encoding/locale); any other
-name is created ``TEMPLATE template0`` and restored into. Owners are kept: if
-a role the dump references is missing, ``globals.sql`` is applied first
-("already exists" errors filtered). pg_restore runs without --exit-on-error;
-a non-zero exit is counted and reported (database present, but check it).
+Restore semantics follow refresh-test-db.sh: original names are recreated by
+``pg_restore --create -d postgres`` (keeps the dump's owner/encoding/locale); any
+other name is created ``TEMPLATE template0`` and restored into. Owners are kept:
+if a role the dump references is missing, ``globals.sql`` is applied first
+("already exists" errors filtered). pg_restore runs without --exit-on-error.
+
+Replace mode never drops the live database first. The dump is read end to end,
+the live database is renamed to ``<db>_321old``, the dump is restored with
+``--create``, and only when pg_restore exits 0 is ``<db>_321old`` dropped. Any
+failure (non-zero exit, cancel, crash of the restore) drops the half-restored
+database and renames ``<db>_321old`` back, and the job fails. Suffix mode never
+drops anything: if ``<db>_rYYYYMMDD`` already exists (an earlier recovery that
+people may be working in), the next free name ``<db>_rYYYYMMDD_2`` ... is used.
+Only ``_321verify`` databases (the weekly verify's own) are dropped and recreated.
+
+Trust: a headset night is restored only when 321Backup checked it and found it
+valid, unless the request carries a typed override (``allow_unchecked``). A drive
+copy is restored only when this installation copied it (DriveNight.origin
+"copied" and the manifest recorded at copy time) or its checksums equal headset's
+for that night, now or before the night was rewritten (source.sums_known);
+otherwise only with a typed override (``allow_untrusted``), and then globals.sql
+from that copy is never applied.
 
 Identifier safety: database names come only from dump file names / the TOC
 header and must match ``DB_NAME_RE``; target names are built only from those
@@ -421,10 +436,12 @@ def compare(app, restored_db: str, reference_db: str | None, toc: dict, count_ro
                 continue
             if r_n == f_n:
                 continue
-            if r_n == 0 and f_n > 0 and k in with_data:
+            if r_n == 0 and f_n > 0:
+                # Failed whether or not the TOC has TABLE DATA for it: a dump without the
+                # data (pg_dump -s, --exclude-table-data) is not a usable backup of it.
                 empty += 1
                 mismatches.append({"table": _tname(k), "restored": 0, "reference": f_n,
-                                   "issue": "restored empty"})
+                                   "issue": "restored empty" if k in with_data else "no table data in dump"})
             else:
                 mismatches.append({"table": _tname(k), "restored": r_n, "reference": f_n,
                                    "issue": "row count"})
@@ -434,6 +451,8 @@ def compare(app, restored_db: str, reference_db: str | None, toc: dict, count_ro
         issues.append(f"{len(missing)} table(s) from the dump missing after restore")
     if empty:
         issues.append(f"{empty} table(s) restored empty while the reference has rows")
+    if expected and not with_data:
+        issues.append("the dump has tables but no table data (schema-only?)")
     rc_diff = sum(1 for m in mismatches if m["issue"] == "row count")
     if rc_diff:
         issues.append(f"{rc_diff} table(s) with different row counts")
@@ -453,7 +472,7 @@ def compare(app, restored_db: str, reference_db: str | None, toc: dict, count_ro
         if obj_diff:
             issues.append("object counts differ: " + ", ".join(obj_diff))
 
-    severity = "failed" if (missing or empty) else ("warning" if issues else "ok")
+    severity = "failed" if (missing or empty or (expected and not with_data)) else ("warning" if issues else "ok")
     mode = (f"compared with {reference_db}" if ref is not None else
             "checked against the dump TOC only" + (f" (reference {reference_db} not found locally)"
                                                     if reference_db and reference_db != restored_db else ""))
@@ -489,7 +508,7 @@ def _verify_night_dir(ctx, path: str, expected: dict | None, what: str) -> None:
         raise RestoreError(f"{what}: no SHA256SUMS to verify against")
     total, _ = integrity.dir_size(path)
     ctx.info(f"verifying {what} against SHA256SUMS ({len(expected)} files, {_fmt_bytes(total)})")
-    problems = integrity.verify_dir(path, expected, cancel_cb=_throttled_cancel(ctx))
+    problems = integrity.verify_dir(path, expected, cancel_cb=_throttled_cancel(ctx), raise_unreadable=True)
     if problems:
         for p in problems[:20]:
             ctx.error(f"{what}: {p}")
@@ -505,8 +524,63 @@ def _drive_night_dir(mount: str, night: date) -> str:
         raise RestoreError(str(exc)) from exc
 
 
-def _open_drive_night(app, ctx, stack: ExitStack, drive: Drive, night: date) -> str:
-    """Mount (registered on ``stack``) and verify a drive's copy of ``night``; returns its path."""
+def _trusted_sums(drive: Drive, night: date, path: str, sums: dict) -> tuple[bool, str]:
+    """Do the drive's own checksums match what THIS system recorded? A drive leaves the
+    building, so SHA256SUMS on it proves nothing about who wrote it. Returns (trusted, why).
+
+    1. The copy-time record first: a night this installation copied and verified
+       (DriveNight.origin == "copied") whose manifest.json is the one recorded then and
+       whose sums equal SHA256SUMS is trusted, whatever headset holds for that date now
+       (it may have been re-dumped or truncated since: the drive copy is then the good one).
+    2. Otherwise (adopted copies, rows from older versions, a changed manifest): trusted
+       only when headset's catalog has the same sums for that night, now or before the
+       night was rewritten (source.sums_known)."""
+    from app.services import sync as sync_svc
+    low = {k: v.lower() for k, v in (sums or {}).items()}
+    dn = DriveNight.query.filter_by(drive_id=drive.id, night=night).first()
+    copy_problem = None
+    if dn is not None and dn.origin == "copied" and dn.manifest_sha256:
+        if sync_svc.manifest_sha256(path) != dn.manifest_sha256:
+            copy_problem = "manifest.json differs from the one recorded when the night was copied"
+        else:
+            m, _ = sync_svc.load_manifest(path, night)
+            if m is None or {k: v.lower() for k, v in sync_svc.manifest_sums(m).items()} != low:
+                copy_problem = "manifest.json and SHA256SUMS disagree"
+            else:
+                sn = SourceNight.query.filter_by(night=night).first()
+                note = ""
+                if sn is not None and source_svc.get_sums(sn) and source_svc.sums_known(sn, low) != "current":
+                    note = ("; headset's copy of that night has changed since (re-dumped or damaged), "
+                            "this drive copy holds the dump as it was copied")
+                return True, "copied and verified by this installation (manifest recorded at copy time)" + note
+    sn = SourceNight.query.filter_by(night=night).first()
+    known = source_svc.sums_known(sn, low)
+    if known == "current":
+        return True, "checksums match headset's catalog"
+    if known == "earlier":
+        return True, "checksums match headset's catalog for that night as it was before it was rewritten"
+    if copy_problem:
+        return False, copy_problem
+    if dn is None:
+        return False, "no record of this copy in 321Backup"
+    if dn.origin == "copied":
+        return False, "no manifest was recorded for this copy"
+    if source_svc.get_sums(sn) if sn is not None else False:
+        return False, "its checksums differ from every set headset's catalog has had for that night"
+    return False, ("the copy was found on the drive (adopted), not copied by this installation, and headset's "
+                   "catalog has no checksums for that night to compare with")
+
+
+def _open_drive_night(app, ctx, stack: ExitStack, drive: Drive, night: date, gstate: dict | None = None,
+                      allow_untrusted: bool = False) -> str:
+    """Mount (registered on ``stack``) and verify a drive's copy of ``night``; returns its path.
+
+    The files must match the drive's SHA256SUMS, and those must match what this system
+    recorded (_trusted_sums); otherwise the restore is refused, unless ``allow_untrusted``
+    (a typed override in the request): the copy is then only checked against its own
+    SHA256SUMS and ``gstate["trusted"]`` is False, so its globals.sql is never applied.
+    A read error (drive pulled, flaky bay) fails the restore without marking the copy
+    corrupt."""
     if not drive.present:
         raise RestoreError(f"drive {drive.name} is not in the dock")
     ctx.info(f"mounting drive {drive.name}")
@@ -518,8 +592,27 @@ def _open_drive_night(app, ctx, stack: ExitStack, drive: Drive, night: date) -> 
         sums = integrity.read_sums(path)
     except ValueError as exc:
         raise RestoreError(f"drive {drive.name} night {night}: malformed SHA256SUMS: {exc}") from exc
+    trusted, why = _trusted_sums(drive, night, path, sums or {})
+    if not trusted and not allow_untrusted:
+        raise RestoreError(f"drive {drive.name} night {night} is not restored: {why}. Only copies this "
+                           "installation made, or whose checksums match headset's, are restored from an SSD "
+                           "without a typed confirmation")
+    if trusted:
+        ctx.info(f"drive {drive.name} night {night}: {why}")
+    else:
+        msg = (f"drive {drive.name} night {night} is NOT verified against anything 321Backup recorded ({why}); "
+               "restoring it because the request confirmed it. Its globals.sql is not applied")
+        ctx.warn(msg)
+        event("WARNING", "RESTORE_UNTRUSTED_COPY", msg, drive=drive.name, night=night.isoformat())
+    if not sums:
+        raise RestoreError(f"drive {drive.name} night {night} has no SHA256SUMS; nothing to verify it against")
+    if gstate is not None:
+        gstate["trusted"] = bool(trusted)
     try:
         _verify_night_dir(ctx, path, sums, f"drive {drive.name} night {night}")
+    except integrity.UnreadableError as exc:
+        raise RestoreError(f"drive {drive.name} could not be read ({exc}); it was removed or has a read "
+                           "error. The copy was not marked bad") from exc
     except RestoreError as exc:
         dn = DriveNight.query.filter_by(drive_id=drive.id, night=night).first()
         if dn is not None and sums:
@@ -531,10 +624,40 @@ def _open_drive_night(app, ctx, stack: ExitStack, drive: Drive, night: date) -> 
     return path
 
 
-def _open_headset_night(app, ctx, night: date) -> str:
+def headset_night_problem(app, night: date) -> str | None:
+    """Why a headset night must not be restored without a typed override, or None:
+    321Backup checked it and found it invalid, or it is still being written. A night
+    not checked yet is not a problem here: the restore job checks it first."""
+    row = SourceNight.query.filter_by(night=night).first()
+    if row is None or row.checked_at is None:
+        return None
+    if row.log_status == "running":
+        return f"night {night} on headset is still being written by the 02:00 refresh"
+    if not row.valid:
+        probs = row.detail_dict.get("problems") or ["invalid"]
+        return f"night {night} on headset is INVALID: " + "; ".join(str(p) for p in probs[:3])
+    return None
+
+
+def _open_headset_night(app, ctx, night: date, allow_unchecked: bool = False) -> str:
     path = source_svc.night_path(app, night)
     if not os.path.isdir(path):
         raise RestoreError(f"night {night} not found on headset ({path})")
+    row = SourceNight.query.filter_by(night=night).first()
+    if row is None or row.checked_at is None or not row.present:
+        ctx.info(f"night {night} on headset has not been checked yet: checking it before restoring")
+        source_svc.scan(app, ctx=ctx, force=True, only=night)
+        db.session.commit()
+    problem = headset_night_problem(app, night)
+    row = SourceNight.query.filter_by(night=night).first()
+    if problem is None and (row is None or row.checked_at is None):
+        problem = f"night {night} on headset could not be checked"
+    if problem and not allow_unchecked:
+        raise RestoreError(f"{problem}. Not restored: a damaged dump can leave a database half restored. "
+                           "Restore it anyway only with the typed confirmation, or pick another night")
+    if problem:
+        ctx.warn(f"{problem}; restoring because the request confirmed it")
+        event("WARNING", "RESTORE_UNCHECKED_NIGHT", problem, night=night.isoformat())
     try:
         sums = integrity.read_sums(path)
     except ValueError as exc:
@@ -547,23 +670,101 @@ def _open_headset_night(app, ctx, night: date) -> str:
     if sums:
         ctx.info(f"using {origin} checksums for headset night {night}")
         _verify_night_dir(ctx, path, sums, f"headset night {night}")
-    else:
+    elif allow_unchecked:
         ctx.warn(f"headset night {night} has no SHA256SUMS and was never checked by 321Backup: "
                  f"restoring WITHOUT checksum verification")
+    else:
+        raise RestoreError(f"headset night {night} has no checksums to verify it against")
     return path
 
 
 # ── Restore one database ─────────────────────────────────────────────────
 
+OLD_SUFFIX = "_321old"
+_RENAME_ATTEMPTS = 5
+
+
+def rename_database(app, old: str, new: str) -> None:
+    """ALTER DATABASE old RENAME TO new, ending other sessions on ``old`` first (a rename
+    needs the database to be idle). Retries a few times if someone reconnects."""
+    _valid_db(old)
+    _valid_db(new)
+    if old in PROTECTED_DBS or new in PROTECTED_DBS:
+        raise RestoreError(f"refusing to rename {old} to {new}")
+    last = None
+    for attempt in range(_RENAME_ATTEMPTS):
+        try:
+            pgtools.run_sql(app, "postgres",
+                            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                            "WHERE datname = :'old' AND pid <> pg_backend_pid();", params={"old": old})
+            pgtools.exec_sql(app, "postgres", 'ALTER DATABASE :"old" RENAME TO :"new";',
+                             params={"old": old, "new": new})
+            return
+        except pgtools.PgToolError as exc:
+            last = exc
+            time.sleep(0.5 * (attempt + 1))
+    raise RestoreError(f"could not rename database {old} to {new}: {last}")
+
+
+def _replace_restore(app, ctx, dump: str, base: str, target: str) -> dict:
+    """Replace ``target`` with the dump without ever leaving the cluster with neither:
+    full read, rename the live database aside, pg_restore --create, then drop the old
+    one only on success. Any failure puts the old database back and raises RestoreError."""
+    aside = target_name(target, OLD_SUFFIX)
+    if database_exists(app, aside):
+        raise RestoreError(f"a database {aside} already exists: it is the previous {target} left by an "
+                           f"interrupted replace restore. Check it, then rename it back to {target} or drop it "
+                           "by hand before trying again")
+    ctx.info(f"{base}: reading the whole dump before touching {target}")
+    try:
+        pgtools.full_read(app, dump, cancel_cb=_throttled_cancel(ctx))
+    except pgtools.PgToolError as exc:
+        raise RestoreError(f"{base}.dump cannot be read end to end ({exc}); {target} was not touched") from exc
+    had_old = database_exists(app, target)
+    if had_old:
+        ctx.info(f"moving the current {target} aside as {aside} until the restore has succeeded")
+        rename_database(app, target, aside)
+
+    def _put_back(why: str) -> str:
+        if not had_old:
+            return f"{target} did not exist before; the partly restored {target} was kept for inspection"
+        try:
+            if database_exists(app, target):
+                drop_database(app, target)
+            rename_database(app, aside, target)
+        except (RestoreError, pgtools.PgToolError) as exc:
+            msg = (f"could not put the original {target} back after {why}: {exc}. It is still there as "
+                   f"{aside}: rename it back by hand (ALTER DATABASE \"{aside}\" RENAME TO \"{target}\")")
+            ctx.error(msg)
+            event("ERROR", "RESTORE_ROLLBACK_FAILED", msg, db=target)
+            return msg
+        return f"the original {target} was put back unchanged"
+
+    ctx.info(f"restoring {base} with pg_restore --create")
+    try:
+        res = pg_restore(app, ctx, dump, target, create=True)
+    except BaseException as exc:
+        ctx.warn(f"{base}: restore stopped ({type(exc).__name__}); {_put_back('the restore stopped')}")
+        raise
+    if res["rc"] != 0:
+        back = _put_back("pg_restore failed")
+        raise RestoreError(f"pg_restore {base} exited {res['rc']} with {res['errors']} error(s); {back}. "
+                           "Restore it in suffix mode to inspect the errors next to the original")
+    if had_old:
+        drop_database(app, aside)
+    return res
+
+
 def restore_database(app, ctx, night_dir: str, base: str, target: str | None,
                      globals_state: dict) -> dict:
     """Restore ``<night_dir>/<base>.dump``.
 
-    ``target=None`` → replace mode: drop the dump's own database name and
-    ``pg_restore --create``. Otherwise ``target`` (≠ base) is dropped if present,
-    created from template0 and restored into.
-    ``globals_state`` = {"path": str|None, "applied": bool} is shared across the
-    databases of one job so globals.sql is applied at most once.
+    ``target=None`` → replace mode: the dump's own database name is replaced safely
+    (_replace_restore). Otherwise ``target`` (≠ base) is created from template0 and
+    restored into; it must not exist yet, except a ``_321verify`` database, which is
+    dropped first.
+    ``globals_state`` = {"path": str|None, "applied": bool, "trusted": bool} is shared
+    across the databases of one job so globals.sql is applied at most once.
     Returns {"target", "toc", "rc", "errors", "seconds"}."""
     _valid_db(base)
     dump = os.path.join(night_dir, f"{base}.dump")
@@ -586,7 +787,11 @@ def restore_database(app, ctx, night_dir: str, base: str, target: str | None,
             raise RestoreError(f"refusing to restore {base} over {target}")
 
     missing = missing_roles(app, toc)
-    if missing and not globals_state.get("applied"):
+    if missing and not globals_state.get("applied") and not globals_state.get("trusted", True):
+        ctx.warn(f"{base}: role(s) {', '.join(missing[:10])} missing locally; {GLOBALS_NAME} from this "
+                 "copy is not applied (it is not verified against anything 321Backup recorded): create the "
+                 "roles by hand if needed")
+    elif missing and not globals_state.get("applied"):
         gpath = globals_state.get("path")
         if gpath and os.path.isfile(gpath):
             ctx.warn(f"{base}: role(s) {', '.join(missing[:10])} missing locally — "
@@ -601,16 +806,15 @@ def restore_database(app, ctx, night_dir: str, base: str, target: str | None,
                  f"objects will fail and be counted as restore errors")
 
     t0 = time.monotonic()
-    if database_exists(app, target):
-        # Expected when replacing or re-verifying; worth a warning when it may discard
-        # an earlier recovery restore (<db>_rYYYYMMDD).
-        ctx.log(f"dropping existing database {target} (WITH FORCE)",
-                "INFO" if replace or target.endswith(VERIFY_SUFFIX) else "WARNING")
-        drop_database(app, target)
     if replace:
-        ctx.info(f"restoring {base} with pg_restore --create")
-        res = pg_restore(app, ctx, dump, target, create=True)
+        res = _replace_restore(app, ctx, dump, base, target)
     else:
+        if database_exists(app, target):
+            if not target.endswith(VERIFY_SUFFIX):
+                raise RestoreError(f"database {target} already exists; not dropping it (an earlier recovery "
+                                   "restore may be in use)")
+            ctx.info(f"dropping the previous verify database {target}")
+            drop_database(app, target)
         create_database(app, target)
         ctx.info(f"restoring {base} into {target}")
         res = pg_restore(app, ctx, dump, target, create=False)
@@ -621,6 +825,16 @@ def restore_database(app, ctx, night_dir: str, base: str, target: str | None,
     else:
         ctx.info(f"restored {base} → {target} in {secs:.0f}s")
     return {"target": target, "toc": toc, "rc": res["rc"], "errors": res["errors"], "seconds": secs}
+
+
+def free_suffix_target(app, base: str, suffix: str, taken: set[str]) -> str:
+    """``<base><suffix>``, or ``<base><suffix>_2`` ... when that database already exists
+    (an earlier recovery of the same night: never dropped)."""
+    for i in range(1, 100):
+        name = target_name(base, suffix if i == 1 else f"{suffix}_{i}")
+        if name not in taken and not database_exists(app, name):
+            return name
+    raise RestoreError(f"no free database name for {base}{suffix} (tried _2 to _99)")
 
 
 # ── Hold flag ────────────────────────────────────────────────────────────
@@ -848,7 +1062,7 @@ def run_verify_restore(ctx, night=None, drive_id=None) -> str:
         bases = dumps_in_dir(path)
         if not bases:
             raise RestoreError(f"night {nd} on {drive.name} contains no .dump files")
-        gstate = {"path": os.path.join(path, GLOBALS_NAME), "applied": False}
+        gstate = {"path": os.path.join(path, GLOBALS_NAME), "applied": False, "trusted": True}
         if mode != "replace":
             targets = {b: target_name(b, VERIFY_SUFFIX) for b in bases}
             if len(set(targets.values())) != len(targets):
@@ -929,8 +1143,13 @@ def run_verify_restore(ctx, night=None, drive_id=None) -> str:
 # ── Job: recovery restore ────────────────────────────────────────────────
 
 def run_restore(ctx, source: str, night, drive_id=None, databases=None, mode: str = "suffix",
-                include_globals: bool = False, hold: bool = False) -> str:
-    """Job handler: restore a night into the local cluster for recovery."""
+                include_globals: bool = False, hold: bool = False, allow_unchecked: bool = False,
+                allow_untrusted: bool = False) -> str:
+    """Job handler: restore a night into the local cluster for recovery.
+
+    ``allow_unchecked`` / ``allow_untrusted`` are set only by a request that carried the
+    typed confirmation (api.restore): restore a headset night that is not known valid,
+    or a drive copy this installation cannot vouch for."""
     app = ctx.app
     if source not in ("headset", "drive"):
         raise RestoreError(f"invalid source {source!r} (headset|drive)")
@@ -948,72 +1167,103 @@ def run_restore(ctx, source: str, night, drive_id=None, databases=None, mode: st
             raise RestoreError("databases must be a list")
         databases = [_valid_db(d) for d in databases]
 
-    if hold:
-        set_hold(app, True, f"recovery restore of {nd} (job {ctx.job_id})")
-        ctx.warn(f"HOLD SET: the 02:00 refresh-test-db.sh run is PAUSED until the hold is released "
-                 f"in 321Backup ({_hold_path(app)})")
-        if not hold_status(app)["script_patched"]:
-            ctx.warn(f"{REFRESH_SCRIPT} does not check the hold flag (see docs/SCRIPT_PATCH.md): "
-                     f"the 02:00 refresh WILL still overwrite the test databases")
+    hold_set_here = False       # this job turned the hold on (it was off before)
+    touched = False             # a database or role was changed
+    try:
+        with ExitStack() as stack:
+            gstate = {"applied": False, "trusted": True}
+            if source == "drive":
+                if drive_id is None:
+                    raise RestoreError("drive_id is required for source 'drive'")
+                drive = db.session.get(Drive, int(drive_id))
+                if drive is None:
+                    raise RestoreError(f"drive #{drive_id} does not exist")
+                path = _open_drive_night(app, ctx, stack, drive, nd, gstate, allow_untrusted=allow_untrusted)
+                where = f"drive {drive.name}"
+            else:
+                path = _open_headset_night(app, ctx, nd, allow_unchecked=allow_unchecked)
+                where = "headset"
+            available = dumps_in_dir(path)
+            bases = available if not databases else databases
+            unknown = sorted(set(bases) - set(available))
+            if unknown:
+                raise RestoreError(f"not in night {nd}: {', '.join(unknown)}")
+            if not bases:
+                raise RestoreError(f"night {nd} on {where} contains no .dump files")
+            if include_globals and not gstate["trusted"]:
+                raise RestoreError(f"{GLOBALS_NAME} of this copy is not applied: the copy is not verified "
+                                   "against anything 321Backup recorded and globals.sql runs as a superuser. "
+                                   "Untick 'include globals', or inspect the file and apply it by hand")
 
-    with ExitStack() as stack:
-        if source == "drive":
-            if drive_id is None:
-                raise RestoreError("drive_id is required for source 'drive'")
-            drive = db.session.get(Drive, int(drive_id))
-            if drive is None:
-                raise RestoreError(f"drive #{drive_id} does not exist")
-            path = _open_drive_night(app, ctx, stack, drive, nd)
-            where = f"drive {drive.name}"
-        else:
-            path = _open_headset_night(app, ctx, nd)
-            where = "headset"
-        available = dumps_in_dir(path)
-        bases = available if not databases else databases
-        unknown = sorted(set(bases) - set(available))
-        if unknown:
-            raise RestoreError(f"not in night {nd}: {', '.join(unknown)}")
-        if not bases:
-            raise RestoreError(f"night {nd} on {where} contains no .dump files")
+            suffix = f"_r{nd.strftime('%Y%m%d')}"
+            targets: dict[str, str | None] = {}
+            for b in bases:
+                if mode == "replace":
+                    targets[b] = None
+                    continue
+                t = free_suffix_target(app, b, suffix, set(v for v in targets.values() if v))
+                if t != target_name(b, suffix):
+                    ctx.info(f"{target_name(b, suffix)} already exists (an earlier recovery restore); it is kept "
+                             f"and {b} is restored as {t}")
+                targets[b] = t
+            if mode == "suffix" and len(set(targets.values())) != len(targets):
+                raise RestoreError("database names collide after truncation to 63 characters")
+            ctx.info(f"restoring {len(bases)} database(s) of night {nd} from {where}, mode {mode}: "
+                     + ", ".join(f"{b} → {targets[b] or b}" for b in bases))
 
-        suffix = f"_r{nd.strftime('%Y%m%d')}"
-        targets = {b: (None if mode == "replace" else target_name(b, suffix)) for b in bases}
-        if mode == "suffix" and len(set(targets.values())) != len(targets):
-            raise RestoreError("database names collide after truncation to 63 characters")
-        ctx.info(f"restoring {len(bases)} database(s) of night {nd} from {where}, mode {mode}: "
-                 + ", ".join(f"{b} → {targets[b] or b}" for b in bases))
+            # The night is open and verified: only now hold the 02:00 refresh. A restore
+            # that fails before this point never leaves a hold behind.
+            if hold:
+                was_on = hold_status(app)["on"]
+                set_hold(app, True, f"recovery restore of {nd} (job {ctx.job_id})")
+                hold_set_here = not was_on
+                ctx.warn(f"HOLD SET: the 02:00 refresh-test-db.sh run is PAUSED until the hold is released "
+                         f"in 321Backup ({_hold_path(app)})")
+                if not hold_status(app)["script_patched"]:
+                    ctx.warn(f"{REFRESH_SCRIPT} does not check the hold flag (see docs/SCRIPT_PATCH.md): "
+                             f"the 02:00 refresh WILL still overwrite the test databases")
 
-        gpath = os.path.join(path, GLOBALS_NAME)
-        gstate = {"path": gpath, "applied": False}
-        if include_globals:
-            apply_globals(app, ctx, gpath)
-            gstate["applied"] = True
-        ctx.progress(10)
+            gstate["path"] = os.path.join(path, GLOBALS_NAME)
+            if include_globals:
+                touched = True
+                apply_globals(app, ctx, gstate["path"])
+                gstate["applied"] = True
+            ctx.progress(10)
 
-        done, problems = [], []
-        for i, base in enumerate(bases):
-            ctx.check_cancel()
-            try:
-                res = restore_database(app, ctx, path, base, targets[base], gstate)
-                chk = compare(app, res["target"], None, res["toc"], count_rows=False)
-                if chk["missing_tables"]:
+            done, problems = [], []
+            for i, base in enumerate(bases):
+                ctx.check_cancel()
+                touched = True
+                try:
+                    res = restore_database(app, ctx, path, base, targets[base], gstate)
+                    chk = compare(app, res["target"], None, res["toc"], count_rows=False)
+                    if chk["missing_tables"]:
+                        problems.append(base)
+                        ctx.error(f"{res['target']}: {len(chk['missing_tables'])} table(s) from the dump "
+                                  f"missing: {', '.join(chk['missing_tables'][:10])}")
+                    elif res["errors"]:
+                        ctx.warn(f"{res['target']}: present ({chk['tables_restored']} tables, "
+                                 f"{_fmt_bytes(chk['size_restored'])}) but pg_restore reported "
+                                 f"{res['errors']} error(s) — check it")
+                    else:
+                        ctx.info(f"{res['target']}: ok ({chk['tables_restored']} tables, "
+                                 f"{_fmt_bytes(chk['size_restored'])})")
+                    done.append(res["target"])
+                    event("WARNING" if res["errors"] else "INFO", "RESTORE_DB",
+                          f"restored {base} from {nd} ({where})", db=res["target"], night=nd.isoformat())
+                except (RestoreError, pgtools.PgToolError) as exc:
                     problems.append(base)
-                    ctx.error(f"{res['target']}: {len(chk['missing_tables'])} table(s) from the dump "
-                              f"missing: {', '.join(chk['missing_tables'][:10])}")
-                elif res["errors"]:
-                    ctx.warn(f"{res['target']}: present ({chk['tables_restored']} tables, "
-                             f"{_fmt_bytes(chk['size_restored'])}) but pg_restore reported "
-                             f"{res['errors']} error(s) — check it")
-                else:
-                    ctx.info(f"{res['target']}: ok ({chk['tables_restored']} tables, "
-                             f"{_fmt_bytes(chk['size_restored'])})")
-                done.append(res["target"])
-                event("WARNING" if res["errors"] else "INFO", "RESTORE_DB",
-                      f"restored {base} from {nd} ({where})", db=res["target"], night=nd.isoformat())
-            except (RestoreError, pgtools.PgToolError) as exc:
-                problems.append(base)
-                ctx.error(f"{base}: restore failed: {exc}")
-            ctx.progress(10 + 90 * (i + 1) / len(bases))
+                    ctx.error(f"{base}: restore failed: {exc}")
+                ctx.progress(10 + 90 * (i + 1) / len(bases))
+    except BaseException:
+        if hold_set_here and not touched:
+            try:
+                set_hold(app, False)
+                ctx.warn("released the 02:00 refresh hold this job had set: the restore stopped before any "
+                         "database was changed")
+            except Exception as exc:          # never mask the original error
+                ctx.error(f"could not release the hold this job set: {exc}")
+        raise
 
     summary = f"night {nd} from {where} ({mode}): restored {', '.join(done) or 'nothing'}"
     if hold:

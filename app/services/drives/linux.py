@@ -3,19 +3,27 @@ Real-hardware drive backend: SSDs in the Blackmagic dock on headset.
 
 Enumeration needs no privileges:
 
-    lsblk -J -b -o NAME,PATH,SERIAL,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,HOTPLUG
+    lsblk -J -b -o NAME,PATH,SERIAL,VENDOR,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,HOTPLUG
 
-A disk is a candidate only if its transport is one of DRIVE_TRANSPORTS (the
-dock shows up as "usb"), it is not listed in DRIVE_EXCLUDE, and nothing on it
-is mounted outside MOUNT_ROOT (so a system disk can never be offered, even if
-it happens to be USB-attached).
+(MOUNTPOINTS lists every mount point of a device; older util-linux without it
+falls back to MOUNTPOINT.) A disk is a candidate only if its transport is one of
+DRIVE_TRANSPORTS (only "usb" is accepted), it is not listed in DRIVE_EXCLUDE, it
+has a size, and nothing on it is mounted outside MOUNT_ROOT (so a system disk can
+never be offered, even if it happens to be USB-attached). Whether a candidate is
+on the pinned dock (DRIVE_ALLOWED_*) is decided in drive_manager.
 
-Everything that needs root (mount, umount, mkfs) goes through the privileged
-helper, the only command the service user may run with sudo:
+Everything that needs root goes through the privileged helper, the only
+command the service user may run with sudo. The helper re-checks everything
+itself (USB transport, dock pin from /etc/321backup/helper.conf, identity):
 
-    sudo -n /usr/local/sbin/321backup-helper mount  <fsdev> <MOUNT_ROOT>/<fs_uuid>
-    sudo -n /usr/local/sbin/321backup-helper umount <MOUNT_ROOT>/<fs_uuid>
-    sudo -n /usr/local/sbin/321backup-helper init   <diskdev> <name> <owner> <serial|-> <size_bytes>
+    sudo -n /usr/local/sbin/321backup-helper probe  <fsdev>                 read the marker (debugfs, no mount)
+    sudo -n /usr/local/sbin/321backup-helper mount  <fsdev> /mnt/321backup/<fs_uuid>
+    sudo -n /usr/local/sbin/321backup-helper umount /mnt/321backup/<fs_uuid>
+    sudo -n /usr/local/sbin/321backup-helper fsck   <fsdev>                 e2fsck -p, unmounted only
+    sudo -n /usr/local/sbin/321backup-helper init   <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign]
+
+<disk> is a /dev/disk/by-id link when the disk has one, so the name the operator
+confirmed and the node the helper erases stay bound together.
 
 The helper re-validates every argument itself (deploy/321backup-helper); the
 checks here only exist to produce clear errors early. argv is always a list.
@@ -29,18 +37,23 @@ import pwd
 import re
 import subprocess
 
-from .base import DeviceInfo, DriveBackend, DriveError, fs_label_for
+from .base import DeviceInfo, DriveBackend, DriveError, fs_label_for, parse_marker_text
 
 logger = logging.getLogger(__name__)
 
 HELPER_PATH = "/usr/local/sbin/321backup-helper"
+HELPER_MOUNT_ROOT = "/mnt/321backup"     # hard-coded in the helper as well
 BY_PATH_DIR = "/dev/disk/by-path"
-LSBLK_COLUMNS = "NAME,PATH,SERIAL,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,HOTPLUG"
+BY_ID_DIR = "/dev/disk/by-id"
+LSBLK_COLUMNS = "NAME,PATH,SERIAL,VENDOR,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,HOTPLUG"
+LSBLK_COLUMNS_OLD = "NAME,PATH,SERIAL,VENDOR,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,HOTPLUG"
+MARKER_MAX_BYTES = 64 * 1024
 
 _DEV_RE = re.compile(r"^/dev/(sd[a-z]+[0-9]*|nvme[0-9]+n[0-9]+(p[0-9]+)?)$")
 _DISK_RE = re.compile(r"^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+)$")
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]")
-_SERIAL_ARG_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")   # must match the helper's check
+_SERIAL_BAD_RE = re.compile(r"[^A-Za-z0-9._:-]")          # same rule as the helper's serial_arg()
+_BY_ID_RE = re.compile(r"^[A-Za-z0-9._:+@-]{1,200}$")      # must match the helper's valid_byid
 _USB_PORT_RE = re.compile(r"-usb-(?:\d+:)?([0-9.]+)")
 _LUN_RE = re.compile(r"-scsi-\d+:\d+:\d+:(\d+)$")
 _NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,12}$")
@@ -55,6 +68,24 @@ def _unescape_mount_field(s: str) -> str:
     return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s)
 
 
+def serial_arg(serial: str | None) -> str:
+    """The serial as passed to (and compared by) the helper: trimmed, characters other
+    than A-Z a-z 0-9 . _ : - replaced by '_', at most 64 characters; '-' when empty.
+    The helper applies the same rule to what lsblk reports, so unusual serials are still
+    compared instead of being dropped."""
+    s = _SERIAL_BAD_RE.sub("_", (serial or "").strip())[:64]
+    return s or "-"
+
+
+def _mountpoints(node: dict) -> list[str]:
+    """Every mount point of one lsblk node (MOUNTPOINTS list, or MOUNTPOINT)."""
+    mps = node.get("mountpoints")
+    if isinstance(mps, list):
+        return [m for m in mps if m]
+    mp = node.get("mountpoint")
+    return [mp] if mp else []
+
+
 def _is_under(path: str, root: str) -> bool:
     root = os.path.normpath(root)
     path = os.path.normpath(path)
@@ -66,8 +97,20 @@ class LinuxBackend(DriveBackend):
 
     def __init__(self, mount_root: str = "/mnt/321backup", transports=("usb",), exclude=(),
                  helper: str = HELPER_PATH, owner: str | None = None):
-        self.mount_root = os.path.normpath(mount_root or "/mnt/321backup")
+        mount_root = os.path.normpath(mount_root or HELPER_MOUNT_ROOT)
+        if mount_root != HELPER_MOUNT_ROOT:
+            # The helper only ever mounts under /mnt/321backup. Anything else would also
+            # widen which disks count as "mounted only by us" (a MOUNT_ROOT of / would let
+            # the system disk through), so it is ignored.
+            logger.error("MOUNT_ROOT %s ignored: the linux backend always uses %s",
+                         mount_root, HELPER_MOUNT_ROOT)
+            mount_root = HELPER_MOUNT_ROOT
+        self.mount_root = mount_root
         self.transports = {t.lower() for t in (_csv(transports) if isinstance(transports, str) else transports)}
+        if self.transports - {"usb"}:
+            logger.error("DRIVE_TRANSPORTS %s: only usb is used (the helper refuses other disks)",
+                         ",".join(sorted(self.transports)))
+            self.transports = {"usb"}
         self.exclude = set(_csv(exclude) if isinstance(exclude, str) else exclude)
         self.helper = helper
         self.owner = owner or pwd.getpwuid(os.geteuid()).pw_name
@@ -95,6 +138,8 @@ class LinuxBackend(DriveBackend):
 
     def _lsblk(self) -> list[dict]:
         res = self._run(["lsblk", "-J", "-b", "-o", LSBLK_COLUMNS], timeout=20)
+        if res.returncode != 0 and "unknown column" in (res.stderr or "").lower():
+            res = self._run(["lsblk", "-J", "-b", "-o", LSBLK_COLUMNS_OLD], timeout=20)
         if res.returncode != 0:
             raise DriveError(f"lsblk failed: {res.stderr.strip()}")
         try:
@@ -118,41 +163,64 @@ class LinuxBackend(DriveBackend):
 
     def _mounted_outside(self, node: dict) -> bool:
         for n in [node, *self._descendants(node)]:
-            mp = n.get("mountpoint")
-            if mp and (mp.startswith("[") or not _is_under(mp, self.mount_root)):
-                return True
+            for mp in _mountpoints(n):
+                if mp.startswith("[") or not _is_under(mp, self.mount_root):
+                    return True
         return False
 
     @staticmethod
-    def _bay_map() -> dict[str, str]:
-        """Disk name (sdb) → short bay description from its /dev/disk/by-path link."""
-        out: dict[str, str] = {}
+    def _link_map(directory: str) -> dict[str, list[str]]:
+        """Disk name (sdb) → whole-disk link names in a /dev/disk/by-* folder."""
+        out: dict[str, list[str]] = {}
         try:
-            names = os.listdir(BY_PATH_DIR)
+            names = os.listdir(directory)
         except OSError:
             return out
         for link in sorted(names):
             if "-part" in link:
                 continue
+            target = os.path.basename(os.path.realpath(os.path.join(directory, link)))
+            out.setdefault(target, []).append(link)
+        return out
+
+    @staticmethod
+    def _bay_of(by_path_links: list[str]) -> str | None:
+        for link in by_path_links:
             m = _USB_PORT_RE.search(link)
             if not m:
                 continue
-            target = os.path.basename(os.path.realpath(os.path.join(BY_PATH_DIR, link)))
             bay = f"usb {m.group(1)}"
             lun = _LUN_RE.search(link)
             if lun and lun.group(1) != "0":
                 bay += f" lun {lun.group(1)}"
-            out.setdefault(target, bay[:32])
-        return out
+            return bay[:32]
+        return None
+
+    @staticmethod
+    def _pick_by_id(links: list[str]) -> str | None:
+        good = [l for l in links if _BY_ID_RE.match(l)]
+        for prefix in ("usb-", "wwn-", "ata-", "scsi-"):
+            for l in good:
+                if l.startswith(prefix):
+                    return l
+        return good[0] if good else None
 
     def list_devices(self) -> list[DeviceInfo]:
-        bays = self._bay_map()
+        return self.devices_from_lsblk(self._lsblk(), self._link_map(BY_PATH_DIR), self._link_map(BY_ID_DIR))
+
+    def devices_from_lsblk(self, blockdevices: list[dict], by_path: dict[str, list[str]] | None = None,
+                           by_id: dict[str, list[str]] | None = None) -> list[DeviceInfo]:
+        """Pure part of list_devices (unit-tested with recorded lsblk output)."""
+        by_path = by_path or {}
+        by_id = by_id or {}
         devices: list[DeviceInfo] = []
-        for disk in self._lsblk():
+        for disk in blockdevices:
             if disk.get("type") != "disk":
                 continue
             if (disk.get("tran") or "").lower() not in self.transports:
                 continue
+            if not int(disk.get("size") or 0):
+                continue                            # empty card-reader slot or a dead bridge
             if self._excluded(disk) or self._mounted_outside(disk):
                 continue
             parts = [c for c in (disk.get("children") or []) if c.get("type") == "part"]
@@ -169,6 +237,8 @@ class LinuxBackend(DriveBackend):
                     fs_node, part_path = pick, pick.get("path")
             serial = (disk.get("serial") or "").strip()
             name = disk.get("name") or os.path.basename(disk.get("path") or "")
+            mps = _mountpoints(fs_node or {})
+            path_links = by_path.get(name, [])
             devices.append(DeviceInfo(
                 key=serial or (disk.get("path") or ""),
                 dev_path=disk.get("path") or f"/dev/{name}",
@@ -179,9 +249,12 @@ class LinuxBackend(DriveBackend):
                 fs_type=(fs_node or {}).get("fstype"),
                 fs_label=(fs_node or {}).get("label"),
                 fs_uuid=(fs_node or {}).get("uuid"),
-                mountpoint=(fs_node or {}).get("mountpoint"),
-                bay=bays.get(name),
+                mountpoint=mps[0] if mps else None,
+                bay=self._bay_of(path_links),
                 partitions=len(parts),
+                vendor=(disk.get("vendor") or "").strip(),
+                by_path=path_links[0] if path_links else None,
+                by_id=self._pick_by_id(by_id.get(name, [])),
             ))
         # Two bridges reporting the same serial would collide: fall back to the path.
         seen: dict[str, int] = {}
@@ -195,6 +268,7 @@ class LinuxBackend(DriveBackend):
     # ── mounting ──────────────────────────────────────────────────────────
 
     def mount_path_for(self, dev: DeviceInfo) -> str:
+        # The helper requires the mount folder to be named after the filesystem UUID.
         ident = dev.fs_uuid or dev.serial or os.path.basename(dev.dev_path)
         ident = _SAFE_COMPONENT_RE.sub("_", ident).lstrip(".") or "drive"
         return os.path.join(self.mount_root, ident[:128])
@@ -220,8 +294,8 @@ class LinuxBackend(DriveBackend):
     def mount(self, dev: DeviceInfo) -> str:
         if not _DEV_RE.match(dev.fs_device):
             raise DriveError(f"refusing to mount unexpected device {dev.fs_device!r}")
-        if not dev.has_fs:
-            raise DriveError(f"{dev.dev_path} has no filesystem")
+        if not dev.has_fs or not dev.fs_uuid:
+            raise DriveError(f"{dev.dev_path} has no filesystem with a UUID")
         current = self._live_mountpoints(dev)
         if current:
             return current[0]
@@ -247,16 +321,60 @@ class LinuxBackend(DriveBackend):
 
     # ── initialize ────────────────────────────────────────────────────────
 
-    def initialize(self, dev: DeviceInfo, name: str) -> None:
+    def init_argv(self, dev: DeviceInfo, name: str, erase_foreign: bool = False) -> list[str]:
+        """Helper arguments for initialize (pure; unit-tested)."""
         if not _DISK_RE.match(dev.dev_path):
             raise DriveError(f"refusing to initialize unexpected device {dev.dev_path!r}")
         if not _NAME_RE.match(name or ""):
             raise DriveError(f"invalid drive name {name!r}")
+        if not int(dev.size_bytes or 0):
+            raise DriveError(f"{dev.dev_path} reports no size")
+        # A by-id name binds the identity the operator confirmed to the node the helper
+        # erases; the helper resolves it and re-checks serial and size itself.
+        disk = os.path.join(BY_ID_DIR, dev.by_id) if dev.by_id and _BY_ID_RE.match(dev.by_id) else dev.dev_path
+        argv = ["init", disk, name, self.owner, serial_arg(dev.serial), str(int(dev.size_bytes))]
+        if erase_foreign:
+            argv.append("erase-foreign")
+        return argv
+
+    def initialize(self, dev: DeviceInfo, name: str, erase_foreign: bool = False) -> None:
+        argv = self.init_argv(dev, name, erase_foreign)
         if self._live_mountpoints(dev):
             raise DriveError(f"{dev.dev_path} is mounted; unmount it first")
         logger.warning("initializing %s (serial %s) as %s", dev.dev_path, dev.serial, fs_label_for(name))
-        # The helper re-reads serial and size right before wiping and refuses if the
-        # /dev node now names a different disk.
-        serial = dev.serial if _SERIAL_ARG_RE.match(dev.serial or "") else "-"
-        self._helper("init", dev.dev_path, name, self.owner, serial, str(int(dev.size_bytes or 0)),
-                     timeout=900)
+        self._helper(*argv, timeout=900)
+
+    # ── marker probe / fsck ───────────────────────────────────────────────
+
+    def probe_marker(self, dev: DeviceInfo) -> dict | None:
+        if not _DEV_RE.match(dev.fs_device):
+            raise DriveError(f"refusing to probe unexpected device {dev.fs_device!r}")
+        if not dev.has_fs:
+            return None
+        out = self._helper("probe", dev.fs_device, timeout=60)
+        if len(out.encode("utf-8", "replace")) > MARKER_MAX_BYTES:
+            return None
+        return parse_marker_text(out)
+
+    def fsck(self, dev: DeviceInfo) -> tuple[int, str]:
+        if not _DEV_RE.match(dev.fs_device):
+            raise DriveError(f"refusing to check unexpected device {dev.fs_device!r}")
+        if self._live_mountpoints(dev):
+            raise DriveError(f"{dev.dev_path} is mounted; it must be unmounted for a filesystem check")
+        out = self._helper("fsck", dev.fs_device, timeout=3600)
+        return parse_fsck_output(out)
+
+
+def parse_fsck_output(out: str) -> tuple[int, str]:
+    """The helper prints e2fsck's output and then 'e2fsck-exit=<n>' as its last line."""
+    code = None
+    lines = (out or "").strip().splitlines()
+    for line in reversed(lines):
+        m = re.match(r"^e2fsck-exit=(\d{1,3})$", line.strip())
+        if m:
+            code = int(m.group(1))
+            break
+    if code is None:
+        raise DriveError("e2fsck result missing from the helper output")
+    tail = "\n".join(l for l in lines if not l.startswith("e2fsck-exit="))[-2000:]
+    return code, tail

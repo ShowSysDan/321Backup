@@ -3,17 +3,31 @@
 # (see deploy/sudoers.321backup). Install root-owned, mode 0755, as
 # /usr/local/sbin/321backup-helper.
 #
+#   321backup-helper probe  <fsdev>                     print /.321backup/drive.json of a 321B-* ext4
+#                                                       filesystem WITHOUT mounting it (debugfs -c, read-only)
 #   321backup-helper mount  <fsdev>   <mountdir>        mount a 321B-* ext4 fs (noatime,nodev,nosuid,noexec)
+#                                                       at /mnt/321backup/<its filesystem UUID>; a drive
+#                                                       owned by another non-root user is chowned to the caller
 #   321backup-helper umount <mountdir>                  sync + unmount (lazy if the device is gone), rmdir
-#   321backup-helper init   <diskdev> <name> <owner> [<serial|-> <size_bytes>]
+#   321backup-helper fsck   <fsdev>                     e2fsck -p (safe automatic repairs only) on an
+#                                                       UNMOUNTED 321B-* ext4 fs; prints e2fsck-exit=<n>
+#   321backup-helper init   <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign]
 #                                                       wipe, GPT + one partition, mkfs.ext4 -L 321B-<name>,
-#                                                       chown the fs root to <owner>. With serial/size the
-#                                                       disk must still report exactly that serial and size
-#                                                       (protects against /dev names moving to another disk)
+#                                                       chown the fs root to <owner> (must be the user
+#                                                       that called sudo). The disk must still
+#                                                       report exactly that serial and size. Without
+#                                                       erase-foreign the disk must be really empty.
 #
-# Every argument is validated here; the caller is not trusted. The helper refuses
-# any disk that has a mounted partition (outside /mnt/321backup for mount) or that
-# backs /, /home, /boot, /var or swap. Every action is logged with logger -t 321backup-helper.
+# Every argument is validated here; the caller is not trusted (the web app has no
+# login). Rules enforced for every verb that touches a device:
+#   * the disk is a USB disk (lsblk TRAN=usb) and matches the dock pin in
+#     /etc/321backup/helper.conf when one is set (DRIVE_ALLOWED_MODELS,
+#     DRIVE_ALLOWED_PATHS, DRIVE_ALLOWED_USB_IDS); the app's settings can never
+#     widen this;
+#   * it does not back /, /home, /boot, /var or swap, and nothing on it is mounted
+#     outside /mnt/321backup;
+#   * nothing holds it (device-mapper, RAID, LUKS: /sys/class/block/*/holders).
+# Every action is logged with logger -t 321backup-helper.
 set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export LC_ALL=C
@@ -24,19 +38,136 @@ readonly MOUNT_ROOT=/mnt/321backup
 readonly LABEL_PREFIX=321B-
 readonly LOCK_FILE=/run/321backup-helper.lock
 readonly MOUNT_OPTS=noatime,nodev,nosuid,noexec
+readonly CONF=/etc/321backup/helper.conf
+readonly MARKER_MAX=65536
 
 log()  { logger -t "$TAG" -- "$*" 2>/dev/null || true; }
 die()  { log "REFUSED/FAILED: $*"; echo "321backup-helper: $*" >&2; exit 1; }
-usage() { die "usage: $0 mount <fsdev> <mountdir> | umount <mountdir> | init <diskdev> <name> <owner> [<serial|-> <size_bytes>]"; }
+usage() { die "usage: $0 probe <fsdev> | mount <fsdev> <mountdir> | umount <mountdir> | fsck <fsdev> | init <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign]"; }
 
 # ── validation helpers ───────────────────────────────────────────────────
 
 valid_dev()  { [[ "$1" =~ ^/dev/(sd[a-z]+[0-9]*|nvme[0-9]+n[0-9]+(p[0-9]+)?)$ ]]; }
 valid_disk() { [[ "$1" =~ ^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+)$ ]]; }
+valid_byid() { [[ "$1" =~ ^/dev/disk/by-id/[A-Za-z0-9._:+@-]{1,200}$ ]] && [[ "$1" != *..* ]]; }
 valid_name() { [[ "$1" =~ ^[A-Za-z0-9_-]{1,12}$ ]]; }
-valid_owner(){ [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && id -u "$1" >/dev/null 2>&1; }
+valid_owner(){ [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && id -u "$1" >/dev/null 2>&1 && [[ "$(id -u "$1")" != 0 ]]; }
+# The user the service runs as: whoever sudo says called us (sudoers allows only that user).
+# Empty when root runs the helper directly.
+caller_user() {
+    local u=${SUDO_USER:-}
+    [[ -n "$u" && "$u" != root ]] && valid_owner "$u" && echo "$u"
+    return 0
+}
 valid_mountdir() {
-    [[ "$1" =~ ^/mnt/321backup/[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]] && [[ "$1" != *..* ]]
+    [[ "$1" =~ ^/mnt/321backup/[A-Za-z0-9][A-Za-z0-9-]{0,127}$ ]]
+}
+
+trim() {
+    local s=$1
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
+
+# Same rule as the app (drives/linux.py serial_arg): trim, replace anything but
+# A-Z a-z 0-9 . _ : - by '_', at most 64 characters, '-' when empty.
+serial_arg() {
+    local s
+    s=$(trim "$1" | sed 's/[^A-Za-z0-9._:-]/_/g')
+    s=${s:0:64}
+    [[ -n "$s" ]] && printf '%s' "$s" || printf '%s' "-"
+}
+
+# ── dock pin (root-owned /etc/321backup/helper.conf) ─────────────────────
+
+ALLOWED_MODELS=""
+ALLOWED_PATHS=""
+ALLOWED_USB_IDS=""
+
+read_conf() {
+    [[ -e "$CONF" ]] || return 0
+    [[ -f "$CONF" && ! -L "$CONF" ]] || die "$CONF is not a regular file"
+    local owner mode line key val
+    owner=$(stat -c %u "$CONF")
+    mode=$(stat -c %a "$CONF")
+    if [[ $EUID -eq 0 ]]; then
+        [[ "$owner" == 0 ]] || die "$CONF must be owned by root"
+    fi
+    (( (8#$mode & 8#022) == 0 )) || die "$CONF must not be writable by group or others"
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        if [[ "$line" =~ ^[[:space:]]*(DRIVE_ALLOWED_MODELS|DRIVE_ALLOWED_PATHS|DRIVE_ALLOWED_USB_IDS)[[:space:]]*=[[:space:]]*[\"\']?([^\"\']*)[\"\']?[[:space:]]*$ ]]; then
+            key=${BASH_REMATCH[1]}
+            val=$(trim "${BASH_REMATCH[2]}")
+            case $key in
+                DRIVE_ALLOWED_MODELS)  ALLOWED_MODELS=$val ;;
+                DRIVE_ALLOWED_PATHS)   ALLOWED_PATHS=$val ;;
+                DRIVE_ALLOWED_USB_IDS) ALLOWED_USB_IDS=$val ;;
+            esac
+        fi
+    done < "$CONF"
+}
+
+# match_any <value> <comma-separated glob patterns>  (case-insensitive)
+match_any() {
+    local value=$1 pat rc=1
+    local -a pats
+    IFS=, read -r -a pats <<< "$2"
+    shopt -s nocasematch
+    for pat in "${pats[@]}"; do
+        pat=$(trim "$pat")
+        [[ -z "$pat" ]] && continue
+        # shellcheck disable=SC2053
+        if [[ "$value" == $pat ]]; then rc=0; break; fi
+    done
+    shopt -u nocasematch
+    return $rc
+}
+
+by_path_names() {   # by-path link names of whole disk $1 (sdb)
+    local link
+    for link in /dev/disk/by-path/*; do
+        [[ -e "$link" && "$link" != *-part* ]] || continue
+        [[ "$(readlink -f -- "$link")" == "/dev/$1" ]] && basename -- "$link"
+    done
+    return 0
+}
+
+# Refuse unless disk $1 (sdb) is a USB disk on the pinned dock.
+check_dock_disk() {
+    local d=$1 tran vendor model ok name vid pid
+    tran=$(trim "$(lsblk -dno TRAN "/dev/$d" 2>/dev/null || true)")
+    [[ "$tran" == usb ]] || die "/dev/$d is not a USB disk (transport '${tran:-none}')"
+    if [[ -n "$ALLOWED_MODELS" ]]; then
+        vendor=$(trim "$(lsblk -dno VENDOR "/dev/$d" 2>/dev/null || true)")
+        model=$(trim "$(lsblk -dno MODEL "/dev/$d" 2>/dev/null || true)")
+        match_any "$(trim "$vendor $model")" "$ALLOWED_MODELS" || match_any "$model" "$ALLOWED_MODELS" \
+            || die "/dev/$d ($vendor $model) is not an allowed dock model (DRIVE_ALLOWED_MODELS in $CONF)"
+    fi
+    if [[ -n "$ALLOWED_PATHS" ]]; then
+        ok=1
+        while read -r name; do
+            [[ -n "$name" ]] && match_any "$name" "$ALLOWED_PATHS" && { ok=0; break; }
+        done < <(by_path_names "$d")
+        (( ok == 0 )) || die "/dev/$d is not on an allowed dock port (DRIVE_ALLOWED_PATHS in $CONF)"
+    fi
+    if [[ -n "$ALLOWED_USB_IDS" ]]; then
+        vid=$(udevadm info --query=property --name="/dev/$d" 2>/dev/null | sed -n 's/^ID_VENDOR_ID=//p' | head -n1)
+        pid=$(udevadm info --query=property --name="/dev/$d" 2>/dev/null | sed -n 's/^ID_MODEL_ID=//p' | head -n1)
+        match_any "$vid:$pid" "$ALLOWED_USB_IDS" \
+            || die "/dev/$d (USB id $vid:$pid) is not the pinned dock (DRIVE_ALLOWED_USB_IDS in $CONF)"
+    fi
+    return 0
+}
+
+refuse_if_held() {   # $1 = block device name (sdb, sdb1)
+    local h=/sys/class/block/$1/holders
+    if [[ -d "$h" ]] && [[ -n "$(ls -A "$h" 2>/dev/null)" ]]; then
+        # shellcheck disable=SC2012  # holder names are kernel device names (dm-0, md127)
+        die "/dev/$1 is in use by $(ls "$h" | tr '\n' ' ')(device-mapper, RAID or encryption)"
+    fi
+    return 0
 }
 
 # Whole-disk name (sdb) for a block device (sdb, sdb1, or an lvm/crypt stack on top of it).
@@ -80,40 +211,91 @@ mounts_on_disk() {
     done
 }
 
-# ── verbs ────────────────────────────────────────────────────────────────
-
-do_mount() {
-    local dev=$1 dir=$2 disk label fstype current
+# Checks shared by probe/mount/fsck: $1 = filesystem device. Prints the disk name.
+check_321_fs() {
+    local dev=$1 disk label fstype m
     valid_dev "$dev" || die "invalid device '$dev'"
-    valid_mountdir "$dir" || die "mount dir must be ${MOUNT_ROOT}/<id>: '$dir'"
     [[ -b "$dev" ]] || die "$dev is not a block device"
     disk=$(disk_of_dev "$dev")
     refuse_if_protected "$disk"
+    check_dock_disk "$disk"
+    refuse_if_held "$(basename "$dev")"
+    while read -r m; do
+        [[ -z "$m" ]] && continue
+        [[ "$m" == "$MOUNT_ROOT"/* ]] || die "/dev/$disk has a filesystem mounted at $m"
+    done < <(mounts_on_disk "$disk")
+    label=$(blkid -p -o value -s LABEL "$dev" 2>/dev/null || true)
+    fstype=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)
+    [[ "$label" == "$LABEL_PREFIX"* ]] || die "$dev is not a 321Backup filesystem (label '$label')"
+    [[ "$fstype" == ext4 ]] || die "$dev is ${fstype:-unknown}, expected ext4"
+    echo "$disk"
+}
+
+check_mount_root() {
+    local owner mode
+    [[ -d "$MOUNT_ROOT" && ! -L "$MOUNT_ROOT" ]] || die "$MOUNT_ROOT is missing or a symbolic link"
+    owner=$(stat -c %u "$MOUNT_ROOT")
+    mode=$(stat -c %a "$MOUNT_ROOT")
+    [[ "$owner" == 0 ]] || die "$MOUNT_ROOT must be owned by root (it is owned by uid $owner)"
+    (( (8#$mode & 8#022) == 0 )) || die "$MOUNT_ROOT must not be writable by group or others (mode $mode)"
+}
+
+# ── verbs ────────────────────────────────────────────────────────────────
+
+do_probe() {
+    local dev=$1 out
+    check_321_fs "$dev" >/dev/null
+    findmnt -n --source "$dev" >/dev/null 2>&1 && die "$dev is mounted; probe reads unmounted filesystems only"
+    # debugfs -c: catastrophic mode = read-only, no journal replay, no write to the device.
+    out=$(debugfs -c -R 'cat /.321backup/drive.json' "$dev" 2>/dev/null | head -c "$MARKER_MAX" || true)
+    log "probe: read marker of $dev (${#out} bytes)"
+    printf '%s\n' "$out"
+}
+
+do_mount() {
+    local dev=$1 dir=$2 current uuid
+    valid_mountdir "$dir" || die "mount dir must be ${MOUNT_ROOT}/<filesystem uuid>: '$dir'"
+    check_321_fs "$dev" >/dev/null
+    check_mount_root
+    uuid=$(blkid -p -o value -s UUID "$dev" 2>/dev/null || true)
+    [[ -n "$uuid" && "$(basename "$dir")" == "$uuid" ]] || die "mount dir $dir does not match the filesystem UUID of $dev ('$uuid')"
 
     current=$(findmnt -n -o TARGET --source "$dev" 2>/dev/null | head -n1 || true)
     if [[ -n "$current" ]]; then
         [[ "$current" == "$dir" ]] && { log "mount: $dev already mounted at $dir"; return 0; }
         die "$dev is already mounted at $current"
     fi
-    while read -r m; do
-        [[ -z "$m" ]] && continue
-        [[ "$m" == "$MOUNT_ROOT"/* ]] || die "/dev/$disk has a filesystem mounted at $m"
-    done < <(mounts_on_disk "$disk")
-    mountpoint -q "$dir" 2>/dev/null && die "$dir is already a mount point"
+    if [[ -L "$dir" ]]; then die "$dir is a symbolic link"; fi
+    if [[ -e "$dir" ]]; then
+        [[ -d "$dir" ]] || die "$dir exists and is not a directory"
+        mountpoint -q "$dir" 2>/dev/null && die "$dir is already a mount point"
+    else
+        mkdir -m 0755 "$dir"
+    fi
+    mount --no-canonicalize -t ext4 -o "$MOUNT_OPTS" "$dev" "$dir" || die "mount $dev $dir failed"
+    log "mounted $dev at $dir"
+    take_ownership "$dir"
+}
 
-    label=$(blkid -p -o value -s LABEL "$dev" 2>/dev/null || true)
-    fstype=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)
-    [[ "$label" == "$LABEL_PREFIX"* ]] || die "$dev is not a 321Backup filesystem (label '$label')"
-    [[ "$fstype" == ext4 ]] || die "$dev is $fstype, expected ext4"
-
-    mkdir -p "$dir"
-    mount -t ext4 -o "$MOUNT_OPTS" "$dev" "$dir" || die "mount $dev $dir failed"
-    log "mounted $dev ($label) at $dir"
+# Drives belong to the user the service runs as. A drive initialized when 321Backup ran
+# as another user (the backup321 system user of versions before 0.2.0) is handed over
+# to the caller the first time it is mounted. Root-owned drives are left alone.
+# chown -R -P never follows symbolic links; the filesystem is mounted nodev,nosuid.
+take_ownership() {
+    local dir=$1 user uid gid cur
+    user=$(caller_user)
+    [[ -n "$user" ]] || return 0
+    uid=$(id -u "$user"); gid=$(id -g "$user")
+    cur=$(stat -c %u "$dir")
+    [[ "$cur" == "$uid" || "$cur" == 0 ]] && return 0
+    chown -R -P "$uid:$gid" -- "$dir" || die "could not give $dir to $user"
+    log "mount: $dir was owned by uid $cur; now owned by $user"
 }
 
 do_umount() {
     local dir=$1 src
     valid_mountdir "$dir" || die "mount dir must be ${MOUNT_ROOT}/<id>: '$dir'"
+    [[ -L "$dir" ]] && die "$dir is a symbolic link"
     if ! mountpoint -q "$dir" 2>/dev/null; then
         rmdir "$dir" 2>/dev/null || true
         log "umount: $dir not mounted"
@@ -132,41 +314,87 @@ do_umount() {
     rmdir "$dir" 2>/dev/null || true
 }
 
+do_fsck() {
+    local dev=$1 out rc
+    check_321_fs "$dev" >/dev/null
+    findmnt -n --source "$dev" >/dev/null 2>&1 && die "$dev is mounted; unmount it before checking it"
+    log "fsck: e2fsck -p $dev"
+    set +e
+    out=$(e2fsck -p "$dev" 2>&1)
+    rc=$?
+    set -e
+    log "fsck: e2fsck -p $dev exited $rc"
+    printf '%s\n' "$out" | tail -n 40
+    echo "e2fsck-exit=$rc"
+}
+
 part_path() {   # first partition device of disk $1 (/dev/sdb → /dev/sdb1, /dev/nvme0n1 → /dev/nvme0n1p1)
     if [[ "$1" =~ [0-9]$ ]]; then echo "${1}p1"; else echo "${1}1"; fi
 }
 
+zero_mib() {   # $1 disk, $2 offset in MiB: true if that MiB reads as all zeros
+    dd if="$1" bs=1M skip="$2" count=1 iflag=direct 2>/dev/null | cmp -s -n 1048576 - /dev/zero
+}
+
 do_init() {
-    local disk=$1 name=$2 owner=$3 want_serial=${4:-} want_size=${5:-} dname type part label tmp i m have
-    valid_disk "$disk" || die "invalid disk '$disk' (whole disk expected)"
+    local arg=$1 name=$2 owner=$3 want_serial=$4 want_size=$5 mode=${6:-} by disk dname type part label tmp m have p mib
+    if valid_byid "$arg"; then
+        [[ -L "$arg" ]] || die "$arg does not exist"
+        disk=$(readlink -f -- "$arg")
+    else
+        disk=$arg
+    fi
+    valid_disk "$disk" || die "invalid disk '$arg' (whole disk expected)"
     valid_name "$name" || die "invalid name '$name'"
     valid_owner "$owner" || die "invalid owner '$owner'"
+    by=$(caller_user)
+    [[ -z "$by" || "$owner" == "$by" ]] || die "owner '$owner' is not the calling user '$by'"
+    [[ "$want_size" =~ ^[1-9][0-9]{0,19}$ ]] || die "invalid size '$want_size'"
+    [[ "$want_serial" =~ ^(-|[A-Za-z0-9._:-]{1,64})$ ]] || die "invalid serial '$want_serial'"
+    [[ -z "$mode" || "$mode" == erase-foreign ]] || die "invalid option '$mode'"
     [[ -b "$disk" ]] || die "$disk is not a block device"
     type=$(lsblk -ndo TYPE "$disk" 2>/dev/null || true)
     [[ "$type" == disk ]] || die "$disk is not a disk ($type)"
-    if [[ -n "$want_size" ]]; then
-        [[ "$want_size" =~ ^[0-9]{1,20}$ ]] || die "invalid size '$want_size'"
-        [[ "$want_serial" =~ ^(-|[A-Za-z0-9._:-]{1,64})$ ]] || die "invalid serial '$want_serial'"
-        have=$(lsblk -dnbo SIZE "$disk" 2>/dev/null | tr -d '[:space:]')
-        [[ "$have" == "$want_size" ]] || die "$disk is $have bytes, expected $want_size: not the confirmed disk"
-        if [[ "$want_serial" != "-" ]]; then
-            have=$(lsblk -dno SERIAL "$disk" 2>/dev/null | tr -d '[:space:]')
-            [[ "$have" == "$want_serial" ]] || die "$disk has serial '$have', expected '$want_serial': not the confirmed disk"
-        fi
-    fi
     dname=$(basename "$disk")
+
+    # Identity: exactly the disk the operator confirmed (serial and size; '-' only for a
+    # disk that reports no serial at all).
+    have=$(lsblk -dnbo SIZE "$disk" 2>/dev/null | tr -d '[:space:]')
+    [[ "$have" == "$want_size" ]] || die "$disk is $have bytes, expected $want_size: not the confirmed disk"
+    have=$(serial_arg "$(lsblk -dno SERIAL "$disk" 2>/dev/null || true)")
+    [[ "$have" == "$want_serial" ]] || die "$disk has serial '$have', expected '$want_serial': not the confirmed disk"
+
     refuse_if_protected "$dname"
+    check_dock_disk "$dname"
     while read -r m; do
         [[ -n "$m" ]] && die "$disk has a mounted filesystem at $m"
     done < <(mounts_on_disk "$dname")
+    while read -r p; do
+        [[ -n "$p" ]] && refuse_if_held "$p"
+    done < <(lsblk -nro NAME "$disk")
     if lsblk -nrpo NAME,TYPE "$disk" | awk '$2 != "disk" && $2 != "part" { f = 1 } END { exit !f }'; then
         die "$disk is in use by LVM/RAID/crypt"
     fi
 
+    if [[ "$mode" != erase-foreign ]]; then
+        # Nothing to lose: no signature (partition table, filesystem, RAID/LVM/LUKS member),
+        # no partitions, and the first and last MiB read as zeros.
+        [[ -z "$(wipefs --no-act --noheadings --output TYPE "$disk" 2>/dev/null)" ]] \
+            || die "$disk is not empty (it has a signature); confirm erasing it with its serial number"
+        [[ "$(lsblk -nro NAME "$disk" | wc -l)" -le 1 ]] \
+            || die "$disk has partitions; confirm erasing it with its serial number"
+        mib=$(( want_size / 1048576 ))
+        zero_mib "$disk" 0 || die "$disk does not start with zeros (unrecognised data?); confirm erasing it with its serial number"
+        if (( mib > 1 )); then
+            zero_mib "$disk" $(( mib - 1 )) || die "$disk does not end with zeros (unrecognised data?); confirm erasing it with its serial number"
+        fi
+    fi
+
     label="${LABEL_PREFIX}${name}"
     label=${label:0:16}                  # ext4 label limit; the full name lives in the marker
-    log "init: wiping $disk for $label (owner $owner)"
+    log "init: wiping $disk (serial $want_serial, $want_size bytes) for $label (owner $owner${mode:+, $mode})"
 
+    # wipefs without --force opens the device exclusively and refuses a busy one.
     while read -r p; do
         [[ -n "$p" && "$p" != "$disk" ]] && wipefs -a "$p" >/dev/null
     done < <(lsblk -nrpo NAME "$disk")
@@ -184,7 +412,7 @@ do_init() {
     udevadm settle 2>/dev/null || true
 
     part=$(part_path "$disk")
-    for i in $(seq 1 20); do
+    for _ in $(seq 1 20); do
         [[ -b "$part" ]] && break
         sleep 0.5
     done
@@ -193,10 +421,12 @@ do_init() {
     mkfs.ext4 -q -F -L "$label" -m 0 "$part" || die "mkfs.ext4 $part failed"
     log "init: created ext4 $label on $part"
 
+    check_mount_root
     tmp="$MOUNT_ROOT/.init-$dname"
-    mkdir -p "$tmp"
+    [[ -L "$tmp" ]] && die "$tmp is a symbolic link"
+    [[ -d "$tmp" ]] || mkdir -m 0700 "$tmp"
     mountpoint -q "$tmp" && die "$tmp is already a mount point"
-    mount -t ext4 -o "$MOUNT_OPTS" "$part" "$tmp" || die "temporary mount of $part failed"
+    mount --no-canonicalize -t ext4 -o "$MOUNT_OPTS" "$part" "$tmp" || die "temporary mount of $part failed"
     trap 'umount "$tmp" 2>/dev/null || true; rmdir "$tmp" 2>/dev/null || true' EXIT
     chown "$owner:$owner" "$tmp"
     chmod 0755 "$tmp"
@@ -210,16 +440,30 @@ do_init() {
 
 # ── main ─────────────────────────────────────────────────────────────────
 
+if [[ "${1:-}" == check-pin ]]; then
+    # Read-only self-test used by the test-suite and by operators:
+    #   321backup-helper check-pin <disk name>   exit 0 if the disk passes the dock pin
+    [[ $# -eq 2 && "$2" =~ ^(sd[a-z]+|nvme[0-9]+n[0-9]+)$ ]] || usage
+    read_conf
+    check_dock_disk "$2"
+    echo "ok"
+    exit 0
+fi
+
 [[ $EUID -eq 0 ]] || die "must run as root (via sudo)"
 [[ $# -ge 1 ]] || usage
 verb=$1; shift
+
+read_conf
 
 exec 9>"$LOCK_FILE"
 flock -w 120 9 || die "another 321backup-helper is running"
 
 case "$verb" in
+    probe)  [[ $# -eq 1 ]] || usage; do_probe "$1" ;;
     mount)  [[ $# -eq 2 ]] || usage; do_mount "$1" "$2" ;;
     umount) [[ $# -eq 1 ]] || usage; do_umount "$1" ;;
-    init)   [[ $# -eq 3 || $# -eq 5 ]] || usage; do_init "$@" ;;
+    fsck)   [[ $# -eq 1 ]] || usage; do_fsck "$1" ;;
+    init)   [[ $# -eq 5 || $# -eq 6 ]] || usage; do_init "$@" ;;
     *)      usage ;;
 esac

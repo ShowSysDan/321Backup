@@ -1,9 +1,10 @@
 """
 Minimal startup configuration.
 
-Only SECRET_KEY and DATABASE_URL live here (plus a few dev conveniences).
-Every operational setting is stored in the SQLite app_settings table and
-edited at /settings — see app/services/settings_service.py.
+SECRET_KEY, DATABASE_URL and a few process-level switches live here.
+Operational settings are stored in the SQLite app_settings table and edited at
+/settings; paths, programs, drive filters and alert destinations are read from
+the environment only — see app/services/settings_service.py.
 
 The app's own database is deliberately SQLite and deliberately NOT the
 PostgreSQL cluster that 321Backup backs up and restores into: the local test
@@ -32,6 +33,15 @@ class Config:
     # login, so this is what stops DNS-rebinding pages from driving the API. None = only
     # localhost and this machine's own names/addresses (app/routes/guard.py).
     TRUSTED_HOSTS = os.environ.get("TRUSTED_HOSTS") or None
+    # No request body the app accepts is anywhere near this big (DOS-1).
+    MAX_CONTENT_LENGTH = 64 * 1024
+    PRODUCTION = False
+    # The simulated drive backend is refused in production unless this is set.
+    ALLOW_SIM_BACKEND = _truthy(os.environ.get("ALLOW_SIM_BACKEND"))
+    # Root-owned dock pin, read by the privileged helper and (read-only) by the app.
+    HELPER_CONF = os.environ.get("HELPER_CONF", "/etc/321backup/helper.conf")
+    # Root-owned id of this installation, written into every drive marker (install.sh).
+    INSTALL_ID_FILE = os.environ.get("INSTALL_ID_FILE", "/etc/321backup/install-id")
 
     @classmethod
     def init_app(cls, app):
@@ -43,7 +53,8 @@ class Config:
 
 
 class DevelopmentConfig(Config):
-    DEBUG = True
+    # The Werkzeug debugger runs code typed into an error page: only on request.
+    DEBUG = _truthy(os.environ.get("FLASK_DEBUG"))
     SQLALCHEMY_DATABASE_URI = os.environ.get(
         "DATABASE_URL", f"sqlite:///{BASE_DIR / 'devdata' / '321backup_dev.db'}"
     )
@@ -51,8 +62,11 @@ class DevelopmentConfig(Config):
 
 class ProductionConfig(Config):
     DEBUG = False
+    PRODUCTION = True
+    # Inside the app folder (the repo checkout in the run user's home, e.g.
+    # /home/<user>/321Backup/data/321backup.db). install.sh creates data/ for the run user.
     SQLALCHEMY_DATABASE_URI = os.environ.get(
-        "DATABASE_URL", "sqlite:////var/lib/321backup/321backup.db"
+        "DATABASE_URL", f"sqlite:///{BASE_DIR / 'data' / '321backup.db'}"
     )
 
     @classmethod

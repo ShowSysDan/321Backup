@@ -70,6 +70,15 @@
   </div>
   {% endif %}
 
+  <div id="global-alerts" role="alert" aria-live="polite">
+    {% for a in global_alerts %}
+    <div class="alert alert-{{ a.level }} py-2 mb-2 d-flex gap-2 align-items-start small">
+      <i class="bi {{ 'bi-exclamation-octagon-fill' if a.level == 'danger' else 'bi-exclamation-triangle-fill' }} flex-shrink-0 mt-1"></i>
+      <div class="text-break">{{ a.message }}{% if a.link %} <a class="alert-link" href="{{ a.link }}">Details</a>{% endif %}</div>
+    </div>
+    {% endfor %}
+  </div>
+
   {% block content %}{% endblock %}
 </main>
 

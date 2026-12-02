@@ -28,6 +28,17 @@
         <strong>DATABASE_URL</strong> and <strong>SECRET_KEY</strong> stay in the <code>.env</code> file.
       </div>
     </div>
+    <div class="alert alert-secondary d-flex gap-2 mb-4 small" role="note">
+      <i class="bi bi-lock-fill flex-shrink-0 mt-1"></i>
+      <div>
+        Settings marked <span class="badge bg-secondary">.env</span> are <strong>read-only here</strong>: folders,
+        programs, the drive backend and filters, the local PostgreSQL connection and where alerts go. There is no
+        login, so anyone who can open this page could otherwise use them to run programs, delete files, erase a disk
+        or silence monitoring. Change them in <code>{{ env_file_hint }}</code> (the dock pin in
+        <code>/etc/321backup/helper.conf</code>, as root), then <code>sudo systemctl restart 321backup</code>.
+        Put comments in <code>.env</code> on their own line: a comment after a value becomes part of it.
+      </div>
+    </div>
 
     <form id="settings-form" novalidate>
       {% for group_name, settings in setting_groups.items() %}
@@ -50,7 +61,13 @@
         <div class="card-body">
           {% for s in settings %}
           <div class="mb-3">
-            {% if s.type == 'bool' %}
+            {% if s.locked %}
+            <label class="form-label fw-semibold" for="field-{{ s.key }}">{{ s.label }}
+              <span class="badge bg-secondary ms-1" title="Set in {{ s.source }}; restart 321backup after a change">
+                <i class="bi bi-lock-fill me-1"></i>{{ s.source }}</span></label>
+            <input type="text" class="form-control font-monospace" id="field-{{ s.key }}" readonly disabled
+                   value="{{ ('(set)' if s.value else '(not set)') if s.sensitive else s.value }}">
+            {% elif s.type == 'bool' %}
             <div class="form-check form-switch">
               <input type="checkbox" class="form-check-input setting-input" id="field-{{ s.key }}"
                      data-key="{{ s.key }}" data-bool="true"

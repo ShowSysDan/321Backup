@@ -19,7 +19,22 @@
     blank: 'Blank drive',
     foreign: 'Foreign drive',
     unrecognized: 'Unrecognized 321Backup drive',
+    adoptable: 'Unregistered 321Backup drive',
+    conflict: 'Identity conflict',
+    duplicate: 'Duplicate drive',
+    outside_dock: 'Not on the pinned dock',
   };
+  const KIND_NOTES = {
+    unrecognized: 'Has a 321Backup label but its marker could not be read. It is not used.',
+    adoptable: 'A 321Backup drive this installation does not know (another install, or a lost database). '
+      + 'It is not synced, checked or pruned until you adopt it.',
+    conflict: 'Carries the marker of a registered drive, but is not the disk recorded for it '
+      + '(a copied marker, or the drive restored onto a new SSD). It is not used until you confirm it.',
+    duplicate: 'Another device in the dock carries the same filesystem (a byte-for-byte copy). '
+      + 'Neither is used until one is removed.',
+    outside_dock: 'This disk is not on the pinned dock, so 321Backup ignores it.',
+  };
+  const NO_INIT = new Set(['conflict', 'duplicate', 'outside_dock']);
   const initModalEl = document.getElementById('initModal');
   const initModal = initModalEl ? new bootstrap.Modal(initModalEl) : null;
   let initDevice = null;
@@ -122,14 +137,29 @@
     body.appendChild(el('div', { class: 'dev-meta', text: [dev.model, dev.serial].filter(Boolean).join(' · ') || '—' }));
     body.appendChild(kv('Size', B.fmtBytes(dev.size_bytes)));
     body.appendChild(kv('Filesystem', [dev.fs_type, dev.fs_label].filter(Boolean).join(' ') || 'none'));
-    if (kind === 'unrecognized') {
-      body.appendChild(el('div', { class: 'small text-warning', text: 'Has a 321Backup label but its marker could not be read.' }));
+    if (dev.drive_name && (kind === 'conflict' || kind === 'duplicate' || kind === 'outside_dock')) {
+      body.appendChild(kv('Claims to be', dev.drive_name));
     }
+    if (dev.marker_name && kind === 'adoptable') body.appendChild(kv('Marker name', dev.marker_name));
+    if (KIND_NOTES[kind]) {
+      body.appendChild(el('div', { class: 'small text-warning', text: KIND_NOTES[kind] }));
+    }
+    if (dev.pin_problem) body.appendChild(el('div', { class: 'small text-secondary', text: dev.pin_problem }));
     body.appendChild(el('div', { class: 'mt-2' }, [removalIndicator(safe)]));
-    body.appendChild(el('div', { class: 'd-flex gap-1 mt-2' }, [
-      el('button', { class: 'btn btn-sm btn-outline-danger', disabled: !!dev.busy,
-        onclick: () => openInit(dev) }, [icon('eraser', 'me-1'), 'Initialize…']),
-    ]));
+    const buttons = [];
+    if (kind === 'adoptable') {
+      buttons.push(el('button', { class: 'btn btn-sm btn-outline-warning', disabled: !!dev.busy,
+        onclick: (ev) => adoptDevice(ev.currentTarget, dev) }, [icon('box-arrow-in-down', 'me-1'), 'Adopt…']));
+    }
+    if (kind === 'conflict' && dev.drive_name) {
+      buttons.push(el('button', { class: 'btn btn-sm btn-outline-warning', disabled: !!dev.busy,
+        onclick: (ev) => acceptDevice(ev.currentTarget, dev) }, [icon('patch-question', 'me-1'), `This is ${dev.drive_name}…`]));
+    }
+    if (!NO_INIT.has(kind)) {
+      buttons.push(el('button', { class: 'btn btn-sm btn-outline-danger', disabled: !!dev.busy,
+        onclick: () => openInit(dev) }, [icon('eraser', 'me-1'), 'Initialize…']));
+    }
+    body.appendChild(el('div', { class: 'd-flex flex-wrap gap-1 mt-2' }, buttons));
     card.appendChild(body);
     return card;
   }
@@ -315,6 +345,43 @@
     });
   }
 
+  async function adoptDevice(btn, dev) {
+    const suggested = (dev.marker_name || '').slice(0, 12);
+    const name = (window.prompt(`Adopt ${dev.dev_path} (${[dev.model, dev.serial].filter(Boolean).join(' · ')}) `
+      + 'as a 321Backup drive of this installation?\n\nFrom then on it is synced, checked and its oldest nights '
+      + 'are pruned like the other drives. Name for it:', suggested) || '').trim();
+    if (!name) return;
+    const confirm = (window.prompt(`Type ${name} again to confirm adopting ${dev.dev_path}:`) || '').trim();
+    if (!confirm) return;
+    const res = await B.action(btn, 'POST', '/api/devices/adopt', { device_key: dev.key, name, confirm },
+      `${name} adopted`);
+    if (res) refresh();
+  }
+
+  async function acceptDevice(btn, dev) {
+    const confirm = (window.prompt(`${dev.dev_path} (${[dev.model, dev.serial].filter(Boolean).join(' · ')}) `
+      + `carries the marker of ${dev.drive_name}, but it is not the disk recorded for ${dev.drive_name}.\n\n`
+      + `Only confirm if it really is ${dev.drive_name} (for example restored onto a new SSD). `
+      + `Its nights are then re-checked. Type ${dev.drive_name} to confirm:`) || '').trim();
+    if (!confirm) return;
+    const res = await B.action(btn, 'POST', '/api/devices/accept', { device_key: dev.key, confirm },
+      `${dev.drive_name} confirmed`);
+    if (res) refresh();
+  }
+
+  function renderAlerts(alerts) {
+    const box = document.getElementById('global-alerts');
+    if (!box) return;
+    clear(box);
+    (alerts || []).forEach((a) => {
+      box.appendChild(el('div', { class: `alert alert-${a.level === 'danger' ? 'danger' : 'warning'} py-2 mb-2 d-flex gap-2 align-items-start small` }, [
+        icon(a.level === 'danger' ? 'exclamation-octagon-fill' : 'exclamation-triangle-fill', 'flex-shrink-0 mt-1'),
+        el('div', { class: 'text-break' }, [a.message || '',
+          a.link ? ' ' : null, a.link ? el('a', { class: 'alert-link', href: a.link, text: 'Details' }) : null]),
+      ]));
+    });
+  }
+
   function renderErrors(errors) {
     const box = document.getElementById('status-errors');
     const entries = Object.entries(errors || {});
@@ -326,6 +393,7 @@
   function render(st) {
     if (!st) return;
     renderHealth(st.health);
+    renderAlerts(st.alerts);
     renderHold(st.hold);
     renderErrors(st.errors);
     renderDock(st.devices || []);

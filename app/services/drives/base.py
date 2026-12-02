@@ -27,6 +27,26 @@ class DriveError(Exception):
     """A drive operation failed (mount, unmount, initialize, enumerate)."""
 
 
+FSCK_OK_MAX = 2          # e2fsck exit codes 0..2: the filesystem is consistent now
+
+
+def parse_marker_text(text: str) -> dict | None:
+    """drive.json text → dict with a string "uuid", else None (shared by both backends)."""
+    import json
+    import uuid as uuidlib
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("uuid"), str):
+        return None
+    try:
+        uuidlib.UUID(data["uuid"])
+    except ValueError:
+        return None
+    return data
+
+
 def fs_label_for(name: str) -> str:
     """Filesystem label written at initialize: '321B-' + name, cut to the ext4 limit."""
     return (LABEL_PREFIX + name)[:MAX_LABEL_LEN]
@@ -46,6 +66,9 @@ class DeviceInfo:
     mountpoint: str | None
     bay: str | None
     partitions: int = 0         # number of partitions on the disk (helps tell blank from foreign)
+    vendor: str = ""            # lsblk VENDOR (USB bridge / SSD vendor)
+    by_path: str | None = None  # /dev/disk/by-path link name of the disk (sim: the "bay" file)
+    by_id: str | None = None    # /dev/disk/by-id link name of the disk (prefers usb-*/wwn-*)
 
     @property
     def is_321(self) -> bool:
@@ -93,9 +116,27 @@ class DriveBackend(ABC):
         """Unmount whatever is mounted at mount_path (used when the device itself vanished)."""
 
     @abstractmethod
-    def initialize(self, dev: DeviceInfo, name: str) -> None:
+    def initialize(self, dev: DeviceInfo, name: str, erase_foreign: bool = False) -> None:
         """DESTROY everything on dev: one GPT partition, ext4 labelled 321B-<name>,
-        root owned by the service user. Leaves the drive unmounted."""
+        root owned by the service user. Leaves the drive unmounted.
+
+        Without ``erase_foreign`` the device must really be empty (no signature, first
+        and last MiB zero, checked as root by the helper); the app only passes True
+        after the operator typed the device's serial."""
+
+    @abstractmethod
+    def probe_marker(self, dev: DeviceInfo) -> dict | None:
+        """Read <fs>/.321backup/drive.json WITHOUT mounting the filesystem read-write
+        (linux: debugfs -c, user space, read-only). Returns the parsed JSON object or
+        None when there is no readable marker. Raises DriveError when the device cannot
+        be read at all."""
+
+    @abstractmethod
+    def fsck(self, dev: DeviceInfo) -> tuple[int, str]:
+        """Run ``e2fsck -p`` (automatic, safe repairs only) on the unmounted filesystem.
+        Returns (exit code, last output lines). 0 = clean, 1 = errors fixed, 2 = fixed
+        (reboot advised), >= 4 = errors left that need a person. Raises DriveError when
+        e2fsck could not run at all (device busy, mounted, gone, not a 321B filesystem)."""
 
     def statvfs(self, mount_path: str) -> tuple[int, int]:
         """(fs_total_bytes, fs_free_bytes) for the filesystem mounted at mount_path.

@@ -103,8 +103,9 @@
   function renderCommands(dbs) {
     const box = document.getElementById('push-cmds');
     const list = dbs.length ? dbs : ['<db>'];
-    const lines = ['# On headset, as the backup321 (or postgres) user.',
-      '# 1. Check the restored copy first; then, for each database:'];
+    const lines = ['# On headset, as the user 321Backup runs as (or postgres).',
+      '# 1. Check the restored copy first (the job log names it: _2, _3... when an earlier',
+      '#    restore of that night already existed); then, for each database:'];
     list.forEach((db) => {
       const restored = nightSel.value ? targetName(db) : `${db}_rYYYYMMDD`;
       lines.push('');
@@ -158,8 +159,37 @@
       confirm: m === 'replace' ? confirmIn.value.trim() : '',
     };
     if (m === 'replace' && !window.confirm('Replace the local test copy of the selected databases? Testers using them will lose their work.')) return;
-    const res = await B.action(document.getElementById('r-submit'), 'POST', '/api/restore', body, 'Restore queued');
-    if (res && res.job) location.href = `/jobs/${res.job.id}`;
+    const btn = document.getElementById('r-submit');
+    btn.disabled = true;
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        try {
+          const res = await B.api('POST', '/api/restore', body);
+          if (res && res.job) {
+            B.toast(`Restore queued — job #${res.job.id}`, 'success');
+            location.href = `/jobs/${res.job.id}`;
+          }
+          return;
+        } catch (e) {
+          const need = e.data && e.data.needs_confirm;
+          if (e.status !== 409 || !need) {
+            B.toast(e.message, e.status === 409 ? 'warning' : 'danger');
+            return;
+          }
+          // The night is not known to be good (unchecked/invalid headset night, or a drive
+          // copy 321Backup cannot vouch for): ask for a second, typed confirmation.
+          const typed = window.prompt(`${e.message}.`, '');
+          if (typed === null) return;
+          if (typed.trim() !== e.data.confirm_text) {
+            B.toast('The text did not match; nothing was restored.', 'warning');
+            return;
+          }
+          body[need === 'unchecked' ? 'confirm_unchecked' : 'confirm_untrusted'] = typed.trim();
+        }
+      }
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   async function hold(on) {

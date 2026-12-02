@@ -1,269 +1,724 @@
 # 321Backup
 
-321Backup copies the nightly PostgreSQL dumps on **headset** onto grab-and-go
-SSDs, proves every copy can be read back, and restores them into headset's local
-PostgreSQL when you need them. It is the "1 copy off-site" part of 3-2-1.
+321Backup copies the nightly PostgreSQL dumps on **headset** onto grab-and-go SSDs,
+proves every copy can be read back, and restores them into headset's local PostgreSQL
+when you need them.
 
-Every night at 02:00, `refresh-test-db.sh` writes `/home/pgbackups/YYYY-MM-DD/`
-(`globals.sql` plus one `pg_dump -Fc` file per database) and rebuilds the test
-databases from them. 321Backup picks those folders up and does the rest:
+## What it does
 
-* **Copies** each complete, valid night onto every 321Backup SSD in the
-  Blackmagic 4-bay dock: daily at 03:30, and whenever a drive is plugged in.
-  The newest nights go first.
-* **Fills each SSD** with as many nights as fit and keeps 10% free. When space
-  runs out it deletes the **oldest** nights first, and never deletes a night to
-  make room for an older one.
-* **Verifies** every copy from the SSD itself (see [verification levels](#verification-levels)),
-  re-checks each drive every 30 days, and restores the newest copy every Sunday at
-  23:00 to compare it with the live test databases.
-* **Reports** each step to syslog and the overall health to Uptime Kuma.
-* **Restores** any night, from headset or from an SSD, into the local PostgreSQL
-  for recovery. It never touches the production server.
+**The 3-2-1 idea.** Keep 3 copies of your data, on 2 different kinds of storage, with
+1 copy somewhere else. The live databases and headset's dump folder are the first
+copies. 321Backup makes the off-site one: an SSD that someone takes home at the end of
+the day.
 
-There is no login. Anyone who can reach the page can use it, so keep port 5321 on
-the trusted LAN. The app refuses requests that use an unknown host name
-(`TRUSTED_HOSTS`) and state-changing requests that are not same-origin JSON.
+**The nightly flow.**
 
----
+| Time (headset local) | What happens |
+|---|---|
+| 02:00 | `/usr/local/bin/refresh-test-db.sh` (root, cron) writes `/home/pgbackups/YYYY-MM-DD/` (`globals.sql` plus one `pg_dump -Fc` file per database), logs to `/var/log/pg-refresh.log` and rebuilds the local test databases from the dumps. |
+| 03:30 | **Daily sync.** 321Backup checks that the 02:00 run finished cleanly, checks the new night's files, and copies every good night that is missing onto every 321Backup SSD in the dock, newest first. |
+| any time | **Drive inserted.** 30 seconds after an SSD is plugged in, it gets the same sync, so a drive coming back from off-site catches up at once. |
+| Sunday 23:00 | **Verify restore.** The newest copy on a docked SSD is restored into the local PostgreSQL and compared with the test databases. |
 
-## Architecture
+**Grab-and-go drives.** The Blackmagic 4-bay USB SSD dock holds up to four SSDs. Each
+SSD is its own ext4 disk with complete, self-contained nights on it. Drives are only
+mounted while a job is using them, so at the end of the day someone can pull any drive
+the dashboard shows as **safe to remove** and take it home. No eject step is needed.
 
-```
- 02:00  refresh-test-db.sh (root, cron)
-        │ writes /home/pgbackups/YYYY-MM-DD/{globals.sql, <db>.dump, [SHA256SUMS]}
-        │ logs   /var/log/pg-refresh.log  ("=== refresh start -> …", "ERROR:", "=== refresh done")
-        │ checks /var/lib/321backup/hold-refresh  (optional patch, docs/SCRIPT_PATCH.md)
-        ▼
- ┌───────────────────────────── 321Backup (systemd: 321backup.service, user backup321) ─────────────────────────────┐
- │ gunicorn --workers 1 --threads 8  ──►  Flask app  (pages + /api JSON, no login, Host/Origin guard)               │
- │                                         │                                                                         │
- │  APScheduler (same process)             │  Job runner: ONE worker thread, jobs run one at a time                  │
- │   • dock poll every 10 s ───────────────┼──► sync · scrub · verify restore · recovery restore · initialize        │
- │   • daily sync 03:30                    │       │              │                       │                          │
- │   • weekly verify Sun 23:00             │       ▼              ▼                       ▼                          │
- │   • Kuma heartbeat every 5 min          │  source catalog   drives (mounted only    local PostgreSQL               │
- │                                         │  (read-only scan  while a job uses them)  (psql/pg_restore as role       │
- │  SQLite app DB /var/lib/321backup/      │   of /home/pgbackups)                       backup321, Unix socket)       │
- │  321backup.db: settings, drives,        │                                                                         │
- │  nights, jobs + logs, verify results    └──► syslog (UDP/TCP, RFC 5424/3164)   Uptime Kuma push (GET)            │
- └───────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
-        │ sudo -n /usr/local/sbin/321backup-helper mount|umount|init   (the only root command allowed)
-        ▼
- Blackmagic dock: /dev/sdX per SSD (TRAN usb) → ext4 "321B-<name>", marker /.321backup/drive.json,
-                  nights at /321backup/nights/YYYY-MM-DD/ {files…, SHA256SUMS, manifest.json}
-```
+**What else it does.**
 
-* **Why SQLite for the app's own state?** The app has to keep working, and keep
-  showing what is on each SSD, when PostgreSQL is broken or in the middle of the
-  nightly drop-and-rebuild. Its own records never live in the database it backs up.
-* **One worker, one job at a time.** Copies, re-reads and restores are disk-heavy,
-  and two jobs must never prune and copy the same SSD at once. The unit file always
-  runs gunicorn with `--workers 1`.
-* **Drives stay unmounted** except while a job (or the backup explorer) is reading
-  them, so a drive the dashboard shows as *safe to remove* can be pulled at any time.
+* Fills each SSD with as many nights as fit and keeps 10% free. When space runs out it
+  deletes the **oldest** nights first, and never deletes a night to make room for an
+  older one.
+* Checks every copy several times (see [Verification levels](#verification-levels)),
+  and re-reads every drive every 30 days to catch SSDs that go bad on the shelf.
+* Reports each step to syslog and the overall health to Uptime Kuma.
+* Restores any night, from headset or from an SSD, into headset's **local** PostgreSQL.
+  It never connects to the production server.
+* Lets you look inside a dump (schemas, tables, rows as CSV) without restoring it.
 
-Source layout: `app/services/` holds the logic (`source.py` catalog, `sync.py`,
-`scrub.py`, `restore.py`, `drive_manager.py`, `drives/linux.py` and `drives/sim.py`,
-`kuma.py`, `scheduler.py`, `jobs.py`), `app/routes/` the pages and JSON API, and
-`docs/DESIGN.md` the module contract.
+The app keeps its own state in SQLite, never in the PostgreSQL it backs up, so it keeps
+working while the test cluster is broken or being rebuilt.
 
 ---
 
-## Install on headset
+## Contents
 
-Requirements: Ubuntu, Python 3.10+ with `python3-venv`, `sudo`, `util-linux`,
-`e2fsprogs`, `gdisk` (or `parted`), `udev`, and PostgreSQL 17 (client tools in
-`/usr/lib/postgresql/17/bin`) with the local test cluster.
+* [Requirements](#requirements)
+* [Install](#install)
+* [Service management](#service-management)
+* [First-time setup](#first-time-setup)
+* [Preparing SSDs](#preparing-ssds)
+* [Daily operation](#daily-operation)
+* [Patch the 02:00 refresh script](#patch-the-0200-refresh-script)
+* [Weekly verify restore](#weekly-verify-restore)
+* [Recovery restore](#recovery-restore)
+* [Inspecting dumps without PostgreSQL](#inspecting-dumps-without-postgresql)
+* [Alerts: syslog and Uptime Kuma](#alerts-syslog-and-uptime-kuma)
+* [Troubleshooting](#troubleshooting)
+* [Upgrading](#upgrading)
+* [Uninstalling](#uninstalling)
+* [Security notes](#security-notes)
+* [Settings reference](#settings-reference)
+* [Verification levels](#verification-levels)
+* [How it is built](#how-it-is-built)
+* [Development and tests](#development-and-tests)
+
+---
+
+## Requirements
+
+* Ubuntu on headset, with `sudo` rights for your account.
+* Python 3.10 or newer with `python3-venv`.
+* `util-linux`, `e2fsprogs` (`mkfs.ext4`, `e2fsck`, `debugfs`), `gdisk` (or `parted`),
+  `udev`. `acl` (`setfacl`) is recommended: `install.sh` uses it to give you read access
+  to the dumps.
+* PostgreSQL 17 with the local test cluster (client programs in
+  `/usr/lib/postgresql/17/bin`), and peer authentication for local socket connections
+  (`local all all peer` in `pg_hba.conf`, the Ubuntu default).
+* The 02:00 `refresh-test-db.sh` writing `/home/pgbackups/` and `/var/log/pg-refresh.log`.
+* The Blackmagic dock on a USB port, and one or more SSDs for it.
 
 ```bash
-sudo git clone <repo-url> /opt/321Backup      # or copy the folder there
-cd /opt/321Backup
+sudo apt install python3 python3-venv sudo util-linux e2fsprogs gdisk udev acl git
+```
+
+---
+
+## Install
+
+321Backup runs from a git checkout in your home folder, as **your** user (there is no
+separate service account).
+
+```bash
+cd ~
+git clone <repo-url> 321Backup
+cd ~/321Backup
 sudo ./install.sh
 ```
 
-`install.sh` is idempotent. Run it again after every update (`git pull`). It:
+`install.sh` must be run with `sudo` from your own account: the service then runs as
+`$SUDO_USER`. To run it as another existing user, clone the repository as that user
+and use `sudo ./install.sh --user NAME`. Running it again is safe; it is also how you
+upgrade.
 
-1. checks the tools above;
-2. creates the system user **backup321**, plus `/var/lib/321backup` (SQLite DB and
-   hold flag) and `/mnt/321backup` (drive mount points);
-3. creates `venv/` and installs `requirements.txt`;
-4. creates `.env` if it is missing, with a random `SECRET_KEY`, `FLASK_ENV=production`,
-   and `TRUSTED_HOSTS` set to this machine's host names and IP addresses;
-5. installs `deploy/321backup-helper` as `/usr/local/sbin/321backup-helper`
-   (root:root 0755). This is the privileged helper for mount, umount and initialize,
-   and it validates every argument;
-6. installs `deploy/sudoers.321backup` as `/etc/sudoers.d/321backup`, after checking
-   it with `visudo -cf`. backup321 may run only that helper as root;
-7. creates the PostgreSQL role **backup321** (`SUPERUSER`, peer authentication over
-   the Unix socket) if it is missing;
-8. checks that backup321 can read `/home/pgbackups` and `/var/log/pg-refresh.log`.
-   If it cannot, it prints the `setfacl` commands that fix it;
-9. writes `/etc/systemd/system/321backup.service` from `deploy/321backup.service`
-   (gunicorn `--workers 1 --worker-class gthread --threads 8 --timeout 300`, bound to
-   `0.0.0.0:5321`, `StateDirectory=321backup`), then enables and starts it.
+What it does, step by step:
 
-Then:
+1. Checks the tools listed under [Requirements](#requirements).
+2. Creates the folders:
+   * `~/321Backup/data/`: the app database `321backup.db` (SQLite);
+   * `/var/lib/321backup/`, owned by you, mode 0755: the 02:00 refresh **hold flag**
+     `hold-refresh`. It is outside your home folder so the refresh script finds it at a
+     fixed path;
+   * `/mnt/321backup/`, owned by root: where drives are mounted while a job uses them.
+3. Creates `~/321Backup/venv/` as you and installs `requirements.txt` into it.
+4. Creates `~/321Backup/.env` from `.env.example` if there is none, with a random
+   `SECRET_KEY`, `LOCAL_PG_USER` set to your user name, and `TRUSTED_HOSTS` set to this
+   machine's names and IP addresses. An existing `.env` is never overwritten; if it has
+   no `SECRET_KEY` or no `LOCAL_PG_USER`, those lines are appended. `.env` is set to
+   mode 0600, owned by you.
+5. Installs the privileged helper `deploy/321backup-helper` as
+   `/usr/local/sbin/321backup-helper` (root:root 0755). It does the few things that need
+   root: read a drive's marker, mount, unmount, check (`e2fsck -p`) and initialize. It
+   validates every argument and only touches USB disks. It also creates
+   `/etc/321backup/helper.conf` (the dock pin, empty at first) and
+   `/etc/321backup/install-id` (written into every drive this installation initializes).
+6. Installs `/etc/sudoers.d/321backup` (root:root 0440, checked with `visudo -cf`): you
+   may run that one helper as root without a password, and nothing else.
+7. Creates a PostgreSQL role with your user name (`LOGIN SUPERUSER`, peer authentication
+   over the Unix socket). Restores drop and create databases, apply `globals.sql`
+   (roles) and restore objects owned by other roles, which needs a superuser on the
+   local test cluster. An existing role is left as it is; you get a warning if it is not
+   a superuser.
+8. Checks that you can read `/home/pgbackups` and `/var/log/pg-refresh.log`. If not, and
+   `setfacl` is installed, it grants you read access with an ACL
+   (`setfacl -R -m u:<you>:rX` plus a default ACL, so the night folders the script
+   creates later are readable too). ACLs add access for one user without changing
+   owners or modes. If logrotate or the script re-creates the log file, the ACL can be
+   lost: run `sudo ./install.sh` again to re-check, or have the script create the log
+   with mode 0644.
+9. Writes `/etc/systemd/system/321backup.service` from `deploy/321backup.service`,
+   enables it, (re)starts it and prints the address of the web page.
 
-* Open `http://headset:5321/` (or the IP address) and go through **Settings**. Check
-  the syslog server, the Uptime Kuma push URL and the schedule. Use the syslog and
-  Kuma **Test** buttons.
-* Apply the two small additions to `refresh-test-db.sh` described in
-  [docs/SCRIPT_PATCH.md](docs/SCRIPT_PATCH.md). They add the hold flag and
-  checksums written at dump time. Both are optional, but recommended.
-* Put a new SSD in the dock and **Initialize** it from the dashboard. Write its name
-  on the drive's label.
+The unit it writes looks like this (for user `alice`):
 
-Logs: `journalctl -u 321backup` (app and gunicorn) plus syslog (tag `321backup`).
-The privileged helper logs with the tag `321backup-helper`.
+```ini
+[Service]
+User=alice
+Group=alice
+WorkingDirectory=/home/alice/321Backup
+EnvironmentFile=/home/alice/321Backup/.env
+ExecStart=/home/alice/321Backup/venv/bin/gunicorn --workers 1 --worker-class gthread --threads 8 --timeout 120 --graceful-timeout 60 --bind 0.0.0.0:5321 --access-logfile - 'app:create_app("production")'
+Restart=always
+```
+
+`--workers 1` is required: the scheduler and the job queue live in that one process.
+Options: `--no-start` installs without starting; `--uninstall` see
+[Uninstalling](#uninstalling).
 
 ---
 
-## Settings overview
+## Service management
 
-All settings are stored in the app's SQLite database and edited at **/settings**.
-`.env` only holds `SECRET_KEY`, `DATABASE_URL`, `TRUSTED_HOSTS` and the first-boot
-seed values.
+```bash
+systemctl status 321backup
+sudo systemctl restart 321backup         # after editing .env or /etc/321backup/helper.conf
+sudo systemctl stop 321backup
+journalctl -u 321backup -f               # app log, live (add sudo if you are not in the adm group)
+journalctl -u 321backup --since today
+journalctl -t 321backup-helper           # every privileged probe/mount/umount/fsck/init
+```
 
-| Group | Settings (defaults) |
+The service restarts by itself within 5 seconds if it crashes (`Restart=always`). On
+start-up it marks interrupted jobs as failed, unmounts drives left mounted, and
+re-checks every docked drive.
+
+The web page is at `http://headset:5321/` (or headset's IP address).
+
+---
+
+## First-time setup
+
+1. **Alert destinations, in `.env`.** Open `~/321Backup/.env` and set at least:
+
+   ```ini
+   KUMA_PUSH_URL=http://kuma:3001/api/push/<token>?status=up&msg=OK&ping=
+   SYSLOG_HOST=10.201.2.102
+   SYSLOG_PORT=514
+   ```
+
+   Then `sudo systemctl restart 321backup`. These cannot be changed on the web page
+   (see [Security notes](#security-notes)). The other settings that can only be set in
+   `.env` are listed in `.env.example` and under [Settings reference](#settings-reference).
+2. **Settings page.** Open `http://headset:5321/settings`:
+   * **Syslog**: protocol (udp/tcp), facility, tag and format (`rfc5424`, or
+     `rfc3164` if lines arrive garbled). Press **Send Test**.
+   * **Uptime Kuma**: heartbeat interval and stale limit. Press **Send Test Push**; the
+     Kuma monitor should turn green.
+   * **Schedule**: daily sync time (03:30), sync on insert, scrub interval (30 days).
+   * **Verify Restore**: day and time (Sunday 23:00), mode (`sidebyside` or `replace`),
+     maximum backup age, size tolerance.
+3. **Pin the dock** (recommended). As root, put the dock's USB port or USB id into
+   `/etc/321backup/helper.conf`; the comments in that file explain each option. Then
+   `sudo systemctl restart 321backup`. From then on any USB disk that is not in the dock
+   is ignored.
+4. **Patch the refresh script** (recommended): see
+   [Patch the 02:00 refresh script](#patch-the-0200-refresh-script).
+5. **Initialize the SSDs**: see [Preparing SSDs](#preparing-ssds).
+
+---
+
+## Preparing SSDs
+
+Put a new SSD in the dock. The dashboard's dock panel shows it as **Blank drive**.
+
+1. Click **Initialize…**.
+2. Give it a name of 1–12 letters, digits, `-` or `_` (for example `Blue-1`), and type
+   the name again to confirm. Write the same name on the drive's label.
+3. The job creates a GPT partition table, one ext4 partition labelled `321B-<name>`,
+   and a marker file `/.321backup/drive.json` holding the drive's name, its filesystem
+   UUID and this installation's id. Press **Sync now** on the drive's page to fill it
+   straight away, or leave it for the 03:30 sync.
+
+A disk that already holds data shows as **Foreign drive**. To erase it you must also
+type its serial number (or device path), so you cannot erase the wrong disk by accident.
+Just before it erases anything the job checks again that it is the same disk (serial,
+size, path); the helper checks the serial and size once more as root.
+
+**Why random USB drives are ignored.** 321Backup only mounts, syncs, checks or prunes
+drives it initialized itself (or that you adopted), and only when both the filesystem
+UUID and the marker match what it recorded. A USB stick someone plugs into headset, a
+drive from another 321Backup installation, or a byte-for-byte clone of a drive is only
+listed, never written to:
+
+| Dock panel shows | Meaning | What to do |
+|---|---|---|
+| a drive name | A registered 321Backup drive. | Nothing. |
+| **Blank drive** | No filesystem, no partitions. | **Initialize…** to use it. |
+| **Foreign drive** | Holds other data. | Leave it, or **Initialize…** with its serial to erase it. |
+| **Unrecognized 321Backup drive** | `321B-*` label but no readable marker. | If it may be one of yours, do **not** initialize it: check its filesystem by hand first ([docs/OPERATIONS.md](docs/OPERATIONS.md#recovering-a-damaged-drive), steps 1 to 3) and copy off any night you need. Only if it is expendable: **Initialize…** with its serial. (Only registered drives have a repair button.) |
+| **Unregistered 321Backup drive** | A valid 321Backup drive this installation does not know. | **Adopt…** (type the name twice) to use it with its nights. |
+| **Identity conflict** | Carries a registered drive's marker but is a different disk. | Remove it, or if it really is that drive (restored onto a new SSD), **This is Blue-1…** and type the name. |
+| **Duplicate drive** | Two devices carry the same filesystem. Neither is used. | Remove one. |
+| **Not on the pinned dock** | Does not match `/etc/321backup/helper.conf`. | Nothing; or change the pin as root. |
+
+A drive this installation initialized is registered again automatically if the app
+database is lost (WARNING `DRIVE_ADOPTED`), because its marker carries
+`/etc/321backup/install-id`. Keep that file.
+
+Retiring a drive: unplug it, then **Forget** on its page. Only its records are removed.
+
+---
+
+## Daily operation
+
+The normal day needs no clicks. Check the **dashboard** once a day: the health line,
+the **Last 02:00 refresh** tile, the last sync of each drive and the event feed. Every
+job's full log is under **Jobs**.
+
+**Safe to remove** means the drive is not mounted and no job is using it or waiting for
+it. You can pull it at any time. A drive marked **busy** is being synced, checked or
+restored from: wait, or cancel the job on its page. **Eject** unmounts a drive that was
+left mounted.
+
+**Grab-and-go.** At the end of the day pull a drive that is *safe to remove* and take it
+off-site. Bring back the drive that was away and plug it in: 30 s later it is synced
+with every night it missed that headset still has.
+
+Pulling a drive that is in use is reported loudly (red banner on every page, ERROR
+`DRIVE_REMOVED_UNSAFELY` in syslog, Kuma DOWN). Put it back and it is checked and
+repaired automatically; see [Troubleshooting](#troubleshooting).
+
+Jobs run **one at a time**. A job queued behind a long copy is waiting, not stuck.
+
+More detail (status meanings, Kuma messages, manual repairs):
+[docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+---
+
+## Patch the 02:00 refresh script
+
+Two small, optional additions to `/usr/local/bin/refresh-test-db.sh` are described in
+[docs/SCRIPT_PATCH.md](docs/SCRIPT_PATCH.md):
+
+1. **Hold flag.** If `/var/lib/321backup/hold-refresh` exists, the script still dumps
+   production and writes the night folder (backups continue), but skips dropping and
+   restoring the test databases. 321Backup sets this flag when you tick **Pause the
+   02:00 refresh (hold)** on a recovery restore, so the nightly rebuild does not destroy a
+   recovery in progress. Release it with **Release hold** on the dashboard or the
+   Restore page. Without the patch the checkbox has no effect. (An earlier version of
+   this patch exited before the dump; move it, see the patch document.)
+2. **`SHA256SUMS`.** The script writes a checksum file into each night folder right
+   after `pg_dump`. Every later copy (SSD, scrub, restore) is checked against those
+   sums. Without it, 321Backup computes the sums itself the first time it sees a night.
+
+---
+
+## Weekly verify restore
+
+Every Sunday at 23:00 (Settings → Verify Restore) the newest night on a docked SSD is
+restored into the local PostgreSQL and compared with the live test databases: exact
+row counts for every table, table and object counts, and database size within 10%. It
+must be at most 24 h old (`VERIFY_MAX_AGE_HOURS`).
+
+* `sidebyside` (default): restores as `<db>_321verify` next to the test copy and drops
+  it afterwards (unless **Keep _321verify databases** is on).
+* `replace`: restores over the test copy, the same safe way as a replace recovery (the
+  old copy is kept until the restore has succeeded). It is skipped while the refresh
+  hold is set.
+
+A table that comes back empty while the test copy has rows, or a dump that has tables
+but no table data (`pg_dump -s`), fails the verify and turns Kuma DOWN.
+
+Run one by hand from the **Verify** page: **Run verify restore now**. If no SSD is docked
+at 23:00 the verify is skipped (WARNING `VERIFY_NO_DRIVE`).
+
+---
+
+## Recovery restore
+
+Use the **Restore** page (or **Restore this night…** on a night's page). It always
+restores into headset's **local** PostgreSQL.
+
+1. **Night**: the newest one with the data you need. Look inside it first
+   ([Inspecting dumps](#inspecting-dumps-without-postgresql)).
+2. **Source**: *headset* (`/home/pgbackups`, checked against its checksums) or a docked
+   *drive*. The files are re-hashed before anything is restored.
+   * A headset night that 321Backup has not checked yet is checked first. One it found
+     **invalid** (for example a truncated dump) or that is still being written is only
+     restored after you type the night's date in a second confirmation.
+   * A drive copy is restored when this installation copied it (its manifest is the one
+     recorded at copy time), even if headset has since re-dumped, damaged or deleted
+     that night; or when its checksums match headset's for that night. A copy found on
+     the drive that 321Backup cannot check (another installation's, or a forged one) is
+     only restored after you type the drive's name, and then its `globals.sql` is never
+     applied.
+3. **Mode**:
+   * **suffix** (safe): each database is restored as `<db>_rYYYYMMDD` next to the test
+     copy. Nothing existing is touched: if that name already exists (an earlier
+     recovery), the next free name `<db>_rYYYYMMDD_2`, `_3`, … is used.
+   * **replace**: the test copy `<db>` is replaced. Type `REPLACE` to confirm. Refused
+     from 01:45 until the 02:00 refresh has finished. The dump is read end to end first;
+     the current `<db>` is renamed to `<db>_321old`, the dump is restored, and only when
+     `pg_restore` succeeds is `<db>_321old` dropped. If anything goes wrong the
+     original is put back and the job fails. This briefly needs room for both copies.
+4. Tick **Pause the 02:00 refresh (hold)** if the recovery will still be going at
+   02:00 (needs the script patch). The hold is set once the night has been opened and
+   checked; a restore that fails before it changed anything releases it again.
+5. Tick **Include globals** if roles may be missing locally.
+6. **Start restore** and follow the job log. Check the data in the restored database.
+
+**Cloning back to the main cluster is manual, on purpose.** 321Backup never connects to
+the production server. The Restore page shows the commands for the databases you
+picked, for example:
+
+```bash
+# On headset, after checking the restored copy:
+pg_dump -Fc -d "mydb_r20261201" \
+  | pg_restore -h <production host> -U postgres --clean --if-exists --no-acl -d "mydb"
+# then re-apply grants on production (--no-acl) and start the applications
+```
+
+Other routes: a few tables with `pg_dump -t`; or on the production host
+`psql -f globals.sql` then `pg_restore -C -d postgres <db>.dump` using the files
+straight from the SSD.
+
+Afterwards release the hold and drop the `_r` databases you no longer need.
+
+**If headset is gone**, take any SSD to a Linux machine with PostgreSQL 17 and mount it
+read-only (`sudo mount -o ro /dev/sdX1 /mnt`). Nights are plain folders in
+`/mnt/321backup/nights/YYYY-MM-DD/`. Run `sha256sum -c SHA256SUMS` in a night folder,
+then restore as above.
+
+---
+
+## Inspecting dumps without PostgreSQL
+
+On **Nights**, open a night to browse it: the files and their checksums, then for each
+dump its schemas and tables (from `pg_restore -l`), and any table's rows downloaded as
+CSV. This reads the dump file with `pg_restore`; no database server is involved and
+nothing is restored. Choose headset's copy or a docked drive; a drive is mounted only for
+the duration of the request. At most two such reads run at a time.
+
+From a shell the same works with the dump file alone:
+
+```bash
+pg_restore -l mydb.dump                               # table of contents
+pg_restore -f - -a -t mytable -n public mydb.dump     # one table's data as SQL/COPY
+pg_restore -f - -s mydb.dump | less                   # schema only
+```
+
+---
+
+## Alerts: syslog and Uptime Kuma
+
+**Syslog.** Every event is sent to `SYSLOG_HOST:SYSLOG_PORT` with the tag `321backup`,
+as one line: `CODE key=value … message`, for example
+`NIGHT_COPIED drive=Blue-1 night=2026-12-01 copied 2026-12-01 to Blue-1`. The same events
+appear in the dashboard's event feed. There is no e-mail.
+
+| Code | Level | Meaning |
+|---|---|---|
+| `APP_START` | INFO | 321Backup started. |
+| `NIGHT_FOUND` / `NIGHT_VALID` | INFO | A new night appeared on headset / passed its checks. |
+| `NIGHT_INVALID` | WARNING | A night failed its checks (bad checksum, unreadable dump); it is not copied. |
+| `NIGHT_FUTURE` | WARNING | A night folder dated after tomorrow; ignored. |
+| `NIGHT_GONE` | INFO | A night was deleted from headset. |
+| `REFRESH_PROBLEM` | WARNING/ERROR | Today's 02:00 refresh failed, did not run, or did not finish. |
+| `DAILY_SYNC` / `DAILY_SYNC_CATCHUP` | WARNING | The daily sync could not be queued / runs late after a restart. |
+| `NIGHT_COPIED` | INFO | A night was copied and verified on a drive. |
+| `NIGHT_COPY_FAILED` / `NIGHT_VERIFY_FAILED` | ERROR | A copy failed, or failed its read-back check (the copy is discarded). |
+| `NIGHT_PRUNED` | INFO | The oldest night was deleted from a drive to make room (or a delete interrupted by a crash was finished). |
+| `NIGHT_REPLACED` | WARNING | A corrupt copy was replaced. |
+| `NIGHT_RECOVERED` | WARNING | A verified copy left unfinished by a crash was re-checked and put in place. |
+| `NIGHT_CHANGED_ON_HEADSET` | WARNING | A night was rewritten on headset after it was copied to a drive (refresh run again?). The drive copies keep the earlier dump and stay restorable. |
+| `NIGHT_SHRUNK` | WARNING | A dump is less than half the size of the previous night's. |
+| `NIGHT_CORRUPT` | ERROR | A scrub or restore found a damaged copy on a drive. |
+| `SYNC_NO_SPACE` | ERROR | The newest night does not fit on a drive, or the drive filled up during a copy. |
+| `DRIVE_INSERTED` / `DRIVE_REMOVED` / `DRIVE_FOUND` | INFO | Dock changes. |
+| `DRIVE_REMOVED_UNSAFELY` / `DRIVE_REMOVED_DURING_JOB` | ERROR | A drive was pulled while mounted or in use. |
+| `DRIVE_REPAIRED` | WARNING | The repair after an unsafe removal finished. |
+| `DRIVE_FSCK_CLEAN` / `DRIVE_FSCK_REPAIRED` / `DRIVE_FSCK_FAILED` | INFO/WARNING/ERROR | Result of a filesystem check. |
+| `DRIVE_INITIALIZING` / `DRIVE_INITIALIZED` | WARNING/INFO | A disk is being / was erased and set up. |
+| `DRIVE_ADOPTABLE` / `DRIVE_ADOPTED` | WARNING | A 321Backup drive this installation does not know / was adopted. |
+| `DRIVE_IDENTITY_CONFLICT` / `DRIVE_IDENTITY_ACCEPTED` | WARNING | A disk carries another drive's marker / was confirmed as that drive. |
+| `DRIVE_DUPLICATE` | WARNING | Two devices carry the same drive; neither is used. |
+| `DRIVE_UNRECOGNIZED` | WARNING | `321B-*` filesystem without a readable marker. |
+| `DRIVE_OUTSIDE_DOCK` | WARNING | A disk does not match the dock pin; ignored. |
+| `DRIVE_UNMOUNTED_AT_START` / `DRIVE_UNMOUNT_FAILED` | WARNING/ERROR | A drive left mounted was unmounted at start-up / could not be unmounted. |
+| `DRIVE_EJECTED` / `DRIVE_FORGOTTEN` / `DRIVE_UPDATED` | INFO/WARNING/INFO | Actions on a drive's page. |
+| `JOB_QUEUED` | INFO | A job was queued. |
+| `JOB_OK` / `JOB_SKIPPED` / `JOB_WARNING` / `JOB_CANCELLED` / `JOB_FAILED` | INFO/INFO/WARNING/WARNING/ERROR | A job ended. Its log lines go out as `JOB_SYNC`, `JOB_SCRUB`, `JOB_VERIFY`, … |
+| `JOB_INTERRUPTED` | ERROR | A job was running when 321Backup stopped; marked failed at start-up. |
+| `JOB_STUCK` | WARNING | A job has run longer than `JOB_STUCK_HOURS`. |
+| `JOB_LOST` / `JOB_RUNNER_ERROR` | ERROR | The job runner lost track of a job / could not record a job's end. |
+| `WATCHDOG_WORKER_RESTARTED` / `WATCHDOG_SCHEDULER` | ERROR | The watchdog restarted the job runner / the scheduler. |
+| `VERIFY_RESULT` | INFO/WARNING/ERROR | Result of a verify restore. |
+| `VERIFY_NO_DRIVE` / `VERIFY_POSTPONED` | WARNING | No drive for the weekly verify / it overlapped the 02:00 refresh. |
+| `HOLD_ON` / `HOLD_OFF` | WARNING/INFO | The 02:00 refresh hold was set / released. |
+| `RESTORE_DB` | INFO/WARNING | A database was restored by a recovery restore. |
+| `RESTORE_UNCHECKED_NIGHT` / `RESTORE_UNTRUSTED_COPY` | WARNING | A recovery restore of an invalid headset night / an unverifiable drive copy was confirmed by typing. |
+| `RESTORE_ROLLBACK_FAILED` | ERROR | A failed replace restore could not put the original database back; it is still there as `<db>_321old`. |
+| `HOLD_STILL_SET` / `HOLD_LEFT_SET` | WARNING/ERROR | The hold is still set at start-up (ERROR if the restore that set it was interrupted). |
+| `SETTINGS_CHANGED` | INFO | Settings were saved on the web page. |
+| `SETTINGS_REFUSED` | WARNING | A web request tried to change a `.env`-only setting (includes the client IP). |
+| `SETTINGS_MOVED_TO_ENV` | WARNING | Values an older version kept in the database are ignored; move them to `.env`. |
+
+**Uptime Kuma.**
+
+1. In Kuma add a monitor of type **Push**, with a heartbeat interval a bit longer than
+   `KUMA_HEARTBEAT_MINUTES` (for example 10 minutes for the default 5).
+2. Put its push URL into `.env` as `KUMA_PUSH_URL=...` and restart 321backup. You can
+   paste it as Kuma shows it; 321Backup fills in `status`, `msg` and `ping`.
+3. **Settings → Uptime Kuma → Send Test Push**.
+
+321Backup pushes the overall health every 5 minutes and at the end of every sync,
+scrub, verify and restore job. It reports **DOWN** (with the reasons in the message)
+when, among others: the newest night on headset is invalid or its refresh failed;
+today's 02:00 refresh failed, did not run or did not finish; the daily sync was missed;
+a drive's last sync or scrub failed; a drive was removed unsafely and not yet repaired;
+a filesystem needs a manual repair; a duplicate or conflicting drive is docked; a job
+has run longer than `JOB_STUCK_HOURS`; the job runner or scheduler stopped; the hold
+has been set for more than 20 h; the last verify restore failed; a drive holds a
+corrupt copy; or no SSD received a night for `KUMA_STALE_HOURS` (30 h), which usually
+means nobody docked one. The full list, with what clears each message, is in
+[docs/OPERATIONS.md](docs/OPERATIONS.md#uptime-kuma). If Kuma itself is unreachable,
+321Backup only logs it; backup jobs never fail because of Kuma.
+
+---
+
+## Troubleshooting
+
+Start with `journalctl -u 321backup -n 100` and the job's log on the **Jobs** page.
+[docs/OPERATIONS.md](docs/OPERATIONS.md#troubleshooting) has a longer table.
+
+**Drive pulled too early.** The banner says which drive and which night was being
+written. Put the drive back in the dock. A repair job runs before anything else uses
+it: `e2fsck -p` if it was not cleanly unmounted, unfinished `*.partial` copies removed,
+the interrupted nights and the newest night re-verified. The sync that follows re-copies
+anything damaged while headset still has it. The banner and the Kuma alert clear when
+the repair has finished. Other nights on the drive are not affected.
+
+**Corrupted drive.** A scrub or restore that finds a damaged copy marks it **corrupt**
+and keeps it; the next sync replaces it while headset still has that night. If a drive
+keeps producing corrupt copies or copy errors, pruning on it pauses (**Pruning paused**
+on its page) so it cannot eat good nights: check the cable and bay, then press **Sync
+now** on the drive page. If the SSD is failing, copy off any night you still need,
+**Forget** it, and initialize a replacement. Step-by-step:
+[docs/OPERATIONS.md, Recovering a damaged drive](docs/OPERATIONS.md#recovering-a-damaged-drive).
+
+**Filesystem check (fsck).** **Check & repair filesystem** on a drive's page runs
+`e2fsck -p` (safe automatic repairs only) on the unmounted drive. 0 = clean; 1 or 2 =
+errors fixed, every night on it is then re-checked. Anything worse shows **The
+filesystem needs a manual repair**, Kuma goes DOWN and the drive is not used until a
+check passes. Manual repair as root (drive docked, nothing using it):
+`e2fsck -fn /dev/sdX1` to look, `e2fsck -fy /dev/sdX1` to repair, then press the button
+again. Never run `e2fsck` on a mounted drive or `mkfs` by hand on a docked drive.
+
+**Service crashed.** systemd restarts it after 5 s. Check why with
+`journalctl -u 321backup -n 200`. On start-up, interrupted jobs are marked failed
+(`JOB_INTERRUPTED`), drives left mounted are unmounted, and docked drives are repaired
+and synced. If it keeps crashing, systemd gives up after 10 restarts in 5 minutes:
+fix the cause, then `sudo systemctl reset-failed 321backup && sudo systemctl start 321backup`.
+Common causes: `.env` edited with a typo, `data/` not writable, `SECRET_KEY` missing.
+
+**Missed run.** If 321Backup was not running at 03:30, the daily sync runs about 90 s
+after it starts (`DAILY_SYNC_CATCHUP`). If the **02:00 refresh** did not run or failed,
+the dashboard and Kuma say so (checked from 03:15): look at `/var/log/pg-refresh.log`
+and the script's cron entry. A held refresh (hold flag set) is not reported as missed;
+release the hold when the recovery is finished.
+
+**Every night shows log *unknown*, or no nights at all.** The service user cannot read
+`/var/log/pg-refresh.log` or `/home/pgbackups`. Run `sudo ./install.sh` again; it
+checks and grants read access. If it happens after a log rotation, logrotate re-created
+the log without the ACL: `install.sh` prints the line to add to the logrotate rule.
+
+**Banner *invalid settings in .env*.** A setting in `.env` has a comment on the same
+line (`KEY=value   # note`). systemd keeps the comment as part of the value, so
+321Backup refuses it and uses the default. Put the comment on its own line and restart.
+
+**A restore asks you to type the night's date or the drive's name.** The night on
+headset is invalid or still being written, or the drive copy was not made by this
+installation and cannot be checked against headset. Pick another night or drive if you
+can. If that copy is all there is, type the text to restore it anyway (side by side is
+safest).
+
+**`install.sh` refuses to run.** It says why: a job is running (wait, or `--force`),
+files in `install.sh` / `deploy/` differ from git or are writable by others (check them
+with `git diff`), or a changed helper or sudoers rule needs your confirmation (`--yes`
+when there is no terminal).
+
+**`sudo: a password is required` or mount errors.** The sudoers rule or the helper is
+missing or for another user: run `sudo ./install.sh` again. Do not add sandboxing
+options (`NoNewPrivileges`, `ProtectHome`, …) to the unit.
+
+**Verify restore fails with an authentication or role error.** `LOCAL_PG_USER` in
+`.env` must be your user name, and that role must exist as a superuser
+(`sudo -u postgres psql -c '\du'`).
+
+**Pages say `Untrusted Host header`.** Add the name or IP you use to `TRUSTED_HOSTS`
+in `.env` and restart.
+
+---
+
+## Upgrading
+
+```bash
+cd ~/321Backup
+git pull
+sudo ./install.sh
+```
+
+`install.sh` re-installs the requirements, the helper, the sudoers rule and the unit,
+leaves `.env` and the database alone, and restarts the service. Read
+[CHANGELOG.md](CHANGELOG.md) for steps a version needs (for example settings that moved
+to `.env`).
+
+**Moving from an older install in `/opt/321Backup` (system user `backup321`).** Clone
+into your home as above and run `sudo ./install.sh` there. It replaces the unit, helper
+and sudoers rule, copies the old app database `/var/lib/321backup/321backup.db` into
+`~/321Backup/data/` (once, if there is none yet and `DATABASE_URL` is not set), and takes
+over `/var/lib/321backup`. Drives initialized for `backup321` are handed to your user the
+first time they are mounted. Copy anything you need from `/opt/321Backup/.env` (for
+example `TRUSTED_HOSTS`) into the new `.env`; `LOCAL_PG_USER` must be your user name.
+When all is well: `sudo userdel backup321`, `sudo -u postgres dropuser backup321`, and
+delete `/opt/321Backup`.
+
+---
+
+## Uninstalling
+
+```bash
+cd ~/321Backup
+sudo ./install.sh --uninstall
+```
+
+This stops and disables the service, unmounts any drive still mounted, and removes
+`/etc/systemd/system/321backup.service`, `/usr/local/sbin/321backup-helper` and
+`/etc/sudoers.d/321backup`. It keeps the app folder (code, `.env`,
+`data/321backup.db`), `/var/lib/321backup`, `/etc/321backup` (keep `install-id` if you
+may reinstall), the PostgreSQL role, the read ACLs and every backup on the SSDs. It warns
+if the refresh hold is still set: delete `/var/lib/321backup/hold-refresh`, or the
+patched refresh script skips every night. Undo the script patch with the backup copy
+described in [docs/SCRIPT_PATCH.md](docs/SCRIPT_PATCH.md).
+
+---
+
+## Security notes
+
+* **There is no login, on purpose.** Anyone who can reach port 5321 can start syncs,
+  restores (into the local test cluster), set the hold, and initialize blank or foreign
+  USB disks in the dock. Keep headset on a trusted VLAN and limit the port, for example:
+
+  ```bash
+  sudo ufw allow from <trusted subnet> to any port 5321 proto tcp
+  sudo ufw deny 5321/tcp
+  ```
+
+* Requests must use a known host name (`TRUSTED_HOSTS`), and state-changing requests
+  must be same-origin JSON, which blocks DNS-rebinding and cross-site attacks from a
+  browser. Request bodies are limited to 64 KiB.
+* Settings that choose programs, folders, disks or alert destinations come only from
+  `.env` (owned by the service user, mode 0600) and `/etc/321backup/helper.conf` (root).
+  The web page shows them read-only and refuses changes (WARNING `SETTINGS_REFUSED`).
+* The service runs as your user. Its only root access is the helper, through one
+  sudoers line. The helper checks every argument, only acts on USB disks (and only on
+  the pinned dock if a pin is set), only mounts `321B-*` ext4 filesystems at
+  `/mnt/321backup/<uuid>`, and logs every action (`journalctl -t 321backup-helper`).
+* Anyone who can log in as that user can use the helper and the PostgreSQL superuser
+  role on the test cluster. Treat the account accordingly.
+* **Trade-off of running as your own account.** Because there is no login, any flaw that
+  lets someone run code inside the web app runs it as *you*. Through sudoers that still
+  only reaches the helper, but it can also change files in your home: the app code, the
+  venv, `~/.bashrc` (to catch your sudo password), and `install.sh` / `deploy/`, which
+  the next `sudo ./install.sh` installs as root. `install.sh` therefore refuses files
+  in `install.sh` and `deploy/` that differ from the git checkout or that others can
+  write, and shows the difference and asks before it replaces the installed helper or
+  sudoers rule. Still read `git log` / `git diff` before upgrading. The safer setup is a
+  dedicated account without sudo rights of its own:
+  `sudo adduser --system --group --home /srv/backup321 backup321`, clone the app as that
+  user, and run `sudo ./install.sh --user backup321` from your own account.
+* PostgreSQL programs are only run if they and their folder are not writable by other
+  users.
+
+---
+
+## Settings reference
+
+Settings marked **[.env]** are read from `~/321Backup/.env` at start-up (restart after a
+change) and shown read-only on /settings. The others are edited at **/settings** and
+stored in the app database. Defaults in brackets.
+
+| Group | Settings |
 |---|---|
-| Source | `SOURCE_ROOT` /home/pgbackups · `REFRESH_LOG` /var/log/pg-refresh.log · `REQUIRE_REFRESH_DONE` on (copy only nights logged `=== refresh done` with no `ERROR:`) · `PG_BIN_DIR` /usr/lib/postgresql/17/bin |
-| Drives | `DRIVE_BACKEND` linux (sim for development) · `MOUNT_ROOT` /mnt/321backup · `DRIVE_TRANSPORTS` usb · `DRIVE_EXCLUDE` (serials or /dev names never touched) · `DRIVE_POLL_SECONDS` 10 · `INSERT_SETTLE_SECONDS` 30 · `RESERVE_PERCENT` 10 · `FULL_READ_VERIFY` on |
-| Schedule | `DAILY_SYNC_TIME` 03:30 · `SYNC_ON_INSERT` on · `SCRUB_INTERVAL_DAYS` 30 |
-| Verify Restore | `VERIFY_ENABLED` on · `VERIFY_DAY` sun · `VERIFY_TIME` 23:00 · `VERIFY_MAX_AGE_HOURS` 24 · `VERIFY_MODE` sidebyside / replace · `VERIFY_KEEP_DBS` off · `VERIFY_SIZE_TOLERANCE_PCT` 10 · `RESTORE_JOBS` 2 · `LOCAL_PG_HOST` empty = socket (only a socket directory or localhost is accepted) · `LOCAL_PG_PORT` 5432 · `LOCAL_PG_USER` backup321 · `HOLD_FLAG_PATH` /var/lib/321backup/hold-refresh |
-| Syslog | `SYSLOG_ENABLED` on · `SYSLOG_HOST` 10.201.2.102 · `SYSLOG_PORT` 514 · `SYSLOG_PROTOCOL` udp · `SYSLOG_FACILITY` local0 · `SYSLOG_TAG` 321backup · `SYSLOG_FORMAT` rfc5424 |
-| Uptime Kuma | `KUMA_PUSH_URL` (empty = off) · `KUMA_HEARTBEAT_MINUTES` 5 · `KUMA_STALE_HOURS` 30 |
+| Source | `SOURCE_ROOT` [.env] (/home/pgbackups) · `REFRESH_LOG` [.env] (/var/log/pg-refresh.log) · `REQUIRE_REFRESH_DONE` (on: copy only nights logged `=== refresh done` with no `ERROR:`) · `PG_BIN_DIR` [.env] (/usr/lib/postgresql/17/bin) |
+| Drives | `DRIVE_BACKEND` [.env] (linux) · `SIM_DRIVE_ROOT` [.env] · `MOUNT_ROOT` [.env] (/mnt/321backup, fixed for linux) · `DRIVE_TRANSPORTS` [.env] (usb only) · `DRIVE_EXCLUDE` [.env] · `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (dock pin, in helper.conf) · `DRIVE_POLL_SECONDS` (10) · `INSERT_SETTLE_SECONDS` (30) · `RESERVE_PERCENT` (10) · `FULL_READ_VERIFY` [.env] (on; a banner shows while it is off) |
+| Schedule | `DAILY_SYNC_TIME` (03:30) · `SYNC_ON_INSERT` (on) · `JOB_STUCK_HOURS` (6) · `SCRUB_INTERVAL_DAYS` (30) |
+| Verify Restore | `VERIFY_ENABLED` (on) · `VERIFY_DAY` (sun) · `VERIFY_TIME` (23:00) · `VERIFY_MAX_AGE_HOURS` (24) · `VERIFY_MODE` (sidebyside) · `VERIFY_KEEP_DBS` (off) · `VERIFY_SIZE_TOLERANCE_PCT` (10) · `RESTORE_JOBS` (2) · `LOCAL_PG_HOST` [.env] (empty = Unix socket) · `LOCAL_PG_PORT` [.env] (5432) · `LOCAL_PG_USER` [.env] (set to your user by install.sh; empty = the service user's name) · `HOLD_FLAG_PATH` [.env] (/var/lib/321backup/hold-refresh) |
+| Syslog | `SYSLOG_ENABLED` (on) · `SYSLOG_HOST` [.env] (10.201.2.102) · `SYSLOG_PORT` [.env] (514) · `SYSLOG_PROTOCOL` (udp) · `SYSLOG_FACILITY` (local0) · `SYSLOG_TAG` (321backup) · `SYSLOG_FORMAT` (rfc5424) |
+| Uptime Kuma | `KUMA_PUSH_URL` [.env] (empty = off) · `KUMA_HEARTBEAT_MINUTES` (5) · `KUMA_STALE_HOURS` (30) |
 
-Times are headset's local time.
+Process settings in `.env` only: `SECRET_KEY`, `DATABASE_URL` (default
+`data/321backup.db` in the app folder), `TRUSTED_HOSTS`, `ALLOW_SIM_BACKEND`,
+`HELPER_CONF`, `INSTALL_ID_FILE`. Times are headset's local time.
 
 ---
 
 ## Verification levels
 
-Each copy is checked several times, from cheap to thorough:
+1. **Checksums at the source.** Each night gets a SHA-256 for every file, from the
+   patched 02:00 script or computed by 321Backup the first time it sees the night. A
+   night whose files do not match, whose dumps `pg_restore` cannot read end to end
+   (always checked here, whatever `FULL_READ_VERIFY` says), or whose dumps have tables
+   but no table data, is *invalid* and never copied. If a night is rewritten later under
+   the same date, its earlier checksums are kept, so copies made before stay restorable.
+2. **Checked while copying.** Each file is hashed as it is copied.
+3. **Read back from the SSD.** The SSD is unmounted and mounted again (so the next read
+   really comes from the SSD), and every file is hashed again.
+4. **The dump opens.** `pg_restore -l` reads each dump's table of contents.
+5. **The whole dump reads.** `pg_restore -f /dev/null` decompresses each dump end to end
+   (`FULL_READ_VERIFY`).
 
-1. **Checksums at the source.** Each night gets a SHA-256 for every file. They come
-   from the 02:00 script if it is patched, otherwise 321Backup works them out the
-   first time it sees the night. A night whose files do not match, or whose dumps
-   `pg_restore` cannot read, is marked *invalid* and is never copied.
-2. **Checked while copying.** Each file is hashed as it is copied and must match
-   the source checksum.
-3. **Read back from the SSD.** After copying, the SSD is unmounted and mounted again.
-   This throws away cached data, so the next read really comes from the SSD. Every
-   file is hashed again. If the remount is not possible, the copy is treated as
-   unverified and deleted.
-4. **The dump opens.** `pg_restore -l` reads the table of contents of every dump on
-   the SSD.
-5. **The whole dump reads (full read).** `pg_restore -f /dev/null` decompresses every
-   dump from start to end. This catches a dump that is cut short or damaged in the
-   middle. It is on by default (`FULL_READ_VERIFY`).
-
-   Only a copy that passes levels 2 to 5 gets its `manifest.json` and its final
-   folder name. A half-finished copy is always a `*.partial` folder, and it is
-   removed.
-6. **Scrub (re-check).** Every 30 days, each drive in the dock has levels 3 to 5
-   repeated for all of its nights. This catches SSDs that go bad on the shelf. A
-   damaged copy is marked **corrupt** and is never deleted by the check itself. The
-   next sync replaces it while headset still has that night.
-7. **Verify restore (weekly).** The newest copy on an SSD in the dock (at most 24 h
-   old) is restored into the local PostgreSQL as `<db>_321verify`. It is then
-   compared with the live test copy `<db>`: exact row counts for every table, table
-   and object counts, and database size within 10%. Tables that should hold data
-   but come back empty are flagged too. The `_321verify` databases are dropped
-   afterwards. This is the proof that the backup really restores.
+   Only a copy that passes 2 to 5 gets its `manifest.json` and its final folder name; a
+   half-finished copy is a `*.partial` folder and is removed (one that already has its
+   manifest is re-verified in full and put in place). When a bad copy is replaced, it is
+   moved aside as `<night>.replaced` and deleted only once the new copy is in place.
+6. **Scrub.** Every 30 days each docked drive repeats 3 to 5 for all its nights. A
+   damaged copy is marked **corrupt** and kept; the next sync replaces it.
+7. **Verify restore.** Weekly, see [above](#weekly-verify-restore).
 
 ---
 
-## Recovery runbook
+## How it is built
 
-Use the **Restore** page. It always restores into headset's **local** PostgreSQL.
+```
+ 02:00  refresh-test-db.sh (root, cron) ─► /home/pgbackups/YYYY-MM-DD/, /var/log/pg-refresh.log
+                                           reads /var/lib/321backup/hold-refresh (patch)
+ 321backup.service (User=<you>, ~/321Backup)
+   gunicorn --workers 1 (gthread) ─► Flask app: pages + /api JSON, no login, Host/Origin guard
+     scheduler: dock poll 10 s · daily sync 03:30 · verify Sun 23:00 · Kuma 5 min · watchdog 1 min
+     job runner: one job at a time (sync, scrub, repair, fsck, verify, restore, initialize)
+     SQLite ~/321Backup/data/321backup.db (settings, drives, nights, jobs, events)
+   sudo -n /usr/local/sbin/321backup-helper probe|mount|umount|fsck|init   (only root command)
+ Dock: one USB disk per SSD ─► ext4 "321B-<name>", marker /.321backup/drive.json,
+       nights in /321backup/nights/YYYY-MM-DD/ {files, SHA256SUMS, manifest.json}
+```
 
-1. **Choose the night.** Use the newest night that has the data you need. In
-   **Nights**, open a night to look inside each dump (schemas, tables, row data as
-   CSV) before you restore anything.
-2. **Choose the source.**
-   * *headset*: the folder in `/home/pgbackups` is used, after it is checked against
-     its checksums.
-   * *drive*: an SSD in the dock is used. Its copy is re-hashed against its
-     `SHA256SUMS` before anything is restored.
-3. **Choose the mode.**
-   * **suffix** (safe): each database is restored as `<db>_rYYYYMMDD`, next to the
-     test copy. Nothing that already exists is touched.
-   * **replace**: the test copy `<db>` is dropped and restored over. You must type
-     `REPLACE` to confirm. This is refused from 01:45 until the 02:00 refresh has
-     finished.
-4. **Hold the 02:00 refresh** if the recovery will take longer than until 02:00.
-   This needs the script patch. The hold stops the nightly refresh from dropping
-   your restored databases. Release it from the dashboard when you are done.
-5. Tick **globals** if roles may be missing.
-6. Start the restore and follow the job log. Check the data in the restored database.
-7. **Getting data back into production is a manual step, on purpose.** 321Backup
-   never connects to the production server. Typical routes:
-   * a few rows or tables: `pg_dump -t` from the restored database on headset, then
-     `psql`/`pg_restore` into production;
-   * a whole database: on the production host,
-     `psql -f globals.sql` (roles), then `pg_restore -C -d postgres <db>.dump`,
-     reading the files straight from the SSD.
-8. Release the hold, and drop the `_r` databases you no longer need.
-
-If headset itself is gone, take any SSD to a Linux machine with PostgreSQL 17. The
-nights are plain folders in `321backup/nights/`. First run
-`sha256sum -c SHA256SUMS` in the night folder, then restore as in step 7.
+Code: `app/services/` holds the logic (`source.py`, `sync.py`, `scrub.py`, `repair.py`,
+`restore.py`, `drive_manager.py`, `drives/linux.py`, `drives/sim.py`, `kuma.py`,
+`alerts.py`, `watchdog.py`, `scheduler.py`, `jobs.py`), `app/routes/` the pages and API.
+[docs/DESIGN.md](docs/DESIGN.md) is the design contract.
 
 ---
 
-## Uptime Kuma
-
-1. In Kuma, add a monitor of type **Push**. Set its heartbeat interval a bit
-   longer than `KUMA_HEARTBEAT_MINUTES` (for example 10 minutes for the default 5).
-2. Copy the push URL (`http://kuma:3001/api/push/<token>?status=up&msg=OK&ping=`)
-   into **Settings → Uptime Kuma → Push URL**. You can paste it as shown: 321Backup
-   replaces `status`, `msg` and `ping`.
-3. Press **Test**. The monitor should go green with an `OK: …` message.
-
-321Backup pushes the overall **health** every few minutes and at the end of every
-sync, scrub, verify and restore job. A job push uses the same health status and
-adds the job's result to the message, so the monitor does not flap. The monitor
-goes **DOWN** when:
-
-* the newest night on headset is invalid or its refresh failed, or no good night
-  is newer than 30 h;
-* a drive's scheduled daily sync failed, until that drive syncs successfully again;
-* the last verify restore failed;
-* a drive holds a corrupt copy that can still be replaced, or one found in the last
-  7 days, or a drive's last scrub failed;
-* no SSD received a night within `KUMA_STALE_HOURS` (30 h). This usually means
-  nobody has docked an SSD.
-
-If the URL is wrong or Kuma is down, 321Backup only logs it. A Kuma problem never
-makes a backup job fail.
-
----
-
-## Development with simulated drives
+## Development and tests
 
 ```bash
+git clone <repo-url> 321Backup && cd 321Backup
 python3 -m venv venv && venv/bin/pip install -r requirements.txt
-venv/bin/python -m pytest -q              # the suite uses sim drives and a private PostgreSQL 16 cluster
+venv/bin/python -m pytest -q        # simulated drives and throw-away PostgreSQL 16 clusters
+```
 
-# Demo data: 5 nights of real dumps, a refresh log, two blank simulated SSDs and a
-# throw-away PostgreSQL cluster (it runs as the user pgtest when you are root).
+The tests need the PostgreSQL 16 server programs in `/usr/lib/postgresql/16/bin`.
+
+To click around with demo data (5 nights of real dumps, a refresh log, two blank
+simulated SSDs and a throw-away cluster):
+
+```bash
 venv/bin/python tests/make_demo_data.py --out devdata --nights 5 \
     --pg-bin /usr/lib/postgresql/16/bin --start-cluster devdata/pgcluster > devdata/demo.env
-
-set -a; . devdata/demo.env; set +a          # first-boot settings (DRIVE_BACKEND=sim, paths, socket)
-FLASK_ENV=development SECRET_KEY=dev venv/bin/python run.py   # http://localhost:5321
-
-# stop the demo cluster afterwards
+set -a; . devdata/demo.env; set +a
+FLASK_ENV=development SECRET_KEY=dev venv/bin/python run.py     # http://127.0.0.1:5321
 venv/bin/python tests/make_demo_data.py --pg-bin /usr/lib/postgresql/16/bin --stop-cluster devdata/pgcluster
 ```
 
-With `DRIVE_BACKEND=sim`, every folder in `SIM_DRIVE_ROOT` is one SSD in the dock.
-A `size_bytes` file sets its capacity. Deleting a folder, or renaming it to start
-with `.`, "pulls" that SSD; creating a folder "inserts" one. A folder with an
-`fstype` file (for example `ntfs`) acts as a foreign disk. The development database
-is `devdata/321backup_dev.db`.
+With `DRIVE_BACKEND=sim`, every folder in `SIM_DRIVE_ROOT` is one SSD in the dock. A
+`size_bytes` file sets its capacity. Deleting a folder, or renaming it to start with
+`.`, "pulls" that SSD; creating one "inserts" it. A folder with an `fstype` file (for
+example `ntfs`) acts as a foreign disk. The development database is
+`devdata/321backup_dev.db`. `run.py` listens on 127.0.0.1 unless `FLASK_HOST` is set,
+and the debugger is on only with `FLASK_DEBUG=1`.
 
-Further reading: [docs/OPERATIONS.md](docs/OPERATIONS.md) (daily operation and
-troubleshooting), [docs/SCRIPT_PATCH.md](docs/SCRIPT_PATCH.md),
-[docs/DESIGN.md](docs/DESIGN.md), [CHANGELOG.md](CHANGELOG.md).
+Further reading: [docs/OPERATIONS.md](docs/OPERATIONS.md),
+[docs/SCRIPT_PATCH.md](docs/SCRIPT_PATCH.md), [docs/DESIGN.md](docs/DESIGN.md),
+[CHANGELOG.md](CHANGELOG.md).

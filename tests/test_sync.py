@@ -1,4 +1,5 @@
 """Sync / scrub jobs on simulated drives with real dumps."""
+import pathlib
 import json
 import os
 from datetime import timedelta
@@ -52,7 +53,7 @@ def test_sync_copies_newest_first_then_skips(app, nights, initialized_drive):
     for n in days:
         p = os.path.join(nights_dir(app), n.isoformat())
         assert integrity.verify_dir(p, integrity.read_sums(p)) == []
-        m = json.load(open(os.path.join(p, "manifest.json")))
+        m = json.loads(pathlib.Path(os.path.join(p, "manifest.json")).read_text())
         assert m["night"] == n.isoformat() and m["format"] == 1
         assert m["databases"] == ["ProductionDatabase", "wikijs"]
         assert set(m["toc"]) == {"ProductionDatabase", "wikijs"}
@@ -169,7 +170,7 @@ def test_cancel_mid_sync_leaves_no_partial(app, nights, initialized_drive, monke
     # A crash (power cut) would leave a .partial folder: the next run removes it.
     stale = os.path.join(nights_dir(app), days[-1].isoformat() + ".partial")
     os.makedirs(stale)
-    open(os.path.join(stale, "ProductionDatabase.dump"), "wb").write(b"half a dump")
+    pathlib.Path(os.path.join(stale, "ProductionDatabase.dump")).write_bytes(b"half a dump")
     job = sync(app, d)
     assert job.status == "ok", job_log(job)
     assert "removed unfinished copy" in job_log(job)

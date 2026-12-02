@@ -1,4 +1,5 @@
 """Verify restore and recovery restore against the real PostgreSQL 16 test cluster."""
+import pathlib
 import os
 from datetime import timedelta
 
@@ -163,7 +164,7 @@ def test_restore_from_drive_and_validation(pg_app, synced):
 
 def test_set_hold_reason_is_one_line(app):
     restore.set_hold(app, True, "line one\nline two")
-    text = open(app.config["HOLD_FLAG_PATH"]).read()
+    text = pathlib.Path(app.config["HOLD_FLAG_PATH"]).read_text()
     assert text.count("\n") == 1 and text.startswith("line one line two [since ")
     restore.set_hold(app, False)
 

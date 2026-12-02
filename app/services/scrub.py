@@ -18,6 +18,11 @@ reported). A scrub of the whole drive records ``Drive.last_scrub_at``.
 
 ``due_only`` (used by the scrub that sync queues) limits the work to nights never
 verified on this system or verified more than SCRUB_INTERVAL_DAYS ago.
+
+A file that cannot be READ (I/O error, the drive pulled or a flaky bay) is not
+proof that the copy is bad: the scrub then stops with "read error" and changes no
+night's status. Before any night is recorded corrupt, the drive must still be in
+the dock; if it is gone, the result is thrown away.
 """
 from __future__ import annotations
 
@@ -29,6 +34,8 @@ from app import db
 from app.models import Drive, DriveNight
 from app.routes._helpers import parse_night
 from app.services import drive_manager, integrity, pgtools
+from app.services.drives import get_backend
+from app.services.drives.base import DriveError
 from app.services.events import event
 from app.services.jobs import JobSkipped
 from app.services.sync import (_Progress, load_manifest, manifest_databases, manifest_sha256,
@@ -63,7 +70,8 @@ def verify_night(app, path: str, night: date, cancel_cb=None, progress=None,
         return problems
     sizes = manifest_sizes(manifest) if manifest is not None else None
     cb = progress.cb() if progress else None
-    problems.extend(integrity.verify_dir(path, expected, cancel_cb=cancel_cb, sizes=sizes, progress_cb=cb))
+    problems.extend(integrity.verify_dir(path, expected, cancel_cb=cancel_cb, sizes=sizes, progress_cb=cb,
+                                         raise_unreadable=True))
     if progress:
         progress.advance(sum(integrity.file_sizes(path, expected).values()))
 
@@ -89,6 +97,66 @@ def verify_night(app, path: str, night: date, cancel_cb=None, progress=None,
             if progress:
                 progress.advance(os.path.getsize(dump))
     return problems
+
+
+class ReadFailure(Exception):
+    """The drive could not be read (gone, I/O error): no night status was changed."""
+
+
+def still_docked(app, drive) -> bool:
+    """The device holding ``drive`` is still listed by the backend."""
+    try:
+        return any(d.fs_uuid == drive.fs_uuid for d in get_backend(app).list_devices()) if drive.fs_uuid else False
+    except DriveError:
+        return False
+
+
+def check_nights(ctx, drive_id: int, name: str, targets, full_read: bool, prog=None) -> dict:
+    """Verify each (night, DriveNight id, path) in ``targets`` on the mounted drive and record
+    ok/corrupt. Returns {"checked": [...], "corrupt": [...], "repaired": [...]}.
+    Raises ReadFailure (nothing recorded for that night) when the drive cannot be read."""
+    app = ctx.app
+    out = {"checked": [], "corrupt": [], "repaired": []}
+    cancel_cb = throttled_cancel(ctx)
+    for d, row_id, path in targets:
+        ctx.check_cancel()
+        ns = d.isoformat()
+        row = db.session.get(DriveNight, row_id)
+        was = row.status
+        try:
+            problems = verify_night(app, path, d, cancel_cb=cancel_cb, progress=prog,
+                                    full_read=full_read, expected_manifest_sha=row.manifest_sha256)
+            size, count = integrity.dir_size(path)
+        except OSError as exc:
+            raise ReadFailure(f"{name} could not be read while checking {ns} ({exc.strerror or exc}); "
+                              "the drive was removed or has a read error. No night was marked bad: "
+                              "put it back (or try another bay) and check again") from exc
+        drive = db.session.get(Drive, drive_id)
+        if problems and not still_docked(app, drive):
+            raise ReadFailure(f"{name} left the dock while {ns} was being checked; the result is not used")
+        row = db.session.get(DriveNight, row_id)
+        row.verified_at = datetime.utcnow()
+        row.size_bytes, row.file_count = size, count
+        if problems:
+            row.status = "corrupt"
+            row.detail = "; ".join(problems)[:4000]
+            db.session.commit()
+            out["corrupt"].append(d)
+            ctx.error(f"{ns} on {name} is CORRUPT: " + "; ".join(problems))
+            event("ERROR", "NIGHT_CORRUPT", "; ".join(problems)[:1000], drive=name, night=ns)
+        else:
+            row.status = "ok"
+            row.detail = ""
+            if not row.manifest_sha256:
+                row.manifest_sha256 = manifest_sha256(path)
+            db.session.commit()
+            if was != "ok":
+                out["repaired"].append(d)
+                ctx.info(f"{ns} on {name} verifies again (was {was})")
+            else:
+                ctx.info(f"{ns} on {name} ok")
+        out["checked"].append(d)
+    return out
 
 
 def _work_bytes(path: str, full_read: bool) -> int:
@@ -156,44 +224,15 @@ def run_scrub(ctx, drive_id, nights=None, due_only: bool = False) -> str:
             ctx.info(f"scrubbing {len(targets)} of {len(entries)} night(s) on {name}"
                      + (" (full read on)" if full_read else ""))
             prog = _Progress(ctx, sum(_work_bytes(p, full_read) for _, _, p in targets), lo=2, hi=98)
-            cancel_cb = throttled_cancel(ctx)
-
-            for d, row_id, path in targets:
-                ctx.check_cancel()
-                ns = d.isoformat()
-                row = db.session.get(DriveNight, row_id)
-                was = row.status
-                problems = verify_night(app, path, d, cancel_cb=cancel_cb, progress=prog,
-                                        full_read=full_read, expected_manifest_sha=row.manifest_sha256)
-                row = db.session.get(DriveNight, row_id)
-                row.verified_at = datetime.utcnow()
-                size, count = integrity.dir_size(path)
-                row.size_bytes, row.file_count = size, count
-                if problems:
-                    row.status = "corrupt"
-                    row.detail = "; ".join(problems)[:4000]
-                    db.session.commit()
-                    corrupt.append(d)
-                    ctx.error(f"{ns} on {name} is CORRUPT: " + "; ".join(problems))
-                    event("ERROR", "NIGHT_CORRUPT", "; ".join(problems)[:1000], drive=name, night=ns)
-                else:
-                    row.status = "ok"
-                    row.detail = ""
-                    if not row.manifest_sha256:
-                        row.manifest_sha256 = manifest_sha256(path)
-                    db.session.commit()
-                    if was != "ok":
-                        repaired.append(d)
-                        ctx.info(f"{ns} on {name} verifies again (was {was})")
-                    else:
-                        ctx.info(f"{ns} on {name} ok")
-                checked.append(d)
+            res = check_nights(ctx, int(drive_id), name, targets, full_read, prog)
+            checked, corrupt, repaired = res["checked"], res["corrupt"], res["repaired"]
             completed = True
         finally:
             try:
                 db.session.rollback()
                 drive = db.session.get(Drive, int(drive_id))
-                drive_manager.update_space(app, drive, mp)
+                if completed:
+                    drive_manager.update_space(app, drive, mp)
                 if completed and wanted is None:
                     drive.last_scrub_at = datetime.utcnow()
                 db.session.commit()

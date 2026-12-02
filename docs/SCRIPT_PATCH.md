@@ -17,47 +17,68 @@ the snippets to match.
 
 ---
 
-## 1. Hold flag: put it before the `=== refresh start` log line
+## 1. Hold flag: put it after the dumps (and after §2), before the test databases are dropped
 
 ```bash
-# 321Backup hold flag: a recovery restore is in progress, so do not overwrite the test databases.
-if [ -e /var/lib/321backup/hold-refresh ]; then
-  log "=== refresh HELD by 321Backup ($(head -c 200 /var/lib/321backup/hold-refresh)) — skipping"
+# 321Backup hold flag: a recovery is in progress. Tonight's dumps above are KEPT (they are
+# tonight's backup); only the drop/restore of the test databases below is skipped.
+HOLD=/var/lib/321backup/hold-refresh
+if [ -e "$HOLD" ] || [ -L "$HOLD" ]; then
+  reason=""
+  # Read the reason only from a plain file, never through a symbolic link.
+  if [ -f "$HOLD" ] && [ ! -L "$HOLD" ]; then
+    reason=$(head -c 200 -- "$HOLD" | tr -cd '[:print:]')
+  fi
+  log "321Backup HOLD (${reason:-no reason given}): dumps written, test databases NOT refreshed"
+  log "=== refresh done"
   exit 0
 fi
 ```
 
 **Why it matters.** A recovery restore (Restore page, mode *replace*, or *suffix*
-when people then work in the restored copies) can take hours to finish and check.
-Each night at 02:00 the script drops and re-creates the test databases. Without the
-hold, that run destroys a recovery that is still in progress. With **Hold the 02:00
-refresh** ticked, 321Backup writes the flag file (one line: the reason and
-`[since <UTC time>Z]`) before it restores anything. The flag stays until someone
-clicks **Release hold**, which you can do from the dashboard or the Restore page.
+when people then work in the restored copies) can take hours or days to finish and
+check. Each night at 02:00 the script drops and re-creates the test databases.
+Without the hold, that run destroys a recovery that is still in progress. With
+**Hold the 02:00 refresh** ticked, 321Backup writes the flag file (one line: the
+reason and `[since <UTC time>Z]`) once the night to restore has been opened and
+verified, before it changes any database. The flag stays until someone clicks
+**Release hold**, which you can do from the dashboard or the Restore page.
 
-**Where it goes.** Put it **before the line that logs `=== refresh start`**, and
-before the script makes the night folder or drops anything. If the script sets a
-`trap` before that line, put the snippet after the `trap` too. A held night then
-leaves nothing behind: no folder and no `=== refresh start` in the log.
+**Where it goes.** After the `for ... pg_dump ... done` loop **and** after the
+checksum snippet of §2, and **before** the first line that drops or restores a test
+database. That way a held night still dumps production and writes the night folder:
+**backups continue during a recovery**, however long it takes. Only the refresh of
+the test copies is skipped. If your script logs its end with a different line than
+`=== refresh done`, use that line in the snippet (321Backup reads it to see that the
+night finished).
 
-Do not put it after the start line: a held run would then log `=== refresh start`
-with no `=== refresh done`, and 321Backup would show that night as *running* and
-then *failed*. The script logs one line, for example
-`2026-09-30 02:00:01 === refresh HELD by 321Backup (recovery restore of 2026-09-28 (job 41) [since 2026-09-29T14:03:11Z]) — skipping`,
-and exits 0, so cron does not report a failure.
+If you applied an earlier version of this snippet (an `exit 0` before
+`=== refresh start`), move it: in that position a hold also stopped the production
+dump, so no backup was made for as long as the hold was set.
+
+The `[ -L ... ]` test and the `[ -f ... ] && [ ! -L ... ]` guard matter: the flag
+folder belongs to the service user, and the script runs as root. A symbolic link
+planted at that path still counts as "held", but the script never reads through it
+(otherwise root would copy the first bytes of any file into the log). `tr` keeps the
+log line to printable characters.
 
 **How 321Backup behaves:**
-* A held night has no `=== refresh start` (the check runs before that line), so it
-  has no folder and no log status.
-  The night does not show up in 321Backup, and nothing is copied for it.
+* A held night has a normal folder and `=== refresh start` / `=== refresh done` in the
+  log. It is checked and copied to the SSDs like any other night.
 * While the hold is set, the dashboard and `GET /api/hold` show it (`on`, `reason`,
   `since`). The weekly verify restore in `VERIFY_MODE=replace` is skipped, so it
   cannot overwrite the recovery either. Side-by-side verify still runs.
+* A hold older than 20 hours turns Uptime Kuma DOWN, so a forgotten hold is noticed.
+* A restore that fails before it changed any database releases the hold it set
+  itself (a hold that was already on is left alone).
 * `hold_status().script_patched` is true only when the script contains the flag
   path. If it is false, 321Backup logs a warning on every held restore saying that
-  the 02:00 refresh **will still run**.
-* If you change `HOLD_FLAG_PATH` in Settings, change the path in this snippet to
-  match.
+  the 02:00 refresh **will still run**. If the script checks a different hold path
+  than `HOLD_FLAG_PATH`, the dashboard shows a red banner and Kuma is DOWN.
+* The flag lives in `/var/lib/321backup/`, outside the service user's home folder,
+  so the script (running as root) always finds it at the same path. The folder is
+  owned by the service user and the flag is written mode 0644. If you change
+  `HOLD_FLAG_PATH` in `.env`, change `HOLD=` in this snippet to match.
 
 **Without this patch:** the hold checkbox only writes a file that nothing reads.
 The next 02:00 run replaces the test databases. A *suffix* restore
@@ -69,7 +90,8 @@ The next 02:00 run replaces the test databases. A *suffix* restore
 ## 2. Checksums: put it after the dump loop
 
 Put this after the `for ... pg_dump ... done` loop that writes `<db>.dump`, once
-`globals.sql` is also written, and before the `=== refresh done` log line:
+`globals.sql` is also written, before the hold check of §1 and before the
+`=== refresh done` log line:
 
 ```bash
 # 321Backup: checksums of every file in the night folder, written at dump time,
@@ -121,17 +143,20 @@ grep -n 'hold-refresh\|SHA256SUMS' /usr/local/bin/refresh-test-db.sh
 `bash -n` parses the script without running it. If it reports an error, put the
 backup back with `sudo cp -a /usr/local/bin/refresh-test-db.sh.pre-321backup /usr/local/bin/refresh-test-db.sh`.
 
-Optional dry check of the hold (it runs only the check, not a real refresh):
+Dry check of the hold: with the hold set, a run of the script makes tonight's dumps
+but leaves the test databases alone. Only do this outside working hours, because it
+dumps production like the 02:00 run does:
 
 ```bash
-sudo install -d -o backup321 /var/lib/321backup
-echo "manual test [since $(date -u +%FT%TZ)]" | sudo -u backup321 tee /var/lib/321backup/hold-refresh
-sudo /usr/local/bin/refresh-test-db.sh; tail -1 /var/log/pg-refresh.log   # expect "=== refresh HELD ..."
-sudo rm /var/lib/321backup/hold-refresh
+# as the user 321Backup runs as (install.sh created /var/lib/321backup for it)
+echo "manual test [since $(date -u +%FT%TZ)]" > /var/lib/321backup/hold-refresh
+sudo /usr/local/bin/refresh-test-db.sh; tail -3 /var/log/pg-refresh.log   # expect "321Backup HOLD ..."
+rm /var/lib/321backup/hold-refresh
 ```
 
-Only run that last block when the hold check really comes before anything the
-script does (before `=== refresh start`). Otherwise the script really does refresh.
+Note that this run writes today's night folder again. That is harmless: 321Backup
+keeps the earlier checksums of a rewritten night, so copies already on an SSD stay
+restorable (it logs `NIGHT_CHANGED_ON_HEADSET`).
 
 Once the script is patched, the Restore page stops showing the "script not patched"
 warning.
@@ -140,5 +165,5 @@ warning.
 
 | Addition | Without it |
 |---|---|
-| Hold flag check | "Hold the 02:00 refresh" has no effect. A *replace* recovery is overwritten at 02:00. |
+| Hold flag check | "Hold the 02:00 refresh" has no effect. A *replace* recovery is overwritten at 02:00. (With the check in place, backups still run every night during a hold.) |
 | `SHA256SUMS` | 321Backup computes the sums itself when it first sees a night, so the chain starts there instead of at `pg_dump`. Restores from unchecked headset nights are not verified. |

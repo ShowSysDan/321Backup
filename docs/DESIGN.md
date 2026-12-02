@@ -9,8 +9,11 @@ progress to syslog and Uptime Kuma, and can restore any night into headset's
 local PostgreSQL for weekly verification or recovery.
 
 No login (for now). Same look and structure as Leash (Bootstrap 5 dark,
-vendored assets, settings stored in DB and edited at /settings, syslog test
-button, app factory, APScheduler, gunicorn `--workers 1`).
+vendored assets, operational settings stored in DB and edited at /settings, syslog
+test button, app factory, APScheduler, gunicorn `--workers 1`). Because there is no
+login, settings that pick programs, folders, disks or alert destinations are
+read-only in the UI and come from the root-owned `.env` (§3), and the privileged
+helper enforces the disk rules itself (§5.6, §8).
 
 ---
 
@@ -18,19 +21,19 @@ button, app factory, APScheduler, gunicorn `--workers 1`).
 
 | Topic | Decision |
 |---|---|
-| App DB | **SQLite** at `DATABASE_URL` (default `sqlite:////var/lib/321backup/321backup.db`). Never the Postgres being backed up. `db.create_all()` + additive column helper (no Alembic). |
+| App DB | **SQLite** at `DATABASE_URL` (default `data/321backup.db` in the app folder). Never the Postgres being backed up. `db.create_all()` + additive column helper (no Alembic). |
 | What is backed up | The whole night folder from the 02:00 job: `globals.sql`, `<db>.dump` (pg_dump -Fc), any other files. Nothing is re-dumped. |
 | When | Daily at **03:30** (setting) to every 321Backup drive in the dock; and **on insert** (after a settle delay) for that drive. |
 | Which nights | Every *complete & valid* night on headset that the drive does not already have, **newest first**. If nothing is new → skipped (logged, no error). |
 | Space | Keep ≥ **10%** of filesystem size free (setting). To fit a night, delete the drive's **oldest** nights, but never delete a night that is newer than the one being copied. Stop when it cannot fit. |
-| Drives | ext4, label `321B-<NAME>`, marker file `/.321backup/drive.json`. Kept **unmounted except while a job is using them**, so they are always safe to pull when no job is running. UI shows “Safe to remove”. Never auto-format; initializing a drive is a manual UI action with typed confirmation. |
+| Drives | ext4, label `321B-<NAME>`, marker file `/.321backup/drive.json` (format 2: uuid, name, install_id, fs_uuid). Kept **unmounted except while a job is using them**, so they are always safe to pull when no job is running. UI shows “Safe to remove”. Never auto-format; initializing a drive is a manual UI action with typed confirmation. Only a registered drive whose filesystem UUID (and serial) and marker uuid both match is used automatically; every other device is only listed (§8.1). |
 | Integrity | SHA-256 per file in `SHA256SUMS` (sha256sum format) + `manifest.json` per night on the drive. After copy: fsync → unmount → remount (drops page cache) → re-hash → `pg_restore -l` → optional full read `pg_restore -f /dev/null`. Only then `.partial` → final name. |
 | Scrub | Re-verify every night on a present drive when it was last verified > `SCRUB_INTERVAL_DAYS` (default 30) ago; runs after the sync on insert / daily. |
 | Weekly verify restore | Default Sunday **23:00**. Picks the newest night on any present drive, must be ≤ `VERIFY_MAX_AGE_HOURS` (24) old. Restores each db into local PG as `<db>_321verify` (side by side; the live test copy is untouched), compares against the live test copy (`<db>`): exact per-table row counts, table/schema/object counts, db size within tolerance; flags tables present in the dump's TOC but missing/empty after restore. Then drops the `_321verify` dbs (setting to keep). Setting `VERIFY_MODE=replace` instead restores over the test copy (the 02:00 job replaces it anyway). |
-| Recovery restore | UI action. Source: a night on headset or a present drive. Target: local PG only, either **suffix** (`<db>_r<YYYYMMDD>`) or **replace** (drop & recreate original names; typed confirmation). Optional globals. Optional **hold flag** that pauses the 02:00 refresh (requires the one-line script patch in docs/SCRIPT_PATCH.md). The app never touches the production cluster; pushing back to production is a documented manual step. |
-| Syslog | Settings in UI: enabled, host, port, protocol (udp/tcp), facility, tag (`321backup`), format (rfc3164/rfc5424). Test button. Every job log line goes to syslog. |
+| Recovery restore | UI action. Source: a night on headset or a present drive. Target: local PG only, either **suffix** (`<db>_r<YYYYMMDD>`, or `_2`, `_3`… when that exists; never drops anything) or **replace** (typed confirmation; the live db is renamed aside and dropped only after `pg_restore` succeeded, put back on any failure). An invalid headset night or an unverifiable drive copy needs a second typed confirmation. Optional globals. Optional **hold flag** that pauses the 02:00 refresh (requires the one-line script patch in docs/SCRIPT_PATCH.md). The app never touches the production cluster; pushing back to production is a documented manual step. |
+| Syslog | Settings in UI: enabled, protocol (udp/tcp), facility, tag (`321backup`), format (rfc3164/rfc5424); host and port in `.env`. Test button. Every job log line goes to syslog, through a bounded queue and one sender thread (a dead server never blocks a caller). |
 | Uptime Kuma | Push URL setting. Each job end pushes `status=up|down&msg=..`. A heartbeat every `KUMA_HEARTBEAT_MINUTES` pushes overall health (down if last daily sync failed, a source night is missing/invalid, last verify failed, or no drive got a fresh night within `KUMA_STALE_HOURS`). |
-| Privileges | Service user `backup321`. Mount/umount/mkfs/chown via **`/usr/local/sbin/321backup-helper`** run with sudo (sudoers allows only that binary), strict argument validation. Local PG access as role `backup321` (superuser) over the Unix socket (peer auth). |
+| Privileges | The service runs as the user who ran `sudo ./install.sh` (or `--user NAME`), from its git checkout. Probe/mount/umount/fsck/mkfs/chown via **`/usr/local/sbin/321backup-helper`** run with sudo (sudoers allows only that binary), strict argument validation, USB disks on the pinned dock only (`/etc/321backup/helper.conf`). Local PG access as the role named after that user (superuser) over the Unix socket (peer auth). |
 | Dev/test | `DRIVE_BACKEND=sim`: drives are directories under `SIM_DRIVE_ROOT/<name>/` (each with `size_bytes` file for simulated capacity). Everything else runs unchanged. |
 
 ---
@@ -89,7 +92,25 @@ button, app factory, APScheduler, gunicorn `--workers 1`).
 
 ## 3. Settings (`SETTINGS_SCHEMA`, groups in UI order)
 
-Each: `key, type (string|int|bool|choice), default, group, label, description, [choices], [sensitive]`.
+Each: `key, type (string|int|bool|choice), default, group, label, description, [choices], [sensitive], [locked]`.
+
+**Locked** keys (`locked=True`, `settings_service.LOCKED_KEYS`) are read from the
+environment (`.env` in the app folder, via systemd `EnvironmentFile=`) at start-up, never from the DB, shown read-only
+on /settings, and refused by `PUT /api/settings` (400, WARNING event
+`SETTINGS_REFUSED` with the client address). They are: `SOURCE_ROOT`, `REFRESH_LOG`,
+`PG_BIN_DIR`, `DRIVE_BACKEND`, `SIM_DRIVE_ROOT`, `MOUNT_ROOT`, `DRIVE_TRANSPORTS`,
+`DRIVE_EXCLUDE`, `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (these two from
+`/etc/321backup/helper.conf` when it sets them), `LOCAL_PG_HOST`, `LOCAL_PG_PORT`,
+`LOCAL_PG_USER`, `HOLD_FLAG_PATH`, `SYSLOG_HOST`, `SYSLOG_PORT`, `KUMA_PUSH_URL`,
+`FULL_READ_VERIFY` (alert while off). Path, URL and list values containing `#` (an inline
+comment systemd kept) or spaces are refused, the default is used and listed in
+`INVALID_ENV_SETTINGS` (banner). A
+value for one of them still in the DB is ignored (WARNING `SETTINGS_MOVED_TO_ENV`,
+dashboard banner). Extra rules: `DRIVE_TRANSPORTS` may only be `usb`; the linux
+backend always uses `/mnt/321backup`; `DRIVE_BACKEND=sim` is refused in production
+unless `ALLOW_SIM_BACKEND=1`; `pgtools.bin` refuses a program whose file or folder is
+writable by others or not owned by root (or the service user). Every accepted change
+is logged with the client address.
 
 **Source** — `SOURCE_ROOT`=`/home/pgbackups`; `REFRESH_LOG`=`/var/log/pg-refresh.log`;
 `REQUIRE_REFRESH_DONE` bool true (night must have a `=== refresh done` after its start in the log and no `ERROR:` between);
@@ -100,16 +121,17 @@ Each: `key, type (string|int|bool|choice), default, group, label, description, [
 `MOUNT_ROOT`=`/mnt/321backup`;
 `DRIVE_TRANSPORTS`=`usb` (comma list of lsblk TRAN values considered dock drives);
 `DRIVE_EXCLUDE`=`` (comma list of serials or /dev names never touched);
+`DRIVE_ALLOWED_MODELS`=`` / `DRIVE_ALLOWED_PATHS`=`` (dock pin; empty = any USB disk);
 `DRIVE_POLL_SECONDS`=10; `INSERT_SETTLE_SECONDS`=30;
-`RESERVE_PERCENT`=10; `FULL_READ_VERIFY` bool true.
+`RESERVE_PERCENT`=10; `FULL_READ_VERIFY` bool true [.env] (copies and scrubs; the source check always full-reads).
 
-**Schedule** — `DAILY_SYNC_TIME`=`03:30`; `SYNC_ON_INSERT` bool true;
+**Schedule** — `DAILY_SYNC_TIME`=`03:30`; `SYNC_ON_INSERT` bool true; `JOB_STUCK_HOURS`=6;
 `SCRUB_INTERVAL_DAYS`=30.
 
 **Verify Restore** — `VERIFY_ENABLED` bool true; `VERIFY_DAY` choice mon..sun default `sun`;
 `VERIFY_TIME`=`23:00`; `VERIFY_MAX_AGE_HOURS`=24; `VERIFY_MODE` choice sidebyside|replace;
 `VERIFY_KEEP_DBS` bool false; `VERIFY_SIZE_TOLERANCE_PCT`=10; `RESTORE_JOBS`=2;
-`LOCAL_PG_HOST`=`` (empty = Unix socket); `LOCAL_PG_PORT`=5432; `LOCAL_PG_USER`=`backup321`;
+`LOCAL_PG_HOST`=`` (empty = Unix socket); `LOCAL_PG_PORT`=5432; `LOCAL_PG_USER`=`` (empty = service user's name);
 `HOLD_FLAG_PATH`=`/var/lib/321backup/hold-refresh`.
 
 **Syslog** — `SYSLOG_ENABLED` bool true; `SYSLOG_HOST`=`10.201.2.102`; `SYSLOG_PORT`=514;
@@ -139,18 +161,27 @@ Drive(id PK, uuid str36 unique   # from /.321backup/drive.json, generated at ini
       bay str32 nullable,        # best-effort from by-path
       last_sync_at, last_sync_status str16 (ok|failed|skipped|partial),
       last_scrub_at, used_bytes bigint, free_bytes bigint, notes text,
-      prune_hold text nullable)  # set after a failed copy: automatic syncs stop pruning (5.8)
+      prune_hold text nullable,  # set after a failed copy: automatic syncs stop pruning (5.8)
+      dirty_since,               # set at mount, cleared by a clean unmount (e2fsck -p before the next mount)
+      unsafe_removal_at, unsafe_removal_detail,   # left the dock while not safe to remove (§8.2)
+      repair_nights text(json),  # {night: "write"|"delete"} a job was touching (old form: list = write);
+                                 # the repair job re-verifies written ones and finishes deleting the others
+      fsck_problem text, last_fsck_at)            # e2fsck -p left errors: drive not used until fixed
+
+AppState(key PK, value, updated_at)   # install_id (fallback), last_daily_sync_at
 
 DriveNight(id PK, drive_id FK, night date, size_bytes bigint, file_count int,
            copied_at, verified_at, status str16 (ok|corrupt|missing|partial),
-           manifest_sha256 str64, detail text)          # unique(drive_id, night)
+           manifest_sha256 str64, detail text,          # unique(drive_id, night)
+           origin str16 (copied|adopted|NULL=before 0.2.1))   # set only by _finalize/_adopt_night;
+                                                         # restore trust is decided from it (5.10)
 
 SourceNight(id PK, night date unique, path str512, size_bytes bigint, file_count int,
             databases text (json list), log_status str16 (done|failed|running|unknown),
             valid bool, checked_at, sums_origin str16 (script|app),  # who wrote SHA256SUMS
             dir_mtime float, detail text)
 
-Job(id PK, kind str32 (sync|scrub|verify_restore|restore|initialize|source_check|eject),
+Job(id PK, kind str32 (sync|scrub|verify_restore|restore|initialize|source_check|eject|repair|fsck),
     drive_id FK nullable, night date nullable, params text(json),
     trigger str16 (schedule|insert|manual), status str16 (queued|running|ok|warning|failed|cancelled|skipped),
     created_at, started_at, finished_at, summary str512, progress int 0-100)
@@ -190,7 +221,9 @@ class JobSkipped(Exception)         # handler raises to end job with status 'ski
 def init_runner(app) -> None        # starts one daemon worker thread consuming a queue
 def submit(kind, handler_name, *, drive_id=None, night=None, params=None, trigger="manual",
            dedupe=True) -> Job      # creates Job(queued); if dedupe and an identical (kind, drive_id)
-                                    # job is queued/running, returns that job instead
+                                    # job is queued/running, returns that job instead (job.deduped=True);
+                                    # dedupe="queued" only merges into a queued one; a "running" row this
+                                    # process is not running is closed as failed (JOB_LOST) first
 def cancel(job_id) -> bool
 def register_handler(name, fn)      # fn(ctx: JobContext, **params) -> str|None summary;
                                     # returning normally → ok (or 'warning' if ctx.warned)
@@ -198,8 +231,10 @@ def is_busy() -> bool; current_job_id() -> int|None
 ```
 Jobs run **one at a time** (disk-heavy). The worker pushes the app context. On
 completion: sets status/finished_at/summary, emits `JOB_DONE`/`JOB_FAILED` event, calls
-`kuma.push(...)` for kinds sync|scrub|verify_restore|restore. On startup any job left
-`running`/`queued` from a previous process is marked `failed` ("interrupted by restart").
+`kuma.push(...)` for kinds sync|scrub|verify_restore|restore. Recording the end is
+retried; if it keeps failing `runner_error()` is set and health() is DOWN. On startup
+any job left `running`/`queued` from a previous process is marked `failed`
+(`JOB_INTERRUPTED` event) and `watchdog.startup_recovery` runs (§8.3).
 Handlers are registered by name in `create_app` (sync.run_sync, scrub.run_scrub, restore.run_verify_restore,
 restore.run_restore, drive_manager.run_initialize, source.run_source_check).
 
@@ -209,7 +244,10 @@ CHUNK = 4 MiB
 def sha256_file(path, cancel_cb=None, progress_cb=None) -> str
 def write_sums(dir_path, names: list[str]|None=None) -> dict[str,str]   # writes SHA256SUMS ("<hex>  <name>\n", sorted), returns map
 def read_sums(dir_path) -> dict[str,str]|None                          # None if absent; raises ValueError on malformed
-def verify_dir(dir_path, expected: dict[str,str], cancel_cb=None) -> list[str]   # list of problems ([] = ok); missing/extra/mismatch
+def verify_dir(dir_path, expected: dict[str,str], cancel_cb=None, ..., raise_unreadable=False) -> list[str]
+    # list of problems ([] = ok); missing/extra/mismatch. With raise_unreadable an OSError
+    # raises UnreadableError instead of a problem: scrub and restore use it, because an I/O
+    # error (drive pulled, flaky bay) is not proof that a copy is corrupt
 def dir_size(dir_path) -> tuple[int,int]                               # (bytes, file_count), regular files only, top-level
 ```
 
@@ -240,9 +278,14 @@ def parse_refresh_log(path) -> dict[str(date), str]   # date → done|failed|run
     # "<ts> === refresh start -> <root>/<date>" ... "=== refresh done" / "ERROR:" lines (last run wins)
 def scan(app) -> list[SourceNight]     # upsert catalog from SOURCE_ROOT; re-check a night only if dir mtime/size changed
 def check_night(app, night: SourceNight, ctx=None) -> list[str]
-    # problems: no .dump files, globals invalid, pg_restore -l fails, SHA256SUMS mismatch (if present).
+    # problems: no .dump files, globals invalid, pg_restore -l fails, full read fails (ALWAYS, whatever
+    # FULL_READ_VERIFY says), TABLE entries but no TABLE DATA (schema-only), SHA256SUMS mismatch.
     # If SHA256SUMS absent and night is complete → app computes sums into the *catalog* (not written
-    # to /home/pgbackups; sums_origin='app'); stored in SourceNight.detail JSON {"sums": {...}}
+    # to /home/pgbackups; sums_origin='app'); stored in SourceNight.detail JSON {"sums": {...}}.
+    # Earlier sums of a rewritten night go to detail["sums_history"] (kept also while the night is
+    # running or after its folder is gone); NIGHT_CHANGED_ON_HEADSET when a drive holds a copy.
+    # A dump < 50% of the previous valid night's size → warning + NIGHT_SHRUNK.
+def sums_known(night_row, sums) -> "current"|"earlier"|None   # used by restore trust and adoption
 def eligible_nights(app) -> list[SourceNight]   # valid and (log_status=='done' or not REQUIRE_REFRESH_DONE), newest first
 def run_source_check(ctx) -> str                 # job handler
 ```
@@ -263,21 +306,40 @@ class DriveBackend(ABC):
     def list_devices(self) -> list[DeviceInfo]
     def mount(self, dev: DeviceInfo) -> str          # returns mount path; idempotent
     def unmount(self, dev: DeviceInfo) -> None       # sync + umount; idempotent
-    def initialize(self, dev: DeviceInfo, name: str) -> None   # wipe, GPT, one ext4 partition label 321B-<name>, chown to service user
+    def initialize(self, dev, name, erase_foreign=False) -> None  # wipe, GPT, one ext4 partition label 321B-<name>,
+                                                     # chown; without erase_foreign the disk must be really empty
+    def probe_marker(self, dev) -> dict|None         # read the marker WITHOUT a read-write mount (debugfs -c)
+    def fsck(self, dev) -> (exit_code, output)       # e2fsck -p on the unmounted fs; >= 4 needs a person
     def statvfs(self, mount_path) -> tuple[int,int]  # (fs_total_bytes, fs_free_bytes)
 ```
-Linux: `lsblk -J -b -o NAME,PATH,SERIAL,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,HOTPLUG`
-(no root); candidates = TYPE disk whose TRAN in DRIVE_TRANSPORTS, not in DRIVE_EXCLUDE,
-and **none of whose partitions are mounted outside MOUNT_ROOT** (protects system disks).
-Root ops via `sudo -n /usr/local/sbin/321backup-helper <verb> <args>`:
-`mount <partdev> <mountdir>`, `umount <mountdir>`, `init <diskdev> <name> <owner> [<serial|-> <size_bytes>]`
-(with serial/size the helper refuses unless `lsblk` still reports exactly that disk).
-Helper validates: dev matches `^/dev/sd[a-z]+[0-9]*$` (or nvme pattern), mountdir under `/mnt/321backup/`,
-name `^[A-Za-z0-9_-]{1,12}$`, disk not holding any mounted fs, refuses if disk is the root/home device.
+DeviceInfo also carries `vendor`, `by_path` (the dock pin matches it; sim: the `bay`
+file) and `by_id` (linux: the /dev/disk/by-id name passed to `init`).
+Linux: `lsblk -J -b -o NAME,PATH,SERIAL,VENDOR,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,HOTPLUG`
+(no root; MOUNTPOINT on util-linux without MOUNTPOINTS); candidates = TYPE disk with
+TRAN usb, a size > 0, not in DRIVE_EXCLUDE, and **none of whose partitions are
+mounted outside /mnt/321backup** (protects system disks). Root ops via
+`sudo -n /usr/local/sbin/321backup-helper <verb> <args>`:
+`probe <fsdev>` (prints the marker via `debugfs -c`, no mount), `mount <fsdev> /mnt/321backup/<fs_uuid>`,
+`umount <mountdir>`, `fsck <fsdev>` (`e2fsck -p`, prints `e2fsck-exit=<n>`),
+`init <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign]` (5 or 6 arguments only).
+Helper validates, for every verb touching a device: dev pattern, TRAN=usb, the dock pin
+from root-owned `/etc/321backup/helper.conf` (`DRIVE_ALLOWED_PATHS` by-path globs,
+`DRIVE_ALLOWED_USB_IDS` vendor:product, `DRIVE_ALLOWED_MODELS` vendor/model globs; all
+set keys must match), not a system/swap disk, nothing mounted outside /mnt/321backup, no
+holders (dm/RAID/LUKS), label `321B-*` and ext4 for probe/mount/fsck. `init`: the disk
+may be named by `/dev/disk/by-id/…` (resolved inside the helper); size and serial
+(sanitized the same way as `linux.serial_arg`) must match exactly, `-` only for a disk
+without a serial; without `erase-foreign` the disk must have no signature, no
+partitions and zeros in its first and last MiB; `wipefs` without `--force` refuses a
+busy device. `mount`: /mnt/321backup must be root-owned and not writable by others,
+the mount dir must be named after the filesystem UUID, must not be a symlink, is
+created with `mkdir` (no `-p`), and mounted with `--no-canonicalize`.
 Mount options: `noatime,nodev,nosuid,noexec`.
 Sim: each subdir of SIM_DRIVE_ROOT is a device; `size_bytes` file = capacity (default 64 GiB);
 `label` file = fs label (absent = blank drive); mount returns `<dir>/fs`; statvfs computes
-free = capacity − used bytes under fs. `initialize` wipes `fs/` and writes the label.
+free = capacity − used bytes under fs. `initialize` wipes `fs/` and writes the label
+(refusing a non-empty `fs/` without erase_foreign). `fsck` returns the code in an
+optional `fsck_exit` file (default 0) and records the call in `fsck_calls`.
 
 ### 5.7 `drive_manager.py`
 ```python
@@ -297,18 +359,24 @@ def mounted(app, drive: Drive, *, holder="job"|"request", cancel_cb=None, wait_s
     # holders to let go, so remount() is never defeated by a busy explorer stream.
 def remount(app, drive) -> str      # raises DriveError if the cycle cannot really happen (callers
                                     # must treat the data as unverified, never re-read the old mount)
+    # Locking: mounted()/remount()/_release() take _lock only to decide and to publish. fsck, probe,
+    # mount and umount run without it; the drive's _MountRec stays in _mounted with ready=False
+    # meanwhile (requests refuse, jobs wait). current_devices()/is_mounted() never take _lock.
 def held_by_request(drive) -> bool
 def read_marker(mount_path) -> dict|None; write_marker(mount_path, drive) -> None
-def run_initialize(ctx, device_key, name, notes="", force=False, expect=None) -> str
-    # job handler: requires device present and NOT a 321 drive unless force; `expect`
-    # ({serial,size_bytes,fs_uuid,model,kind} the operator confirmed) must still match at run
-    # time; initialize, mount, write marker + dirs, create Drive row
+def run_initialize(ctx, device_key, name, notes="", force=False, expect=None, erase_foreign=False) -> str
+    # job handler: requires device present, on the pinned dock, not conflict/duplicate, and
+    # NOT a 321 drive unless force; `expect` ({serial,size_bytes,dev_path,fs_uuid,model,kind}
+    # the operator confirmed) must still match at run time; initialize, mount, write marker
+    # + dirs, create Drive row
 def drive_root(mount_path, create=False) -> str   # <mount>/321backup ; nights at <root>/nights/<YYYY-MM-DD>/
 def nights_dir(mount_path, create=False) -> str; night_dir(mount_path, night) -> str
     # all three refuse symlinks / non-directories / paths resolving outside the mount (DriveError)
 def safe_to_remove(drive) -> bool   # present and not mounted and not used by running/queued job
 ```
-Marker `/.321backup/drive.json`: `{"uuid","name","created_at","app":"321Backup","format":1}`.
+Marker `/.321backup/drive.json`: `{"uuid","name","created_at","app":"321Backup","format":2,"install_id","fs_uuid"}`
+(format 1 is still read and upgraded on the next mount). See §8 for identity, dirty
+flag, unsafe removal and repair.
 
 ### 5.8 `sync.py`
 ```python
@@ -323,20 +391,33 @@ def run_sync(ctx, drive_id) -> str   # job handler:
     # 1 source.scan; eligible nights. 2 mount. 3 read drive's nights (dirs + manifest), remove stale *.partial dirs.
     # 4 plan (with Drive.prune_hold set and a non-manual trigger: plan WITHOUT pruning).
     #   if no copy → JobSkipped("nothing new").
-    # 5 ONE NIGHT AT A TIME, newest first: delete its corrupt copy if any; prune planned oldest
-    #   nights only while statvfs says it does not fit yet (NIGHT_PRUNED); copy files to
+    # 5 ONE NIGHT AT A TIME, newest first: prune planned oldest nights only while statvfs says
+    #   it does not fit yet (NIGHT_PRUNED); a corrupt copy of the night is deleted first only if
+    #   it still does not fit, otherwise it is swapped out at finalize (after the new copy
+    #   verified; NIGHT_REPLACED); nights being written/deleted are listed in Drive.repair_nights; copy files to
     #   <night>.partial (chunked, hashed against source sums), write SHA256SUMS, fsync;
     #   unmount+remount (DriveError → copy deleted, failure — never verify via the old mount);
     #   verify_dir, pg_restore -l, full_read if FULL_READ_VERIFY; manifest.json, rename, DriveNight ok,
     #   NIGHT_COPIED, clear prune_hold.
     #   FIRST copy/verify failure → delete .partial, ERROR event, set Drive.prune_hold, STOP (no more prunes).
+    #   Not a drive fault (no prune_hold): the drive left the dock (DRIVE_REMOVED_DURING_JOB, "…
+    #   incomplete. Put <drive> back in the dock to repair it") or the night left headset mid-copy.
+    #   reconcile: an adopted night folder whose sums differ from headset's same night is corrupt
+    #   (origin "adopted"); a <night>.partial WITH manifest.json is re-verified in full and put in
+    #   place (NIGHT_RECOVERED); a <night>.replaced is deleted once <night> exists, else moved back.
+    #   _finalize: existing bad <night> → <night>.replaced, .partial → <night>, then delete .replaced.
+    #   ENOSPC/EDQUOT during a copy → "<drive> is full", SYNC_NO_SPACE, no prune_hold.
+    #   A bad copy older than every good night is made prunable (pruned first) when the plan
+    #   would otherwise prune a good night (OPS-1).
     # 6 update Drive.last_sync_*, used/free; then if scrub due → submit scrub job.
 ```
 `manifest.json`: `{"night","source_host","source_path","copied_at","verified_at","files":{name:{"size","sha256"}},
 "databases":[...], "toc":{db:{"server_version","pg_dump_version","table_count","archive_created"}}, "app_version", "format":1}`.
 
 ### 5.9 `scrub.py`
-`run_scrub(ctx, drive_id, nights=None)` mount once, for each night dir: verify_dir vs its SHA256SUMS
+`run_scrub(ctx, drive_id, nights=None, due_only=False)` mount once, for each night dir (check_nights,
+shared with the repair job): a read error aborts with no status change (ReadFailure), and a
+night is only recorded corrupt while the drive is still docked; verify_dir vs its SHA256SUMS
 and manifest, pg_restore -l, full_read if enabled → DriveNight status ok/corrupt + verified_at; unknown dirs
 reported; Drive.last_scrub_at. Corrupt → event ERROR NIGHT_CORRUPT (night is NOT auto-deleted; next sync
 re-copies it if still on headset: sync treats `corrupt` nights as missing and deletes the corrupt copy first).
@@ -352,10 +433,23 @@ def run_verify_restore(ctx, night=None, drive_id=None) -> str   # scheduled or m
     # compare(restored, reference=<db>), write VerifyResult; drop unless VERIFY_KEEP_DBS. Unmount.
 def run_restore(ctx, source: str ('headset'|'drive'), night, drive_id=None, databases=None,
                 mode='suffix'|'replace', include_globals=False, hold=False) -> str
+    # _trusted_sums: (1) origin "copied" + manifest.json == the one recorded at copy time +
+    # manifest sums == SHA256SUMS → trusted whatever headset holds now; (2) else trusted only when
+    # SHA256SUMS equals headset's catalog sums for that night, now or in sums_history. Otherwise
+    # refused unless allow_untrusted (typed drive name; globals.sql then never applied, include_globals
+    # refused). Headset: an unchecked night is checked first; an invalid/running one needs
+    # allow_unchecked (typed date). The hold is set only after the night is opened and verified;
+    # if this job turned it on and fails before touching a database, it releases it.
+    # replace: full_read, rename <db> → <db>_321old, pg_restore --create, drop _321old only on rc 0;
+    # any failure drops the half restore and renames _321old back (RESTORE_ROLLBACK_FAILED if that
+    # fails). An existing <db>_321old refuses the restore. suffix: free name <db>_rYYYYMMDD[_N].
+    # A read error fails the restore without marking the copy corrupt.
 def compare(app, restored_db, reference_db, toc) -> dict
     # tables via pg_class relkind in ('r','p') excluding pg_catalog/information_schema;
     # exact count(*) per table in both (quote_ident); pg_database_size both; missing tables;
-    # tables with TABLE DATA in TOC but 0 rows restored while reference > 0.
+    # any table restored with 0 rows while the reference has rows ("restored empty", or "no table
+    # data in dump" when the TOC has no TABLE DATA for it) → severity failed; a TOC with TABLE
+    # entries but no TABLE DATA at all → failed.
 def set_hold(app, on: bool, reason="") -> None; hold_status(app) -> dict
     # never overwrites/deletes an existing file that is not a hold flag; refuses paths inside
     # SOURCE_ROOT / MOUNT_ROOT / SIM_DRIVE_ROOT or onto the app DB
@@ -367,18 +461,24 @@ Identifier safety: db names only from the dump file names / TOC and must match `
 always double-quote identifiers in SQL; never interpolate user text into shell (use argv lists).
 
 ### 5.11 `kuma.py`
-`push(app, status: 'up'|'down', msg: str, ping_ms=None)` GET `<KUMA_PUSH_URL>?status=..&msg=..&ping=` with
-3 s timeout via urllib (no extra deps); never raises. `health(app) -> (ok: bool, msg)`; `heartbeat(app)`;
+`push(app, status: 'up'|'down', msg: str, ping_ms=None)` GET `<KUMA_PUSH_URL>?status=..&msg=..&ping=` via
+urllib (no extra deps), in a short-lived thread joined for at most PUSH_DEADLINE (10 s), body read with a
+deadline; while MAX_HANGING (2) abandoned requests still hang, pushes are skipped; never raises. `health(app) -> (ok: bool, msg)`; `heartbeat(app)`;
 `push_after_job(app, job)` (called by jobs._finish): pushes health()'s status with the job result in the
 message — job pushes and heartbeats always agree. health() also covers corrupt copies and failed scrubs,
-and a failed daily sync stops counting once that drive has a later good sync.
+a failed sync of any trigger (it stops counting once that drive has a later good sync), and every
+`alerts.collect()` item marked `down` (§8.4). Pushes never follow redirects and never pass on a
+response body (only Kuma's JSON `msg`).
 
 ### 5.12 `scheduler.py`
 APScheduler BackgroundScheduler jobs: `drive_poll` (interval DRIVE_POLL_SECONDS), `daily_sync`
 (cron DAILY_SYNC_TIME → source check then a sync job per present 321 drive), `weekly_verify`
 (cron VERIFY_DAY VERIFY_TIME), `kuma_heartbeat` (interval), `events_trim` (daily).
 `reschedule(app, key)` called by settings_service on change. Must run in exactly one process
-(gunicorn --workers 1). Local time for cron = host local time.
+(gunicorn --workers 1). Local time for cron = host local time. `daily_sync` records its run
+(AppState `last_daily_sync_at`), reports a failed/missing 02:00 refresh (REFRESH_PROBLEM), skips
+drives whose filesystem is on two devices, and warns when a drive's sync could not be queued
+because a job for it is still running. `problem()` / `restart()` serve the watchdog (§8.3).
 
 ---
 
@@ -393,17 +493,21 @@ like Leash, since there is no login; plus a `TRUSTED_HOSTS` Host allowlist on ev
 Origin/Referer must be trusted on writes, and `Sec-Fetch-Site: cross-site` API requests are refused —
 see app/routes/guard.py):
 ```
-GET  /api/status                      dashboard summary (drives, current job, last sync/verify, hold, health)
+GET  /api/status                      dashboard summary (drives, current job, last sync/verify, hold, health, alerts)
 GET  /api/devices                     dock snapshot (incl. blank drives)
 GET  /api/drives, /api/drives/<id>    drive + nights
 PATCH /api/drives/<id>                {name?, notes?}   (name change also rewrites marker on next mount)
 POST /api/drives/<id>/sync            → job
 POST /api/drives/<id>/scrub           → job
 POST /api/drives/<id>/eject           unmount if mounted and not busy
+POST /api/drives/<id>/fsck            → job "Check & repair filesystem" (e2fsck -p, drive idle)
 DELETE /api/drives/<id>               forget a drive that is not present
 POST /api/devices/initialize          {device_key, name, confirm, force?, confirm_device?} confirm must equal
                                       name; a non-blank device also needs force=true and confirm_device =
                                       its serial (or dev path); the job carries `expect` (identity) and re-checks
+POST /api/devices/adopt               {device_key, name, confirm} register an 'adoptable' device (name typed twice)
+POST /api/devices/accept              {device_key, confirm=<drive name>} resolve an identity conflict
+                                      (refused while the recorded drive itself is in the dock)
 GET  /api/nights                      source nights + per-drive presence
 POST /api/source/check                → job
 GET  /api/jobs?limit=&kind=, /api/jobs/<id>?after_log_id=   job + incremental log
@@ -444,3 +548,86 @@ GET  /api/events?limit=
 * `app/routes/_helpers.py` — `err`, `parse_night`, `NIGHT_RE`, `DB_NAME_RE`, `DRIVE_NAME_RE`.
 * `app/routes/guard.py` — every POST/PUT/PATCH/DELETE under /api must send `Content-Type: application/json`
   (front-end JS must always send a JSON body, `{}` if empty).
+
+---
+
+## 8. Safety and recovery (0.2.0)
+
+### 8.1 Which devices are used
+
+`drive_manager._poll` lists devices and gives each a kind (shown in the dock panel):
+`drive` (registered and matching — the only kind used automatically), `blank`,
+`foreign`, `unrecognized` (321B label, no readable marker), `adoptable` (valid marker
+this install never registered), `conflict` (marker of a registered drive on another
+filesystem, or the recorded filesystem with another serial), `duplicate` (two devices
+with one filesystem UUID) and `outside_dock` (fails the dock pin). The marker of an
+unknown device is read with `backend.probe_marker` (no read-write mount). The only
+automatic registration is a marker whose `install_id` is this installation's and whose
+`fs_uuid` is the device's (a lost app DB; WARNING `DRIVE_ADOPTED`). `fs_uuid` is never
+re-pointed automatically; `POST /api/devices/accept` does it after a typed
+confirmation. `_device_for_drive` raises DriveError on ambiguity, a serial mismatch or
+a pin failure, so nothing is ever written to a device whose identity is in doubt.
+Initialize is refused for `drive`, `conflict`, `duplicate` and `outside_dock`.
+
+### 8.2 Removal while not safe
+
+`Drive.dirty_since` is written at mount (on its own DB connection) and cleared only by
+an unmount while the device is still listed. When a present drive disappears and it
+was mounted, dirty or referenced by a queued/running job, poll sets
+`unsafe_removal_at/detail` and emits ERROR `DRIVE_REMOVED_UNSAFELY`. A sync that fails
+because its drive is gone says "<drive> was removed from the dock during the copy —
+<night> on <drive> is incomplete. Put <drive> back in the dock to repair it"
+(`DRIVE_REMOVED_DURING_JOB`) and does not set `prune_hold`.
+
+### 8.3 Crashes, watchdog, missed runs
+
+`jobs.init_runner` → `recover_interrupted` (jobs → failed, `JOB_INTERRUPTED`) →
+`watchdog.startup_recovery`: unmount drives left mounted (`DRIVE_UNMOUNTED_AT_START`,
+dirty flag kept), `drive_manager.mark_startup()` (the first poll treats docked drives
+as inserted: repair + sync), and an ERROR `HOLD_LEFT_SET` (interrupted restore) or
+WARNING `HOLD_STILL_SET` when the refresh hold is still set — it is never cleared
+automatically. `watchdog.start` runs a thread (every 60 s) that restarts a dead job
+worker (`WATCHDOG_WORKER_RESTARTED`) or a stopped/stalled scheduler
+(`WATCHDOG_SCHEDULER`, plus a direct DOWN push to Kuma) and reports jobs running longer
+than `JOB_STUCK_HOURS` (`JOB_STUCK`, once), and schedules a catch-up of the daily sync
+90 s after start-up when its last slot was missed (`DAILY_SYNC_CATCHUP`).
+`watchdog.refresh_problem` reads the refresh log: from 03:15 today's run must exist
+(unless the hold is set) and not have failed; from 08:00 it must have finished.
+Night folders dated after tomorrow are ignored (`NIGHT_FUTURE`).
+
+### 8.4 Repair
+
+`drive_manager._insert_sync` queues `repair.run_repair` before the insert sync when a
+drive has `unsafe_removal_at`, `dirty_since` or `repair_nights`. Any mount of a dirty
+drive first runs `fsck_device` (e2fsck -p): exit ≤ 2 clears the flag (WARNING
+`DRIVE_FSCK_REPAIRED` when something was fixed), exit ≥ 4 sets `fsck_problem` (ERROR
+`DRIVE_FSCK_FAILED`) and the drive is refused until a check passes. The repair runs
+`sync.reconcile` (verified `.partial` copies are put in place, others removed;
+`.replaced` tidied), finishes deleting the nights whose intent was "delete"
+(NIGHT_PRUNED), re-verifies the nights whose intent was "write" and the newest one
+(corrupt → kept and re-copied by the sync if headset has it), and clears the removal
+mark (`DRIVE_REPAIRED`, worded "removed early" or "the app stopped"). `repair.run_fsck`
+is the manual action; after a repair with fixes it queues a full scrub. `alerts.collect`
+gathers everything that needs a person (removal, fsck, identity, stuck job,
+runner/scheduler, refresh, overdue daily sync, hold > 20 h, settings moved to .env,
+invalid .env values, FULL_READ_VERIFY off, hold path not in the patched script, syslog
+unreachable) for the page banner, `/api/status` and health() (non-DOWN ones are only
+shown).
+
+### 8.6 Final red-team fixes (0.2.1)
+
+See docs/HARDENING.md for the scenarios and outcomes. In short: drive-copy trust by
+`DriveNight.origin` and the copy-time manifest (DL-1, DL-3); safe replace and suffix
+restores, typed overrides for invalid nights and unverifiable copies (DL-2, DL-8);
+hold set after the night is verified and released on early failure, and a script
+patch that keeps dumping while held (DL-5); schema-only dumps rejected (DL-4);
+FULL_READ_VERIFY env-only and always on for the source check (DL-6); crash-safe
+replacement of bad copies (DL-7); repair intents (OPS-1); a queued syslog sender
+(OPS-2); a Kuma push deadline (OPS-3); no `_lock` across subprocesses (OPS-4).
+
+### 8.5 Request limits
+
+`MAX_CONTENT_LENGTH` = 64 KiB. The explorer runs at most 2 pg_restore processes at once
+(429 otherwise) and a CSV export stops after 30 minutes, releasing its mount.
+`run.py` listens on 127.0.0.1 unless `FLASK_HOST` is set; the Werkzeug debugger is on
+only with `FLASK_DEBUG=1`.
