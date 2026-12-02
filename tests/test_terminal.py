@@ -202,7 +202,7 @@ def _one(b):
      ["scrubbing"]),
     (drive_bay(1, "Blue-1", safe=False, state="fsck (checking filesystem)", state_kind="job", progress=0), ["fsck"]),
     (drive_bay(1, "Blue-1", state="waiting: sync queued", state_kind="queued"), ["waiting: sync queued"]),
-    (drive_bay(1, "Blue-1", identifying=True, identify_left=9), ["IDENTIFY: light blinking, 9 s"]),
+    (drive_bay(1, "Blue-1", identifying=True, identify_left=9), ["IDENTIFY: light blinking, 9s"]),
     (drive_bay(1, "Blue-1", smart={"verdict": "fail", "wear": 96, "temp": 41, "error": None}),
      ["SMART FAIL · wear 96%"]),
     (drive_bay(1, "Blue-1", smart=None), ["SMART not read yet"]),
@@ -228,11 +228,11 @@ def test_bay_states(bay, expect):
         for e in expect:
             assert e in left, (e, left)
     check_frame(tv.render(_one(bay), 80, 24), 80, 24)
-    # Four bays in a row (wall screen, ~26 characters inside a box): long lines wrap
+    # 2x2 on a wall strip (wide, short boxes: badge left, details right): long lines wrap
     # instead of being cut, so every word still shows.
-    for cols, rows in ((108, 28), (120, 30)):
+    for cols, rows in ((108, 28), (120, 30), (135, 36)):
         text = check_frame(tv.render(_one(bay), cols, rows), cols, rows)
-        box = " ".join(ln[: cols // 4] for ln in text.splitlines()[1:-1])
+        box = " ".join(ln[: cols // 2] for ln in text.splitlines()[1:-1])
         words = " ".join(box.replace("│", " ").split())
         for e in expect:
             if e in ("TAKE THIS ONE",):
@@ -1091,13 +1091,15 @@ def test_oldest_and_range_in_compact():
 
 # ── bays-first layout (default) ──────────────────────────────────────────
 
-@pytest.mark.parametrize("cols,rows", [(96, 16), (108, 28), (120, 30), (120, 34), (135, 36), (160, 45), (300, 120)])
-def test_bays_layout_four_in_a_row(cols, rows):
+@pytest.mark.parametrize("cols,rows", [(100, 22), (108, 28), (120, 30), (120, 34), (135, 36), (160, 45), (300, 120)])
+def test_bays_layout_2x2(cols, rows):
     assert tv.layout_for(cols, rows) == "bays"
     text = check_frame(tv.render(demo_snapshot(), cols, rows), cols, rows)
     lines = text.splitlines()
     r1 = next(i for i, ln in enumerate(lines) if "Bay 1" in ln)
-    assert all(f"Bay {n}" in lines[r1] for n in (2, 3, 4)), "four bays side by side"
+    r3 = next(i for i, ln in enumerate(lines) if "Bay 3" in ln)
+    assert "Bay 2" in lines[r1] and "Bay 4" in lines[r3] and r3 > r1 + 3, "2x2"
+    assert lines[r1].index("Bay 2") >= cols // 2 - 1, "the grid spans the full width"
     for want in ("Blue-1", "SAFE TO REMOVE", "DO NOT REMOVE", "State", "Newest", "Space"):
         assert want in text, want
     assert "Alerts (" not in text, "no alerts column"

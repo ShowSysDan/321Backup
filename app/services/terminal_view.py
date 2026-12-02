@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 MIN_COLS, MIN_ROWS = 40, 10              # below this: "make the window bigger"
 COMPACT_COLS, COMPACT_ROWS = 110, 30     # the big-log layout (log "big") needs at least this
 BAYS_COLS, BAYS_ROWS = 72, 16            # bay boxes need at least this; smaller: one-line list
-ROW_COLS = 96                            # from this width the four bays sit in one row (else 2x2)
+TWO_COL_MIN_W, TWO_COL_MAX_H = 40, 16    # a bay box this wide and this short: badge left, details right
 LOG_MODES = ("small", "off", "big")      # the l key cycles through these
 SMALL_LOG_LINES = 3
 MAX_COLS, MAX_ROWS = 300, 120            # larger windows are drawn at this size
@@ -853,7 +853,7 @@ def _bay_content(b: dict, iw: int, g: dict, a: bool) -> list[dict]:
             add_wrapped(3, note, C_GREY)
     if b.get("identifying"):
         left = b.get("identify_left")
-        add_wrapped(8, f"{g['mark']} IDENTIFY: light blinking" + (f", {left} s" if left is not None else ""),
+        add_wrapped(8, f"{g['mark']} IDENTIFY: light blinking" + (f", {left}s" if left is not None else ""),
                     C_BLINK)
     for i, e in enumerate(b.get("errors") or []):
         for j, part in enumerate(_wrap(clean(e, a), iw, 2)):
@@ -938,17 +938,49 @@ def _draw_bay(cv: _Canvas, r: int, c: int, w: int, h: int, b: dict, g: dict, a: 
     iw, ih = w - 4, h - 2
     if iw < 4 or ih < 1:
         return
-    lines = _bay_content(b, iw, g, a)
+    if kind != "empty" and iw >= TWO_COL_MIN_W and ih < TWO_COL_MAX_H:
+        _draw_bay_two_columns(cv, r + 1, c + 2, iw, ih, b, g, a)
+        return
+    _draw_lines(cv, r + 1, c + 2, iw, ih, _bay_content(b, iw, g, a), g)
+
+
+def _drop_to_fit(lines: list[dict], ih: int) -> list[dict]:
+    lines = list(lines)
     while len(lines) > ih:
         drop = min(range(len(lines)), key=lambda i: (lines[i]["prio"], -i))
         lines.pop(drop)
+    return lines
+
+
+def _put_line(cv: _Canvas, row: int, x: int, iw: int, ln: dict, g: dict) -> None:
+    segs = ln["segs"]
+    if ln.get("center"):
+        t = segs[0][0]
+        cv.put(row, x + max(0, (iw - len(t)) // 2), t[:iw], segs[0][1])
+    elif ln.get("take"):
+        tag = " TAKE THIS ONE " if iw >= 30 else " TAKE "
+        _put_segs(cv, row, x, max(1, iw - len(tag) - 1), segs, g)
+        cv.put(row, x + iw - len(tag), tag, C_TAKE)
+    else:
+        _put_segs(cv, row, x, iw, segs, g)
+
+
+def _put_badge(cv: _Canvas, row: int, x: int, iw: int, n: int, badge) -> None:
+    text, sgr = badge
+    for k in range(n):
+        cv.fill(row + k, x, iw, sgr)
+    cv.put(row + (n // 2), x + max(0, (iw - len(text)) // 2), text[:iw], sgr)
+
+
+def _draw_lines(cv: _Canvas, top: int, x: int, iw: int, ih: int, lines: list[dict], g: dict) -> None:
+    """One column of bay content (inner area at top/x, iw x ih)."""
+    lines = _drop_to_fit(lines, ih)
     spare = ih - len(lines)
     # The badge grows with the box: 1 line, 3 lines (+ a blank line around), or 5.
     grow = 4 if spare >= 8 and ih >= 20 else (2 if spare >= 4 and ih >= 10 else 0)
     big = grow > 0
-    # Tall boxes (a strip of four on a wall screen): the badge goes to the same row in
-    # every box (about a third of the way down) instead of right under the name, so the
-    # four badges line up and the bottom of the box is not left empty.
+    # Tall boxes: the badge goes to the same row in every box (about a third of the way
+    # down) instead of right under the name, so the badges line up.
     n_badge = 1 + grow + (2 if big else 0)
     bi = next((i for i, ln in enumerate(lines) if "badge" in ln), None)
     pad = 0
@@ -956,34 +988,41 @@ def _draw_bay(cv: _Canvas, r: int, c: int, w: int, h: int, b: dict, g: dict, a: 
         pre, post = bi, len(lines) - bi - 1
         want = max(0, round((ih - n_badge) * 0.3))
         pad = max(0, min(want - pre, ih - pre - n_badge - post))
-    row = r + 1
+    row = top
     if len(lines) == 1 and lines[0].get("vcenter"):
-        row = r + 1 + (ih - 1) // 2
+        row = top + (ih - 1) // 2
     for ln in lines:
         if "badge" in ln:
-            text, sgr = ln["badge"]
-            row += pad
-            if big:
-                row += 1
-            n = 1 + grow
-            for k in range(n):
-                cv.fill(row + k, c + 2, iw, sgr)
-            label = text
-            cv.put(row + (n // 2), c + 2 + max(0, (iw - len(label)) // 2), label[:iw], sgr)
-            row += n + (1 if big else 0)
+            row += pad + (1 if big else 0)
+            _put_badge(cv, row, x, iw, 1 + grow, ln["badge"])
+            row += 1 + grow + (1 if big else 0)
             continue
-        segs = ln["segs"]
-        if ln.get("center"):
-            t = segs[0][0]
-            cv.put(row, c + 2 + max(0, (iw - len(t)) // 2), t[:iw], segs[0][1])
-        elif ln.get("take"):
-            tag = " TAKE THIS ONE " if iw >= 30 else " TAKE "
-            x = _put_segs(cv, row, c + 2, max(1, iw - len(tag) - 1), segs, g)
-            cv.put(row, c + 2 + iw - len(tag), tag, C_TAKE)
-            del x
-        else:
-            _put_segs(cv, row, c + 2, iw, segs, g)
+        _put_line(cv, row, x, iw, ln, g)
         row += 1
+
+
+def _draw_bay_two_columns(cv: _Canvas, top: int, x: int, iw: int, ih: int, b: dict, g: dict, a: bool) -> None:
+    """Wide, short box (2x2 on a wall strip): name and a big badge on the left, the
+    details (state, nights, space, SMART, errors) on the right."""
+    lw = max(16, iw * 2 // 5)
+    rw = iw - lw - 3
+    left = _bay_content(b, lw, g, a)
+    bi = next(i for i, ln in enumerate(left) if "badge" in ln)
+    head = [ln for ln in left[:bi] if ln["prio"] >= 4][: max(0, ih - 1)]
+    badge = left[bi]["badge"]
+    right_all = _bay_content(b, rw, g, a)
+    rbi = next(i for i, ln in enumerate(right_all) if "badge" in ln)
+    # the right column also gets the low-priority head lines (model · serial, claims)
+    right = [ln for ln in right_all[:rbi] if ln["prio"] < 4] + right_all[rbi + 1:]
+    for i, ln in enumerate(head):
+        _put_line(cv, top + i, x, lw, ln, g)
+    room = ih - len(head)
+    n = max(1, min(7, room - (2 if room >= 5 else (1 if room >= 3 else 0))))
+    start = top + len(head) + max(0, (room - n) // 2) if room > n else top + len(head)
+    _put_badge(cv, start, x, lw, n, badge)
+    for k in range(ih):
+        cv.put(top + k, x + lw + 1, g["v"], C_GREY)
+    _draw_lines(cv, top, x + lw + 3, rw, ih, right, g)
 
 
 # ── Layouts ────────────────────────────────────────────────────────────────
@@ -1060,8 +1099,8 @@ def _full(cv: _Canvas, s: dict, g: dict, a: bool, wrap: bool) -> None:
 
 
 def _bays(cv: _Canvas, s: dict, g: dict, a: bool, log_lines: int) -> None:
-    """Bay boxes first: the four bays in one row (2x2 on narrower screens) over the full
-    width, then alerts (up to 3 lines) and a few log lines along the bottom."""
+    """Bay boxes first: the four bays 2x2 over the full width, then alerts (up to 3
+    lines) and a few log lines along the bottom."""
     cols, rows = cv.cols, cv.rows
     top, end = 1, rows - 1                      # header above, key bar on the last row
     bays = (s.get("bays") or [])[:BAYS]
@@ -1070,8 +1109,7 @@ def _bays(cv: _Canvas, s: dict, g: dict, a: bool, log_lines: int) -> None:
     extra = s.get("extra") or []
     al = _alert_lines(s, cols - 1, False, a)
     events = s.get("events") or []
-    one_row = cols >= ROW_COLS
-    min_grid = 10 if one_row else 16           # a bay box keeps name, badge, state, nights, space
+    min_grid = 12                              # 2x2: each box keeps name, badge and the main details
     n_al = max(1, min(len(al), 3))
     n_ex = 1 if extra else 0
     n_log = min(log_lines, len(events)) if log_lines else 0
@@ -1086,16 +1124,10 @@ def _bays(cv: _Canvas, s: dict, g: dict, a: bool, log_lines: int) -> None:
             break
     bottom = n_al + n_ex + (n_log + 1 if n_log else 0)
     grid_h = end - top - bottom
-    if one_row:
-        w = cols // BAYS
-        for i, b in enumerate(bays):
-            x = i * w
-            _draw_bay(cv, top, x, (cols - x) if i == BAYS - 1 else w, grid_h, b, g, a)
-    else:
-        lw, th = cols // 2, grid_h // 2
-        for i, b in enumerate(bays):
-            x, y = (i % 2) * lw, top + (i // 2) * th
-            _draw_bay(cv, y, x, (cols - lw) if i % 2 else lw, (grid_h - th) if i // 2 else th, b, g, a)
+    lw, th = cols // 2, grid_h // 2
+    for i, b in enumerate(bays):
+        x, y = (i % 2) * lw, top + (i // 2) * th
+        _draw_bay(cv, y, x, (cols - lw) if i % 2 else lw, (grid_h - th) if i // 2 else th, b, g, a)
     r = top + grid_h
     if n_ex:
         items = []

@@ -87,9 +87,10 @@
   untrusted networks.
 
 ### Readout: bays first, for the wall screen
-- New default layout: the four bay boxes side by side across the full width (2×2 below
-  96 columns), badges on the same row, alerts (up to 3 lines) and the newest 3 log lines
-  underneath. It is used from 72×16 up, so a wide, short screen (lower third of a portrait
+- New default layout: the four bay boxes 2×2 across the full width, alerts (up to 3
+  lines) and the newest 3 log lines underneath. Wide, short boxes put the name and a big
+  badge on the left and the details on the right; taller boxes stack them with the
+  badges lined up. It is used from 72×16 up, so a wide, short screen (lower third of a portrait
   1080p monitor) shows the boxes instead of the one-line list and a big log.
 - `l` cycles the log: small → off → big (the previous 2×2 + alerts/log column layout).
   Default per viewer: `TERMINAL_LOG` (Settings → Status readout).

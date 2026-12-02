@@ -478,8 +478,9 @@ example the lower third of a portrait 1080p monitor, about 110–135 columns × 
   yellow, `DOWN` red — the same as the dashboard banner and Uptime Kuma), the next
   scheduled copy and verify restore, `REFRESH HOLD` while the 02:00 refresh is held,
   and the clock.
-* **The bays:** four boxes side by side across the whole width (2×2 below 96 columns), the
-  SAFE TO REMOVE / DO NOT REMOVE badges lined up on the same row. A bay's number comes from its
+* **The bays:** four boxes, 2×2, across the whole width. In a wide, short box (a wall
+  strip) the drive name and a big SAFE TO REMOVE / DO NOT REMOVE badge are on the left
+  and the details on the right; taller boxes stack them. A bay's number comes from its
   USB name when the dock's bays are ports 1–4 of one hub (`usb 2-1.3` is bay 3) or LUNs
   0–3 of one bridge; otherwise the bay names seen in this dock are remembered and sorted.
   Either way an empty bay keeps its place. Check once that the numbers match the physical
