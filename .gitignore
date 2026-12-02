@@ -1,0 +1,15 @@
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+*.db
+*.sqlite
+*.sqlite3
+.env
+instance/
+devdata/
+.DS_Store
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,312 @@
+"""
+SQLAlchemy models for 321Backup's own state (SQLite).
+
+All timestamps are naive UTC (datetime.utcnow()); the UI converts to local time.
+"""
+import json
+from datetime import datetime
+
+from app import db
+
+
+def _iso(dt):
+    return dt.isoformat() + "Z" if dt else None
+
+
+def _date(d):
+    return d.isoformat() if d else None
+
+
+# ── Settings ──────────────────────────────────────────────────────────────
+
+class AppSetting(db.Model):
+    __tablename__ = "app_settings"
+
+    key = db.Column(db.String(64), primary_key=True)
+    value = db.Column(db.Text, nullable=False, default="")
+    value_type = db.Column(db.String(16), default="string")
+    label = db.Column(db.String(100))
+    description = db.Column(db.String(512))
+    group_name = db.Column(db.String(64))
+    sensitive = db.Column(db.Boolean, default=False)
+    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+# ── Drives ────────────────────────────────────────────────────────────────
+
+class Drive(db.Model):
+    """A 321Backup-initialized SSD. Rows persist while the drive is offsite."""
+    __tablename__ = "drives"
+
+    id = db.Column(db.Integer, primary_key=True)
+    uuid = db.Column(db.String(36), unique=True, nullable=False)
+    name = db.Column(db.String(64), unique=True, nullable=False)
+    fs_uuid = db.Column(db.String(64), index=True)
+    serial = db.Column(db.String(128))
+    model = db.Column(db.String(128))
+    capacity_bytes = db.Column(db.BigInteger)
+    first_seen = db.Column(db.DateTime, default=datetime.utcnow)
+    last_seen = db.Column(db.DateTime)
+    present = db.Column(db.Boolean, default=False, nullable=False)
+    device_path = db.Column(db.String(64))
+    bay = db.Column(db.String(32))
+    last_sync_at = db.Column(db.DateTime)
+    last_sync_status = db.Column(db.String(16))
+    last_scrub_at = db.Column(db.DateTime)
+    used_bytes = db.Column(db.BigInteger)
+    free_bytes = db.Column(db.BigInteger)
+    notes = db.Column(db.Text)
+
+    nights = db.relationship(
+        "DriveNight", back_populates="drive", cascade="all, delete-orphan",
+        order_by="DriveNight.night.desc()",
+    )
+
+    def to_dict(self, include_nights: bool = False) -> dict:
+        d = {
+            "id": self.id,
+            "uuid": self.uuid,
+            "name": self.name,
+            "fs_uuid": self.fs_uuid,
+            "serial": self.serial,
+            "model": self.model,
+            "capacity_bytes": self.capacity_bytes,
+            "first_seen": _iso(self.first_seen),
+            "last_seen": _iso(self.last_seen),
+            "present": bool(self.present),
+            "device_path": self.device_path,
+            "bay": self.bay,
+            "last_sync_at": _iso(self.last_sync_at),
+            "last_sync_status": self.last_sync_status,
+            "last_scrub_at": _iso(self.last_scrub_at),
+            "used_bytes": self.used_bytes,
+            "free_bytes": self.free_bytes,
+            "notes": self.notes or "",
+            "night_count": len([n for n in self.nights if n.status == "ok"]),
+            "newest_night": _date(max((n.night for n in self.nights if n.status == "ok"), default=None)),
+            "oldest_night": _date(min((n.night for n in self.nights if n.status == "ok"), default=None)),
+        }
+        if include_nights:
+            d["nights"] = [n.to_dict() for n in self.nights]
+        return d
+
+
+class DriveNight(db.Model):
+    """One night's backup folder on one drive."""
+    __tablename__ = "drive_nights"
+    __table_args__ = (db.UniqueConstraint("drive_id", "night", name="uq_drive_night"),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    drive_id = db.Column(db.Integer, db.ForeignKey("drives.id", ondelete="CASCADE"), nullable=False, index=True)
+    night = db.Column(db.Date, nullable=False)
+    size_bytes = db.Column(db.BigInteger)
+    file_count = db.Column(db.Integer)
+    copied_at = db.Column(db.DateTime)
+    verified_at = db.Column(db.DateTime)
+    status = db.Column(db.String(16), default="ok")  # ok | corrupt | missing | partial
+    manifest_sha256 = db.Column(db.String(64))
+    detail = db.Column(db.Text)
+
+    drive = db.relationship("Drive", back_populates="nights")
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "drive_id": self.drive_id,
+            "night": _date(self.night),
+            "size_bytes": self.size_bytes,
+            "file_count": self.file_count,
+            "copied_at": _iso(self.copied_at),
+            "verified_at": _iso(self.verified_at),
+            "status": self.status,
+            "detail": self.detail or "",
+        }
+
+
+# ── Source nights on headset ──────────────────────────────────────────────
+
+class SourceNight(db.Model):
+    """A /home/pgbackups/YYYY-MM-DD folder written by the 02:00 refresh."""
+    __tablename__ = "source_nights"
+
+    id = db.Column(db.Integer, primary_key=True)
+    night = db.Column(db.Date, unique=True, nullable=False)
+    path = db.Column(db.String(512), nullable=False)
+    size_bytes = db.Column(db.BigInteger)
+    file_count = db.Column(db.Integer)
+    databases = db.Column(db.Text)        # JSON list of db names (from *.dump)
+    log_status = db.Column(db.String(16), default="unknown")  # done | failed | running | unknown
+    valid = db.Column(db.Boolean, default=False, nullable=False)
+    checked_at = db.Column(db.DateTime)
+    sums_origin = db.Column(db.String(16))  # script | app
+    dir_mtime = db.Column(db.Float)
+    present = db.Column(db.Boolean, default=True, nullable=False)  # still on headset?
+    detail = db.Column(db.Text)            # JSON: {"problems": [...], "sums": {...}, "toc": {...}}
+
+    @property
+    def database_list(self) -> list:
+        try:
+            return json.loads(self.databases or "[]")
+        except (ValueError, TypeError):
+            return []
+
+    @property
+    def detail_dict(self) -> dict:
+        try:
+            v = json.loads(self.detail or "{}")
+            return v if isinstance(v, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+
+    def to_dict(self) -> dict:
+        det = self.detail_dict
+        return {
+            "id": self.id,
+            "night": _date(self.night),
+            "path": self.path,
+            "size_bytes": self.size_bytes,
+            "file_count": self.file_count,
+            "databases": self.database_list,
+            "log_status": self.log_status,
+            "valid": bool(self.valid),
+            "present": bool(self.present),
+            "checked_at": _iso(self.checked_at),
+            "sums_origin": self.sums_origin,
+            "problems": det.get("problems", []),
+        }
+
+
+# ── Jobs ──────────────────────────────────────────────────────────────────
+
+class Job(db.Model):
+    __tablename__ = "jobs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    kind = db.Column(db.String(32), nullable=False, index=True)
+    handler = db.Column(db.String(64), nullable=False)
+    drive_id = db.Column(db.Integer, db.ForeignKey("drives.id", ondelete="SET NULL"), nullable=True)
+    night = db.Column(db.Date, nullable=True)
+    params = db.Column(db.Text)  # JSON
+    trigger = db.Column(db.String(16), default="manual")  # schedule | insert | manual
+    status = db.Column(db.String(16), default="queued", index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    started_at = db.Column(db.DateTime)
+    finished_at = db.Column(db.DateTime)
+    summary = db.Column(db.String(512))
+    progress = db.Column(db.Integer, default=0)
+    cancel_requested = db.Column(db.Boolean, default=False, nullable=False)
+
+    drive = db.relationship("Drive")
+
+    @property
+    def params_dict(self) -> dict:
+        try:
+            v = json.loads(self.params or "{}")
+            return v if isinstance(v, dict) else {}
+        except (ValueError, TypeError):
+            return {}
+
+    def to_dict(self) -> dict:
+        dur = None
+        if self.started_at:
+            dur = ((self.finished_at or datetime.utcnow()) - self.started_at).total_seconds()
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "drive_id": self.drive_id,
+            "drive_name": self.drive.name if self.drive else None,
+            "night": _date(self.night),
+            "params": self.params_dict,
+            "trigger": self.trigger,
+            "status": self.status,
+            "created_at": _iso(self.created_at),
+            "started_at": _iso(self.started_at),
+            "finished_at": _iso(self.finished_at),
+            "duration_s": dur,
+            "summary": self.summary or "",
+            "progress": self.progress or 0,
+            "cancel_requested": bool(self.cancel_requested),
+        }
+
+
+class JobLog(db.Model):
+    __tablename__ = "job_logs"
+
+    id = db.Column(db.Integer, primary_key=True)
+    job_id = db.Column(db.Integer, db.ForeignKey("jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    ts = db.Column(db.DateTime, default=datetime.utcnow)
+    level = db.Column(db.String(8), default="INFO")
+    message = db.Column(db.Text)
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "ts": _iso(self.ts), "level": self.level, "message": self.message}
+
+
+# ── Verification results ──────────────────────────────────────────────────
+
+class VerifyResult(db.Model):
+    __tablename__ = "verify_results"
+
+    id = db.Column(db.Integer, primary_key=True)
+    job_id = db.Column(db.Integer, db.ForeignKey("jobs.id", ondelete="SET NULL"), index=True)
+    night = db.Column(db.Date)
+    drive_id = db.Column(db.Integer, db.ForeignKey("drives.id", ondelete="SET NULL"), nullable=True)
+    database = db.Column(db.String(128))
+    ok = db.Column(db.Boolean, default=False)
+    restored_name = db.Column(db.String(128))
+    reference_name = db.Column(db.String(128))
+    tables_expected = db.Column(db.Integer)
+    tables_restored = db.Column(db.Integer)
+    tables_reference = db.Column(db.Integer)
+    rows_restored = db.Column(db.BigInteger)
+    rows_reference = db.Column(db.BigInteger)
+    size_restored = db.Column(db.BigInteger)
+    size_reference = db.Column(db.BigInteger)
+    mismatches = db.Column(db.Text)  # JSON list
+    detail = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+    drive = db.relationship("Drive")
+
+    def to_dict(self) -> dict:
+        try:
+            mm = json.loads(self.mismatches or "[]")
+        except (ValueError, TypeError):
+            mm = []
+        return {
+            "id": self.id,
+            "job_id": self.job_id,
+            "night": _date(self.night),
+            "drive_id": self.drive_id,
+            "drive_name": self.drive.name if self.drive else None,
+            "database": self.database,
+            "ok": bool(self.ok),
+            "restored_name": self.restored_name,
+            "reference_name": self.reference_name,
+            "tables_expected": self.tables_expected,
+            "tables_restored": self.tables_restored,
+            "tables_reference": self.tables_reference,
+            "rows_restored": self.rows_restored,
+            "rows_reference": self.rows_reference,
+            "size_restored": self.size_restored,
+            "size_reference": self.size_reference,
+            "mismatches": mm,
+            "detail": self.detail or "",
+            "created_at": _iso(self.created_at),
+        }
+
+
+# ── Event feed (mirror of what goes to syslog) ────────────────────────────
+
+class Event(db.Model):
+    __tablename__ = "events"
+
+    id = db.Column(db.Integer, primary_key=True)
+    ts = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+    level = db.Column(db.String(8), default="INFO")
+    code = db.Column(db.String(48))
+    message = db.Column(db.Text)
+
+    def to_dict(self) -> dict:
+        return {"id": self.id, "ts": _iso(self.ts), "level": self.level,
+                "code": self.code, "message": self.message}

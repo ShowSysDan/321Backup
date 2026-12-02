@@ -1,0 +1,77 @@
+"""
+Minimal startup configuration.
+
+Only SECRET_KEY and DATABASE_URL live here (plus a few dev conveniences).
+Every operational setting is stored in the SQLite app_settings table and
+edited at /settings — see app/services/settings_service.py.
+
+The app's own database is deliberately SQLite and deliberately NOT the
+PostgreSQL cluster that 321Backup backs up and restores into: the local test
+cluster is dropped and rebuilt every night, and the app has to keep working
+(and keep showing what is on the SSDs) when PostgreSQL is broken.
+"""
+import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _truthy(v: str | None) -> bool:
+    return (v or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+class Config:
+    SECRET_KEY = os.environ.get("SECRET_KEY", "change-me-in-production")
+    SQLALCHEMY_TRACK_MODIFICATIONS = False
+    SQLALCHEMY_ENGINE_OPTIONS = {"connect_args": {"timeout": 30, "check_same_thread": False}}
+    # Start the scheduler / job runner / drive poller. Tests turn this off.
+    START_BACKGROUND = True
+    # First-boot seed overrides (env → DB on first start only), e.g. DRIVE_BACKEND=sim
+    SEED_FROM_ENV = True
+
+    @classmethod
+    def init_app(cls, app):
+        uri = app.config.get("SQLALCHEMY_DATABASE_URI") or ""
+        if uri.startswith("sqlite:///"):
+            db_path = Path(uri.replace("sqlite:///", "", 1))
+            if str(db_path) != ":memory:":
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+
+
+class DevelopmentConfig(Config):
+    DEBUG = True
+    SQLALCHEMY_DATABASE_URI = os.environ.get(
+        "DATABASE_URL", f"sqlite:///{BASE_DIR / 'devdata' / '321backup_dev.db'}"
+    )
+
+
+class ProductionConfig(Config):
+    DEBUG = False
+    SQLALCHEMY_DATABASE_URI = os.environ.get(
+        "DATABASE_URL", "sqlite:////var/lib/321backup/321backup.db"
+    )
+
+    @classmethod
+    def init_app(cls, app):
+        if app.config.get("SECRET_KEY") in (None, "", "change-me-in-production"):
+            raise RuntimeError("SECRET_KEY must be set to a random value in production (.env).")
+        super().init_app(app)
+
+
+class TestConfig(Config):
+    TESTING = True
+    START_BACKGROUND = False
+    SEED_FROM_ENV = False
+    SQLALCHEMY_DATABASE_URI = "sqlite://"
+    SQLALCHEMY_ENGINE_OPTIONS = {
+        "connect_args": {"check_same_thread": False},
+        "poolclass": __import__("sqlalchemy.pool", fromlist=["StaticPool"]).StaticPool,
+    }
+
+
+config = {
+    "development": DevelopmentConfig,
+    "production": ProductionConfig,
+    "testing": TestConfig,
+    "default": DevelopmentConfig,
+}
