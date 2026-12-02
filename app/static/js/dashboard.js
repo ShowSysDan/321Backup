@@ -1,0 +1,431 @@
+/**
+ * Dashboard: renders /api/status (embedded on first load, then polled every 5 s).
+ * All DOM is built with B321.el / textContent.
+ */
+(() => {
+  'use strict';
+  const B = window.B321;
+  const { el, icon, clear, setText } = B;
+  const BAYS = 4;
+  const RUN_LABELS = {
+    drive_poll: 'Dock poll',
+    daily_sync: 'Daily sync',
+    weekly_verify: 'Weekly verify restore',
+    kuma_heartbeat: 'Uptime Kuma heartbeat',
+    events_trim: 'Event log trim',
+  };
+  const KIND_LABELS = {
+    drive: null,
+    blank: 'Blank drive',
+    foreign: 'Foreign drive',
+    unrecognized: 'Unrecognized 321Backup drive',
+  };
+  const initModalEl = document.getElementById('initModal');
+  const initModal = initModalEl ? new bootstrap.Modal(initModalEl) : null;
+  let initDevice = null;
+
+  // ── Helpers ─────────────────────────────────────────────────────────────
+  function show(node, on) { if (node) node.classList.toggle('d-none', !on); }
+
+  function kv(label, valueNode) {
+    return el('div', { class: 'd-flex justify-content-between gap-2 small' }, [
+      el('span', { class: 'text-secondary', text: label }),
+      valueNode instanceof Node ? valueNode : el('span', { class: 'text-end tabular', text: valueNode ?? '—' }),
+    ]);
+  }
+
+  function removalIndicator(safe) {
+    return safe
+      ? el('div', { class: 'removal-indicator safe' }, [icon('check-circle-fill', 'me-1'), 'SAFE TO REMOVE'])
+      : el('div', { class: 'removal-indicator in-use' }, [icon('exclamation-octagon-fill', 'me-1'), 'IN USE — DO NOT REMOVE']);
+  }
+
+  function capacityBar(drive, dev) {
+    const cap = Number(drive.capacity_bytes || dev.size_bytes || 0);
+    const wrap = el('div', { class: 'my-2' });
+    if (!cap || drive.free_bytes === null || drive.free_bytes === undefined) {
+      wrap.appendChild(el('div', { class: 'small text-secondary', text: `Capacity ${B.fmtBytes(cap || null)} — space not measured yet` }));
+      return wrap;
+    }
+    const free = Number(drive.free_bytes);
+    const used = Number(drive.used_bytes ?? Math.max(0, cap - free));
+    const reserve = Math.min(Number(drive.reserve_bytes || 0), free);
+    const usable = Math.max(0, free - reserve);
+    const pct = (n) => `${Math.max(0, Math.min(100, (n / cap) * 100)).toFixed(2)}%`;
+    const bar = el('div', { class: 'progress cap-bar', role: 'img',
+      'aria-label': `Used ${B.fmtBytes(used)} of ${B.fmtBytes(cap)}` }, [
+      el('div', { class: 'progress-bar bg-info', style: { width: pct(used) }, title: `Used ${B.fmtBytes(used)}` }),
+      el('div', { class: 'progress-bar bg-success bg-opacity-50', style: { width: pct(usable) }, title: `Free for backups ${B.fmtBytes(usable)}` }),
+      el('div', { class: 'progress-bar cap-reserve', style: { width: pct(reserve) }, title: `Reserve ${B.fmtBytes(reserve)}` }),
+    ]);
+    wrap.append(bar, el('div', { class: 'cap-legend d-flex flex-wrap gap-2 mt-1' }, [
+      el('span', {}, [el('span', { class: 'sw bg-info' }), `used ${B.fmtBytes(used)}`]),
+      el('span', {}, [el('span', { class: 'sw bg-success bg-opacity-50' }), `free ${B.fmtBytes(usable)}`]),
+      el('span', {}, [el('span', { class: 'sw cap-reserve', style: { background: 'rgba(255,193,7,0.45)' } }),
+        `reserve ${drive.reserve_percent ?? ''}%`]),
+      el('span', { class: 'ms-auto text-secondary', text: `of ${B.fmtBytes(cap)}` }),
+    ]));
+    return wrap;
+  }
+
+  function bayHeader(dev, idx) {
+    return el('div', { class: 'card-header d-flex align-items-center gap-2' }, [
+      icon('device-ssd'),
+      el('span', { class: 'fw-semibold text-nowrap', text: dev && dev.bay ? `Bay ${dev.bay}` : `Slot ${idx + 1}` }),
+      dev ? el('span', { class: 'ms-auto font-monospace small text-secondary text-truncate min-w-0',
+        title: dev.dev_path || '', text: dev.dev_path || '' }) : null,
+    ]);
+  }
+
+  // ── Dock cards ──────────────────────────────────────────────────────────
+  function driveCard(dev, idx) {
+    const d = dev.drive;
+    const safe = !!dev.safe_to_remove;
+    const busy = !!dev.busy;
+    const card = el('div', { class: `card tile bay-card ${safe ? 'border-success' : 'border-danger'}` });
+    card.appendChild(bayHeader(dev, idx));
+    const body = el('div', { class: 'card-body d-flex flex-column gap-1' });
+    body.appendChild(el('div', { class: 'd-flex align-items-baseline gap-2' }, [
+      el('a', { class: 'drive-name text-warning text-decoration-none text-nowrap', href: `/drives/${d.id}`, text: d.name }),
+      d.notes ? el('span', { class: 'small text-secondary text-truncate min-w-0', title: d.notes, text: d.notes }) : null,
+    ]));
+    body.appendChild(el('div', { class: 'dev-meta', text: [dev.model || d.model, dev.serial || d.serial].filter(Boolean).join(' · ') || '—' }));
+    body.appendChild(capacityBar(d, dev));
+    body.appendChild(kv('Nights', `${d.night_count ?? 0}`));
+    body.appendChild(kv('Newest', d.newest_night || '—'));
+    body.appendChild(kv('Oldest', d.oldest_night || '—'));
+    const syncNode = el('span', { class: 'd-flex align-items-center gap-1' }, [
+      d.last_sync_status ? B.statusBadge(d.last_sync_status) : null,
+      el('span', { class: 'tabular', text: d.last_sync_at ? B.fmtAgo(d.last_sync_at) : 'never', title: d.last_sync_at ? B.fmtDate(d.last_sync_at, true) : '' }),
+    ]);
+    body.appendChild(kv('Last sync', syncNode));
+    body.appendChild(el('div', { class: 'mt-2' }, [removalIndicator(safe)]));
+    body.appendChild(el('div', { class: 'd-flex flex-wrap gap-1 mt-2' }, [
+      el('button', { class: 'btn btn-sm btn-outline-warning', dataset: { driveAction: 'sync', driveId: d.id, driveName: d.name },
+        disabled: busy, title: 'Copy every new night to this drive now' }, [icon('arrow-repeat', 'me-1'), 'Sync now']),
+      el('button', { class: 'btn btn-sm btn-outline-info', dataset: { driveAction: 'scrub', driveId: d.id, driveName: d.name },
+        disabled: busy, title: 'Re-hash and re-read every night on this drive' }, [icon('shield-check', 'me-1'), 'Verify files']),
+      el('button', { class: 'btn btn-sm btn-outline-secondary ms-auto', dataset: { driveAction: 'eject', driveId: d.id, driveName: d.name },
+        disabled: busy, title: 'Make sure the drive is unmounted' }, [icon('eject', 'me-1'), 'Eject']),
+    ]));
+    card.appendChild(body);
+    return card;
+  }
+
+  function otherCard(dev, idx) {
+    const safe = !!dev.safe_to_remove;
+    const kind = dev.kind || 'blank';
+    const card = el('div', { class: `card tile bay-card ${kind === 'blank' ? 'border-secondary' : 'border-warning'}` });
+    card.appendChild(bayHeader(dev, idx));
+    const body = el('div', { class: 'card-body d-flex flex-column gap-1' });
+    body.appendChild(el('div', { class: 'drive-name', text: KIND_LABELS[kind] || kind }));
+    body.appendChild(el('div', { class: 'dev-meta', text: [dev.model, dev.serial].filter(Boolean).join(' · ') || '—' }));
+    body.appendChild(kv('Size', B.fmtBytes(dev.size_bytes)));
+    body.appendChild(kv('Filesystem', [dev.fs_type, dev.fs_label].filter(Boolean).join(' ') || 'none'));
+    if (kind === 'unrecognized') {
+      body.appendChild(el('div', { class: 'small text-warning', text: 'Has a 321Backup label but its marker could not be read.' }));
+    }
+    body.appendChild(el('div', { class: 'mt-2' }, [removalIndicator(safe)]));
+    body.appendChild(el('div', { class: 'd-flex gap-1 mt-2' }, [
+      el('button', { class: 'btn btn-sm btn-outline-danger', disabled: !!dev.busy,
+        onclick: () => openInit(dev) }, [icon('eraser', 'me-1'), 'Initialize…']),
+    ]));
+    card.appendChild(body);
+    return card;
+  }
+
+  function emptyCard(idx) {
+    const card = el('div', { class: 'card tile bay-card bay-empty border-secondary' });
+    card.appendChild(bayHeader(null, idx));
+    card.appendChild(el('div', { class: 'card-body text-center text-secondary d-flex flex-column justify-content-center' }, [
+      icon('inbox', 'fs-2'), el('div', { class: 'small', text: 'Empty' }),
+    ]));
+    return card;
+  }
+
+  function renderDock(devices) {
+    const dock = clear(document.getElementById('dock'));
+    const n = Math.max(BAYS, devices.length);
+    for (let i = 0; i < n; i++) {
+      const dev = devices[i];
+      let card;
+      if (!dev) card = emptyCard(i);
+      else if (dev.kind === 'drive' && dev.drive) card = driveCard(dev, i);
+      else card = otherCard(dev, i);
+      dock.appendChild(el('div', { class: 'col-12 col-sm-6 col-xl-3' }, [card]));
+    }
+  }
+
+  // ── Other panels ────────────────────────────────────────────────────────
+  function renderHealth(h) {
+    const banner = document.getElementById('health-banner');
+    if (!h) { show(banner, false); return; }
+    banner.classList.remove('alert-success', 'alert-danger');
+    banner.classList.add(h.ok ? 'alert-success' : 'alert-danger');
+    document.getElementById('health-icon').className = `bi ${h.ok ? 'bi-heart-pulse-fill' : 'bi-exclamation-triangle-fill'}`;
+    setText('health-text', h.ok ? h.message : `Attention: ${h.message}`);
+    show(banner, true);
+  }
+
+  function renderHold(hold) {
+    const banner = document.getElementById('hold-banner');
+    const on = !!(hold && hold.on);
+    show(banner, on);
+    if (!on) return;
+    setText('hold-reason', hold.reason || 'no reason given');
+    setText('hold-since', hold.since ? `${B.fmtDate(hold.since)} (${B.fmtAgo(hold.since)})` : 'unknown');
+    show(document.getElementById('hold-unpatched'), !hold.script_patched);
+  }
+
+  function logBox(lines, cls) {
+    const box = el('div', { class: `log-box ${cls || ''}` });
+    if (!lines || !lines.length) box.appendChild(el('span', { class: 'text-secondary', text: 'no log lines yet' }));
+    (lines || []).forEach((ln) => {
+      box.appendChild(el('div', { class: `log-line lvl-${ln.level}` }, [
+        el('span', { class: 'log-ts', text: B.fmtDate(ln.ts, true) }), ln.message,
+      ]));
+    });
+    return box;
+  }
+
+  function renderCurrentJob(job, queued) {
+    const box = clear(document.getElementById('current-job'));
+    setText('queued-count', queued && queued.length ? `${queued.length} queued` : '');
+    if (!job) {
+      box.appendChild(el('div', { class: 'text-secondary d-flex align-items-center gap-2' }, [icon('cup-hot'), 'Idle — no job running.']));
+      if (queued && queued.length) {
+        const ul = el('ul', { class: 'small mt-2 mb-0' });
+        queued.forEach((q) => ul.appendChild(el('li', {}, [
+          el('a', { href: `/jobs/${q.id}`, text: `#${q.id} ${q.kind}` }), q.drive_name ? ` — ${q.drive_name}` : '',
+        ])));
+        box.appendChild(ul);
+      }
+      return;
+    }
+    box.appendChild(el('div', { class: 'd-flex flex-wrap align-items-center gap-2 mb-2' }, [
+      el('a', { class: 'fw-semibold', href: `/jobs/${job.id}`, text: `#${job.id} ${job.kind}` }),
+      job.drive_name ? el('span', { class: 'badge bg-dark border border-secondary', text: job.drive_name }) : null,
+      job.night ? el('span', { class: 'small text-secondary', text: job.night }) : null,
+      B.statusBadge(job.status),
+      el('span', { class: 'small text-secondary ms-auto', text: `running ${B.fmtDuration(job.duration_s)}` }),
+    ]));
+    const pct = Number(job.progress || 0);
+    box.appendChild(el('div', { class: 'progress mb-2', role: 'progressbar', 'aria-valuenow': pct, 'aria-valuemin': 0, 'aria-valuemax': 100 }, [
+      el('div', { class: 'progress-bar progress-bar-striped progress-bar-animated', style: { width: `${pct}%` }, text: `${pct}%` }),
+    ]));
+    box.appendChild(logBox(job.log, 'short'));
+    box.appendChild(el('div', { class: 'd-flex gap-2 mt-2' }, [
+      el('a', { class: 'btn btn-sm btn-outline-secondary', href: `/jobs/${job.id}` }, [icon('terminal', 'me-1'), 'Full log']),
+      el('button', { class: 'btn btn-sm btn-outline-danger', disabled: job.cancel_requested,
+        onclick: (ev) => B.action(ev.currentTarget, 'POST', `/api/jobs/${job.id}/cancel`, {}, 'Cancel requested').then(refresh) },
+      [icon('x-octagon', 'me-1'), job.cancel_requested ? 'Cancelling…' : 'Cancel']),
+    ]));
+  }
+
+  function renderRefresh(sn) {
+    const box = clear(document.getElementById('last-refresh'));
+    if (!sn) {
+      box.appendChild(el('div', { class: 'text-secondary small', text: 'No night folders found yet.' }));
+      return;
+    }
+    box.appendChild(el('div', { class: 'd-flex align-items-center gap-2 mb-2' }, [
+      el('a', { class: 'fs-5 fw-semibold text-decoration-none', href: `/nights/${sn.night}`, text: sn.night }),
+      B.statusBadge(sn.log_status),
+    ]));
+    box.appendChild(kv('Valid', el('span', { class: sn.valid ? 'text-success' : 'text-danger fw-semibold', text: sn.valid ? 'yes' : 'NO' })));
+    box.appendChild(kv('Size', B.fmtBytes(sn.size_bytes)));
+    box.appendChild(kv('Databases', `${(sn.databases || []).length}`));
+    box.appendChild(kv('Checked', sn.checked_at ? B.fmtAgo(sn.checked_at) : 'never'));
+    if (sn.problems && sn.problems.length) {
+      const ul = el('ul', { class: 'small text-danger mt-2 mb-0 ps-3' });
+      sn.problems.slice(0, 5).forEach((p) => ul.appendChild(el('li', { text: p })));
+      box.appendChild(ul);
+    }
+  }
+
+  function renderVerify(v) {
+    const box = clear(document.getElementById('last-verify'));
+    if (!v) {
+      box.appendChild(el('div', { class: 'text-secondary small', text: 'No verify restore has run yet.' }));
+    } else {
+      box.appendChild(el('div', { class: 'd-flex align-items-center gap-2 mb-2' }, [
+        el('a', { class: 'fw-semibold', href: `/jobs/${v.job.id}`, text: `#${v.job.id}` }),
+        B.statusBadge(v.job.status),
+      ]));
+      box.appendChild(kv('Night', v.night || '—'));
+      box.appendChild(kv('Drive', v.job.drive_name || '—'));
+      box.appendChild(kv('Databases OK', v.databases ? `${v.ok} / ${v.databases}` : '—'));
+      box.appendChild(kv('Finished', v.job.finished_at ? B.fmtAgo(v.job.finished_at) : '—'));
+      if (v.job.summary) box.appendChild(el('div', { class: 'small text-secondary mt-2', text: v.job.summary }));
+    }
+    box.appendChild(el('a', { class: 'btn btn-sm btn-outline-success mt-2', href: '/verify' }, [icon('clock-history', 'me-1'), 'History']));
+  }
+
+  function renderSyncs(drives) {
+    const tb = clear(document.getElementById('last-syncs'));
+    if (!drives || !drives.length) {
+      tb.appendChild(el('tr', {}, [el('td', { colspan: 4, class: 'text-secondary small', text: 'No drives initialized yet.' })]));
+      return;
+    }
+    drives.forEach((d) => {
+      tb.appendChild(el('tr', {}, [
+        el('td', {}, [el('a', { href: `/drives/${d.id}`, text: d.name })]),
+        el('td', { class: 'small' }, d.present
+          ? [el('span', { class: 'text-success' }, [icon('hdd-rack', 'me-1'), 'dock'])]
+          : [el('span', { class: 'text-secondary', title: d.last_seen ? `last seen ${B.fmtDate(d.last_seen)}` : '' }, [icon('geo-alt', 'me-1'), 'offsite'])]),
+        el('td', { class: 'small tabular', title: d.last_sync_at ? B.fmtDate(d.last_sync_at, true) : '', text: d.last_sync_at ? B.fmtAgo(d.last_sync_at) : 'never' }),
+        el('td', {}, [d.last_sync_status ? B.statusBadge(d.last_sync_status) : el('span', { class: 'text-secondary', text: '—' })]),
+      ]));
+    });
+  }
+
+  function renderNextRuns(runs) {
+    const ul = clear(document.getElementById('next-runs'));
+    const keys = Object.keys(runs || {});
+    if (!keys.length) {
+      ul.appendChild(el('li', { class: 'text-secondary', text: 'Scheduler not running.' }));
+      return;
+    }
+    keys.forEach((k) => {
+      const iso = runs[k];
+      ul.appendChild(el('li', { class: 'd-flex justify-content-between gap-2 py-1 border-bottom border-secondary-subtle' }, [
+        el('span', { text: RUN_LABELS[k] || k }),
+        el('span', { class: 'text-end tabular', title: iso ? B.fmtDate(iso, true) : '' , text: iso ? `${B.fmtDate(iso)} (${B.fmtAgo(iso)})` : 'off' }),
+      ]));
+    });
+  }
+
+  function renderEvents(events) {
+    const box = clear(document.getElementById('events'));
+    if (!events || !events.length) {
+      box.appendChild(el('div', { class: 'text-secondary small', text: 'No events yet.' }));
+      return;
+    }
+    const cls = { ERROR: 'text-danger', WARNING: 'text-warning', INFO: 'text-info' };
+    events.forEach((e) => {
+      box.appendChild(el('div', { class: 'ev' }, [
+        el('div', { class: 'd-flex gap-2' }, [
+          el('span', { class: 'text-secondary tabular', title: B.fmtDate(e.ts, true), text: B.fmtAgo(e.ts) }),
+          el('span', { class: `fw-semibold ${cls[e.level] || ''}`, text: e.code || e.level }),
+        ]),
+        // The stored line starts with the code shown just above; don't repeat it.
+        el('div', { class: 'text-break', text: (e.message || '').startsWith(`${e.code} `)
+          ? e.message.slice(e.code.length + 1) : (e.message || '') }),
+      ]));
+    });
+  }
+
+  function renderErrors(errors) {
+    const box = document.getElementById('status-errors');
+    const entries = Object.entries(errors || {});
+    clear(box);
+    entries.forEach(([k, v]) => box.appendChild(el('div', {}, [el('strong', { text: `${k}: ` }), v])));
+    show(box, entries.length > 0);
+  }
+
+  function render(st) {
+    if (!st) return;
+    renderHealth(st.health);
+    renderHold(st.hold);
+    renderErrors(st.errors);
+    renderDock(st.devices || []);
+    renderCurrentJob(st.current_job, st.queued_jobs);
+    renderRefresh(st.latest_source);
+    renderVerify(st.last_verify);
+    renderSyncs(st.drives);
+    renderNextRuns(st.next_runs);
+    renderEvents(st.events);
+    setText('updated-at', new Date().toLocaleTimeString());
+  }
+
+  async function refresh() {
+    try {
+      render(await B.api('GET', '/api/status'));
+    } catch (e) {
+      renderErrors({ status: e.message });
+    }
+  }
+
+  // ── Initialize modal ────────────────────────────────────────────────────
+  const nameRe = /^[A-Za-z0-9_-]{1,12}$/;
+  const nameIn = document.getElementById('init-name');
+  const confIn = document.getElementById('init-confirm');
+  const goBtn = document.getElementById('btn-init-go');
+
+  const devConfIn = document.getElementById('init-confirm-device');
+
+  function deviceIdent(dev) {
+    return (dev && (dev.serial || dev.dev_path || dev.key)) || '';
+  }
+
+  function needsDeviceConfirm(dev) {
+    return !!dev && dev.kind !== 'blank';
+  }
+
+  function validateInit() {
+    const n = nameIn.value.trim();
+    const okName = nameRe.test(n);
+    nameIn.classList.toggle('is-invalid', n !== '' && !okName);
+    const okDev = !needsDeviceConfirm(initDevice) || devConfIn.value.trim() === deviceIdent(initDevice);
+    goBtn.disabled = !(okName && confIn.value.trim() === n && okDev);
+  }
+
+  function openInit(dev) {
+    initDevice = dev;
+    setText('init-dev', dev.dev_path || dev.key);
+    setText('init-devmeta', ` ${[dev.model, dev.serial, B.fmtBytes(dev.size_bytes)].filter(Boolean).join(' · ')}`);
+    const foreign = dev.kind !== 'blank';
+    show(document.getElementById('init-foreign-warning'), foreign);
+    show(document.getElementById('init-blank-note'), !foreign);
+    setText('init-fsinfo', [dev.fs_type, dev.fs_label].filter(Boolean).join(' ') || 'partitions');
+    show(document.getElementById('init-device-confirm-group'), foreign);
+    setText('init-device-ident-kind', dev.serial ? 'serial number' : 'device path');
+    setText('init-device-ident', deviceIdent(dev));
+    devConfIn.value = '';
+    nameIn.value = '';
+    confIn.value = '';
+    document.getElementById('init-notes').value = '';
+    validateInit();
+    initModal.show();
+  }
+
+  if (initModalEl) {
+    nameIn.addEventListener('input', validateInit);
+    confIn.addEventListener('input', validateInit);
+    devConfIn.addEventListener('input', validateInit);
+    initModalEl.addEventListener('shown.bs.modal', () => nameIn.focus());
+    document.getElementById('init-form').addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      if (!initDevice) return;
+      const res = await B.action(goBtn, 'POST', '/api/devices/initialize', {
+        device_key: initDevice.key,
+        name: nameIn.value.trim(),
+        confirm: confIn.value.trim(),
+        notes: document.getElementById('init-notes').value,
+        force: needsDeviceConfirm(initDevice),
+        confirm_device: needsDeviceConfirm(initDevice) ? devConfIn.value.trim() : '',
+      }, `Initializing ${nameIn.value.trim()}`);
+      if (res) {
+        initModal.hide();
+        refresh();
+      } else {
+        validateInit();
+      }
+    });
+  }
+
+  document.getElementById('btn-hold-release')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    await B.setHold(false);
+    btn.disabled = false;
+    refresh();
+  });
+  document.getElementById('btn-refresh')?.addEventListener('click', refresh);
+  B.bindDriveButtons(document.getElementById('dock'), refresh);
+
+  let initial = null;
+  try { initial = JSON.parse(document.getElementById('initial-status')?.textContent || 'null'); } catch (_e) { initial = null; }
+  if (initial) render(initial); else refresh();
+  B.poll(refresh, 5000);
+})();

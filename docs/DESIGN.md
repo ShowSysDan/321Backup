@@ -138,7 +138,8 @@ Drive(id PK, uuid str36 unique   # from /.321backup/drive.json, generated at ini
       first_seen, last_seen, present bool, device_path str64 nullable,
       bay str32 nullable,        # best-effort from by-path
       last_sync_at, last_sync_status str16 (ok|failed|skipped|partial),
-      last_scrub_at, used_bytes bigint, free_bytes bigint, notes text)
+      last_scrub_at, used_bytes bigint, free_bytes bigint, notes text,
+      prune_hold text nullable)  # set after a failed copy: automatic syncs stop pruning (5.8)
 
 DriveNight(id PK, drive_id FK, night date, size_bytes bigint, file_count int,
            copied_at, verified_at, status str16 (ok|corrupt|missing|partial),
@@ -269,7 +270,8 @@ Linux: `lsblk -J -b -o NAME,PATH,SERIAL,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,M
 (no root); candidates = TYPE disk whose TRAN in DRIVE_TRANSPORTS, not in DRIVE_EXCLUDE,
 and **none of whose partitions are mounted outside MOUNT_ROOT** (protects system disks).
 Root ops via `sudo -n /usr/local/sbin/321backup-helper <verb> <args>`:
-`mount <partdev> <mountdir>`, `umount <mountdir>`, `init <diskdev> <name> <owner>`.
+`mount <partdev> <mountdir>`, `umount <mountdir>`, `init <diskdev> <name> <owner> [<serial|-> <size_bytes>]`
+(with serial/size the helper refuses unless `lsblk` still reports exactly that disk).
 Helper validates: dev matches `^/dev/sd[a-z]+[0-9]*$` (or nvme pattern), mountdir under `/mnt/321backup/`,
 name `^[A-Za-z0-9_-]{1,12}$`, disk not holding any mounted fs, refuses if disk is the root/home device.
 Mount options: `noatime,nodev,nosuid,noexec`.
@@ -289,11 +291,21 @@ def poll(app) -> None
     # Unknown non-321 devices are kept in an in-memory list for the UI (blank drives).
 def current_devices() -> list[dict]   # in-memory snapshot for UI: device + matched Drive id + mounted + busy
 @contextmanager
-def mounted(app, drive: Drive) -> Iterator[str]   # mount, yield path, always unmount (even on error)
+def mounted(app, drive: Drive, *, holder="job"|"request", cancel_cb=None, wait_seconds=900) -> Iterator[str]
+    # mount, yield path, always unmount (even on error). Holders of one kind share a mount;
+    # a request (explorer) never joins a job's mount (DriveError); a job waits for request
+    # holders to let go, so remount() is never defeated by a busy explorer stream.
+def remount(app, drive) -> str      # raises DriveError if the cycle cannot really happen (callers
+                                    # must treat the data as unverified, never re-read the old mount)
+def held_by_request(drive) -> bool
 def read_marker(mount_path) -> dict|None; write_marker(mount_path, drive) -> None
-def run_initialize(ctx, device_key, name, notes="") -> str   # job handler: requires device present and NOT
-    # a 321 drive unless params['force']; initialize, mount, write marker + dirs, create Drive row
-def drive_root(mount_path) -> str   # <mount>/321backup ; nights at <root>/nights/<YYYY-MM-DD>/
+def run_initialize(ctx, device_key, name, notes="", force=False, expect=None) -> str
+    # job handler: requires device present and NOT a 321 drive unless force; `expect`
+    # ({serial,size_bytes,fs_uuid,model,kind} the operator confirmed) must still match at run
+    # time; initialize, mount, write marker + dirs, create Drive row
+def drive_root(mount_path, create=False) -> str   # <mount>/321backup ; nights at <root>/nights/<YYYY-MM-DD>/
+def nights_dir(mount_path, create=False) -> str; night_dir(mount_path, night) -> str
+    # all three refuse symlinks / non-directories / paths resolving outside the mount (DriveError)
 def safe_to_remove(drive) -> bool   # present and not mounted and not used by running/queued job
 ```
 Marker `/.321backup/drive.json`: `{"uuid","name","created_at","app":"321Backup","format":1}`.
@@ -309,13 +321,16 @@ def plan_sync(fs_total, fs_free, reserve_pct, on_drive: dict[date,int], candidat
     # and stop (older nights won't fit either without deleting newer). Nights pruned free their size.
 def run_sync(ctx, drive_id) -> str   # job handler:
     # 1 source.scan; eligible nights. 2 mount. 3 read drive's nights (dirs + manifest), remove stale *.partial dirs.
-    # 4 plan. if no copy → JobSkipped("nothing new"). 5 prune (rm -rf night dir, DriveNight row deleted, event NIGHT_PRUNED).
-    # 6 for each copy night: copy files to <night>.partial (shutil.copyfile chunked, cancel/progress),
-    #   write SHA256SUMS (source sums — script's or app-catalog's), fsync files+dir.
-    # 7 unmount+remount, verify_dir against source sums, pg_restore -l each dump, full_read if FULL_READ_VERIFY,
-    #   then write manifest.json, rename .partial → night, DriveNight ok, event NIGHT_COPIED.
-    #   Any verify failure → delete .partial, event ERROR, job failed (continue other nights? no: stop).
-    # 8 update Drive.last_sync_*, used/free; then if scrub due → submit scrub job.
+    # 4 plan (with Drive.prune_hold set and a non-manual trigger: plan WITHOUT pruning).
+    #   if no copy → JobSkipped("nothing new").
+    # 5 ONE NIGHT AT A TIME, newest first: delete its corrupt copy if any; prune planned oldest
+    #   nights only while statvfs says it does not fit yet (NIGHT_PRUNED); copy files to
+    #   <night>.partial (chunked, hashed against source sums), write SHA256SUMS, fsync;
+    #   unmount+remount (DriveError → copy deleted, failure — never verify via the old mount);
+    #   verify_dir, pg_restore -l, full_read if FULL_READ_VERIFY; manifest.json, rename, DriveNight ok,
+    #   NIGHT_COPIED, clear prune_hold.
+    #   FIRST copy/verify failure → delete .partial, ERROR event, set Drive.prune_hold, STOP (no more prunes).
+    # 6 update Drive.last_sync_*, used/free; then if scrub due → submit scrub job.
 ```
 `manifest.json`: `{"night","source_host","source_path","copied_at","verified_at","files":{name:{"size","sha256"}},
 "databases":[...], "toc":{db:{"server_version","pg_dump_version","table_count","archive_created"}}, "app_version", "format":1}`.
@@ -342,13 +357,21 @@ def compare(app, restored_db, reference_db, toc) -> dict
     # exact count(*) per table in both (quote_ident); pg_database_size both; missing tables;
     # tables with TABLE DATA in TOC but 0 rows restored while reference > 0.
 def set_hold(app, on: bool, reason="") -> None; hold_status(app) -> dict
+    # never overwrites/deletes an existing file that is not a hold flag; refuses paths inside
+    # SOURCE_ROOT / MOUNT_ROOT / SIM_DRIVE_ROOT or onto the app DB
+def refresh_conflict(app, now=None) -> str|None
+    # 01:45 until today's refresh is logged finished: verify restores are skipped/stopped and
+    # replace restores refused (they would race refresh-test-db.sh over the same databases)
 ```
 Identifier safety: db names only from the dump file names / TOC and must match `^[A-Za-z0-9_\-]{1,63}$`;
 always double-quote identifiers in SQL; never interpolate user text into shell (use argv lists).
 
 ### 5.11 `kuma.py`
 `push(app, status: 'up'|'down', msg: str, ping_ms=None)` GET `<KUMA_PUSH_URL>?status=..&msg=..&ping=` with
-3 s timeout via urllib (no extra deps); never raises. `health(app) -> (ok: bool, msg)`; `heartbeat(app)`.
+3 s timeout via urllib (no extra deps); never raises. `health(app) -> (ok: bool, msg)`; `heartbeat(app)`;
+`push_after_job(app, job)` (called by jobs._finish): pushes health()'s status with the job result in the
+message — job pushes and heartbeats always agree. health() also covers corrupt copies and failed scrubs,
+and a failed daily sync stops counting once that drive has a later good sync.
 
 ### 5.12 `scheduler.py`
 APScheduler BackgroundScheduler jobs: `drive_poll` (interval DRIVE_POLL_SECONDS), `daily_sync`
@@ -366,7 +389,9 @@ Pages: `/` dashboard · `/drives` · `/drives/<id>` · `/nights` (coverage matri
 `/verify` · `/settings`.
 
 JSON (`/api`, state-changing requests require `Content-Type: application/json` — CSRF guard
-like Leash, since there is no login):
+like Leash, since there is no login; plus a `TRUSTED_HOSTS` Host allowlist on every request,
+Origin/Referer must be trusted on writes, and `Sec-Fetch-Site: cross-site` API requests are refused —
+see app/routes/guard.py):
 ```
 GET  /api/status                      dashboard summary (drives, current job, last sync/verify, hold, health)
 GET  /api/devices                     dock snapshot (incl. blank drives)
@@ -376,7 +401,9 @@ POST /api/drives/<id>/sync            → job
 POST /api/drives/<id>/scrub           → job
 POST /api/drives/<id>/eject           unmount if mounted and not busy
 DELETE /api/drives/<id>               forget a drive that is not present
-POST /api/devices/initialize          {device_key, name, confirm} confirm must equal name
+POST /api/devices/initialize          {device_key, name, confirm, force?, confirm_device?} confirm must equal
+                                      name; a non-blank device also needs force=true and confirm_device =
+                                      its serial (or dev path); the job carries `expect` (identity) and re-checks
 GET  /api/nights                      source nights + per-drive presence
 POST /api/source/check                → job
 GET  /api/jobs?limit=&kind=, /api/jobs/<id>?after_log_id=   job + incremental log

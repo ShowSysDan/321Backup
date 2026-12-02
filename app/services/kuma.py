@@ -1,0 +1,262 @@
+"""
+Uptime Kuma push monitor.
+
+``push(app, "up"|"down", msg)`` sends ``GET <KUMA_PUSH_URL>?status=..&msg=..&ping=..``
+(3 s timeout, stdlib urllib). It never raises: reporting must not break the
+operation being reported. Any status/msg/ping already in the configured URL
+(Kuma's UI shows the URL with ``?status=up&msg=OK&ping=``) is replaced, other
+query parameters are kept. The push URL contains the monitor token, so it is
+never logged — only its host.
+
+``health(app)`` is the single source of truth for UP/DOWN. Both the
+heartbeat (scheduler, every KUMA_HEARTBEAT_MINUTES) and the push at the end of
+every sync/scrub/verify/restore job (``push_after_job``, called by
+jobs._finish) send ``health()``'s status — a job push only adds the job's
+result to the message. So Kuma never flaps (a skipped sync cannot report UP
+while backups are broken; a failed manual restore cannot report DOWN that the
+next heartbeat takes back). health() is DOWN when:
+
+  * the newest source night on headset is invalid/not eligible, or the newest
+    eligible night is older than 30 h (the 02:00 refresh stopped);
+  * a sync of the last scheduled daily run failed and that drive has not had a
+    good sync since (an insert or manual sync that worked clears it);
+  * the last verify restore failed;
+  * a drive holds a CORRUPT copy that a sync could replace (the night is still
+    on headset) or that a scrub found in the last CORRUPT_ALERT_DAYS days, or
+    the last scrub of a drive failed with no good sync/scrub of it since;
+  * no drive received a night within KUMA_STALE_HOURS.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, time as dtime, timedelta
+
+logger = logging.getLogger(__name__)
+
+TIMEOUT_SECONDS = 3
+MSG_MAX = 250
+SOURCE_STALE_HOURS = 30
+DAILY_BATCH_WINDOW = timedelta(hours=1)   # sync jobs queued by one daily run
+CORRUPT_ALERT_DAYS = 7                     # a corrupt copy nobody can replace stops alerting after this
+_GOOD = ("ok", "warning")
+_OWN_PARAMS = {"status", "msg", "ping"}
+
+
+def _push_url(base: str, status: str, msg: str, ping_ms) -> str:
+    parts = urllib.parse.urlsplit(base)
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+             if k not in _OWN_PARAMS]
+    ping = "" if ping_ms is None else str(int(round(float(ping_ms))))
+    query += [("status", status), ("msg", msg), ("ping", ping)]
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path,
+                                    urllib.parse.urlencode(query), parts.fragment))
+
+
+def push(app, status: str, msg: str, ping_ms=None) -> tuple[bool, str]:
+    """Push one status to Kuma. Returns (ok, detail); never raises."""
+    try:
+        base = (app.config.get("KUMA_PUSH_URL") or "").strip() if app is not None else ""
+        if not base:
+            return False, "no Uptime Kuma push URL configured"
+        status = "up" if status == "up" else "down"
+        text = " ".join(str(msg or "").split())[:MSG_MAX] or ("OK" if status == "up" else "problem")
+        url = _push_url(base, status, text, ping_ms)
+        host = urllib.parse.urlsplit(base).hostname or "?"
+        if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+            return False, "push URL must be http(s)"
+        version = app.config.get("APP_VERSION", "")
+        req = urllib.request.Request(url, method="GET", headers={"User-Agent": f"321Backup/{version}"})
+        try:
+            with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+                body = resp.read(4096).decode("utf-8", "replace")
+                code = resp.status
+        except urllib.error.HTTPError as exc:
+            body = exc.read(4096).decode("utf-8", "replace") if exc.fp else ""
+            detail = _kuma_msg(body) or exc.reason
+            logger.warning("kuma push to %s failed: HTTP %s %s", host, exc.code, detail)
+            return False, f"HTTP {exc.code}: {detail}"
+        except (urllib.error.URLError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            logger.warning("kuma push to %s failed: %s", host, reason)
+            return False, f"cannot reach {host}: {reason}"
+        try:
+            data = json.loads(body)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("ok") is False:
+            detail = _kuma_msg(body) or "rejected"
+            logger.warning("kuma push to %s rejected: %s", host, detail)
+            return False, f"Kuma rejected the push: {detail}"
+        return True, f"pushed {status} to {host} (HTTP {code})"
+    except Exception as exc:  # never raise into the caller
+        logger.exception("kuma push failed")
+        return False, f"push failed: {type(exc).__name__}: {exc}"
+
+
+def _kuma_msg(body: str) -> str:
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return body.strip()[:200]
+    if isinstance(data, dict):
+        return str(data.get("msg") or "")[:200]
+    return ""
+
+
+def _night_age_hours(night) -> float:
+    """Hours since the night's 02:00 (host local time) dump started."""
+    started = datetime.combine(night, dtime(2, 0))
+    return (datetime.now() - started).total_seconds() / 3600.0
+
+
+def _newest_good_night():
+    """Newest night with a good copy on any drive (None if none)."""
+    from sqlalchemy import func
+    from app import db
+    from app.models import DriveNight
+    return db.session.query(func.max(DriveNight.night)).filter(DriveNight.status == "ok").scalar()
+
+
+def health(app) -> tuple[bool, str]:
+    """Overall health for the heartbeat: (ok, one-line message). Needs an app context."""
+    from app.models import DriveNight, Job, SourceNight
+    from app.services import source
+
+    problems: list[str] = []
+    notes: list[str] = []
+
+    # Source nights on headset.
+    newest = (SourceNight.query.filter(SourceNight.present.is_(True))
+              .order_by(SourceNight.night.desc()).first())
+    eligible = source.eligible_nights(app)
+    if newest is None:
+        problems.append("no source nights on headset")
+    else:
+        if newest.log_status != "running" and (not eligible or eligible[0].night != newest.night):
+            why = "invalid" if not newest.valid else f"refresh {newest.log_status}"
+            problems.append(f"newest source night {newest.night.isoformat()} {why}")
+        if eligible:
+            age = _night_age_hours(eligible[0].night)
+            if age > SOURCE_STALE_HOURS:
+                problems.append(f"newest good source night {eligible[0].night.isoformat()} is {age:.0f} h old")
+            else:
+                notes.append(f"source {eligible[0].night.isoformat()}")
+        else:
+            problems.append("no eligible source night")
+
+    # Last scheduled daily sync run: a failure counts until that drive syncs fine again.
+    last_daily = (Job.query.filter(Job.kind == "sync", Job.trigger == "schedule",
+                                   Job.status.in_(("ok", "warning", "failed", "skipped")))
+                  .order_by(Job.created_at.desc()).first())
+    if last_daily is not None:
+        batch = Job.query.filter(Job.kind == "sync", Job.trigger == "schedule",
+                                 Job.created_at >= last_daily.created_at - DAILY_BATCH_WINDOW,
+                                 Job.created_at <= last_daily.created_at).all()
+        failed = [j for j in batch if j.status == "failed"
+                  and not _fixed_since(j, ("sync",), _GOOD + ("skipped",))]
+        if failed:
+            names = ", ".join(sorted({j.drive.name if j.drive else f"#{j.id}" for j in failed}))
+            problems.append(f"last daily sync failed ({names})")
+
+    # Last verify restore.
+    last_verify = (Job.query.filter(Job.kind == "verify_restore",
+                                    Job.status.in_(("ok", "warning", "failed", "skipped")))
+                   .order_by(Job.finished_at.desc(), Job.id.desc()).first())
+    if last_verify is not None and last_verify.status == "failed":
+        problems.append(f"last verify restore failed (job #{last_verify.id})")
+
+    # Corrupt copies and failed scrubs.
+    eligible_nights = {sn.night for sn in eligible}
+    recent = datetime.utcnow() - timedelta(days=CORRUPT_ALERT_DAYS)
+    corrupt = [r for r in DriveNight.query.filter(DriveNight.status == "corrupt").all()
+               if r.night in eligible_nights or (r.verified_at is not None and r.verified_at >= recent)]
+    if corrupt:
+        shown = ", ".join(f"{r.drive.name if r.drive else '?'} {r.night.isoformat()}"
+                          for r in sorted(corrupt, key=lambda r: r.night, reverse=True)[:4])
+        more = f" +{len(corrupt) - 4}" if len(corrupt) > 4 else ""
+        problems.append(f"corrupt cop{'y' if len(corrupt) == 1 else 'ies'}: {shown}{more}")
+    failed_scrubs = []
+    for drive_id in {j.drive_id for j in Job.query.filter(Job.kind == "scrub", Job.drive_id.isnot(None))
+                     .with_entities(Job.drive_id).all()}:
+        last = (Job.query.filter(Job.kind == "scrub", Job.drive_id == drive_id,
+                                 Job.status.in_(("ok", "warning", "failed")))
+                .order_by(Job.created_at.desc(), Job.id.desc()).first())
+        if last is not None and last.status == "failed" and not _fixed_since(last, ("sync", "scrub"), _GOOD):
+            failed_scrubs.append(last.drive.name if last.drive else f"#{last.id}")
+    if failed_scrubs:
+        problems.append(f"last scrub failed ({', '.join(sorted(failed_scrubs))})")
+
+    # Freshest copy on any drive.
+    try:
+        stale_h = int(app.config.get("KUMA_STALE_HOURS", 30))
+    except (TypeError, ValueError):
+        stale_h = 30
+    newest_copy = (DriveNight.query.filter(DriveNight.status == "ok", DriveNight.copied_at.isnot(None))
+                   .order_by(DriveNight.copied_at.desc()).first())
+    if newest_copy is None:
+        problems.append("no night has been copied to any drive")
+    elif datetime.utcnow() - newest_copy.copied_at > timedelta(hours=stale_h):
+        hours = (datetime.utcnow() - newest_copy.copied_at).total_seconds() / 3600
+        problems.append(f"no drive received a night for {hours:.0f} h")
+    else:
+        # Nights are copied newest first, so the last one copied is often an older back-fill:
+        # report the newest night held by any drive instead.
+        newest_held = (_newest_good_night() or newest_copy.night)
+        notes.append(f"newest copy {newest_held.isoformat()}")
+
+    if problems:
+        return False, "; ".join(problems)
+    return True, "OK: " + ", ".join(notes) if notes else "OK"
+
+
+def _fixed_since(job, kinds: tuple, statuses: tuple) -> bool:
+    """A later job of ``kinds`` for the same drive ended in ``statuses``."""
+    from app.models import Job
+    if job.drive_id is None:
+        return False
+    return Job.query.filter(Job.kind.in_(kinds), Job.drive_id == job.drive_id,
+                            Job.id > job.id, Job.status.in_(statuses)).first() is not None
+
+
+def push_after_job(app, job) -> tuple[bool, str]:
+    """Push at the end of a job: health()'s status, with the job's result in the message.
+    No-op without a push URL. Never raises."""
+    if not (app.config.get("KUMA_PUSH_URL") or "").strip():
+        return False, "no Uptime Kuma push URL configured"
+    try:
+        ok, msg = health(app)
+    except Exception as exc:
+        logger.exception("health check failed")
+        ok, msg = False, f"health check failed: {type(exc).__name__}"
+    what = f"{job.kind} #{job.id} {job.status}"
+    if job.status == "failed" and job.summary:
+        what += f": {job.summary}"
+    return push(app, "up" if ok else "down", f"{msg} | {what}")
+
+
+def heartbeat(app) -> tuple[bool, str]:
+    """Push current health. No-op (False, reason) when no push URL is set. Never raises."""
+    if not (app.config.get("KUMA_PUSH_URL") or "").strip():
+        return False, "no Uptime Kuma push URL configured"
+    try:
+        ok, msg = health(app)
+    except Exception as exc:
+        logger.exception("health check failed")
+        ok, msg = False, f"health check failed: {type(exc).__name__}"
+    return push(app, "up" if ok else "down", msg)
+
+
+def test_push(app) -> dict:
+    """Settings 'Test' button: push the current health now and report what happened."""
+    try:
+        ok_h, msg = health(app)
+    except Exception as exc:
+        logger.exception("health check failed")
+        ok_h, msg = False, f"health check failed: {type(exc).__name__}"
+    status = "up" if ok_h else "down"
+    ok, detail = push(app, status, f"test: {msg}")
+    return {"ok": ok, "message": detail, "status": status, "health": msg}

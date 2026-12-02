@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+{% block title %}Restore — 321Backup{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-auto"><i class="bi bi-arrow-counterclockwise me-2 text-secondary"></i>Restore</h2>
+</div>
+
+<div class="alert alert-info d-flex gap-2 small mb-3" role="note">
+  <i class="bi bi-info-circle-fill flex-shrink-0 mt-1"></i>
+  <div>Restores go into <strong>headset's local PostgreSQL only</strong>. 321Backup never connects to the
+    production cluster; pushing a restored database back to production is the manual step shown below.</div>
+</div>
+
+<div class="row g-3">
+  <div class="col-xl-7">
+    <form class="card tile mb-3" id="restore-form" novalidate>
+      <div class="card-header"><i class="bi bi-ui-checks me-1"></i><strong>Recovery restore</strong></div>
+      <div class="card-body">
+        <div class="row g-3">
+          <div class="col-md-6">
+            <label class="form-label fw-semibold" for="r-source">Source</label>
+            <select class="form-select" id="r-source">
+              <option value="headset">headset ({{ config.SOURCE_ROOT }})</option>
+              {% for d in drives %}
+              <option value="drive:{{ d.id }}" {% if not d.present %}disabled{% endif %}>
+                SSD {{ d.name }}{% if not d.present %} (offsite){% endif %}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label fw-semibold" for="r-night">Night</label>
+            <select class="form-select" id="r-night" data-preselect="{{ request.args.get('night', '') }}"></select>
+          </div>
+        </div>
+
+        <div class="mt-3">
+          <div class="d-flex align-items-center gap-2 mb-1">
+            <span class="form-label fw-semibold mb-0">Databases</span>
+            <button type="button" class="btn btn-xs btn-outline-secondary ms-auto" id="r-all">All</button>
+            <button type="button" class="btn btn-xs btn-outline-secondary" id="r-none">None</button>
+          </div>
+          <div id="r-dbs" class="d-flex flex-wrap gap-3 border rounded p-2"></div>
+        </div>
+
+        <fieldset class="mt-3">
+          <legend class="form-label fw-semibold fs-6 mb-1">Mode</legend>
+          <div class="form-check">
+            <input class="form-check-input" type="radio" name="r-mode" id="r-mode-suffix" value="suffix" checked>
+            <label class="form-check-label" for="r-mode-suffix">
+              <strong>Side by side</strong> <span class="badge bg-success">safe</span>
+              <div class="small text-secondary">Restores as <code>&lt;db&gt;_rYYYYMMDD</code> next to the test copy. Nothing existing is touched
+                (an older restore with the same name is replaced).</div>
+            </label>
+          </div>
+          <div class="form-check mt-1">
+            <input class="form-check-input" type="radio" name="r-mode" id="r-mode-replace" value="replace">
+            <label class="form-check-label" for="r-mode-replace">
+              <strong>Replace</strong> <span class="badge bg-danger">DANGER</span>
+              <div class="small text-secondary">Drops the local test databases with the same names and restores over them.
+                Testers using the test copy lose their connections and any changes they made.</div>
+            </label>
+          </div>
+          <div class="danger-zone rounded p-2 mt-2 d-none" id="r-replace-box">
+            <label class="form-label small fw-semibold text-danger mb-1" for="r-confirm">
+              Type <code>REPLACE</code> to overwrite the local test copy of the selected databases</label>
+            <input class="form-control form-control-sm font-monospace" id="r-confirm" autocomplete="off">
+          </div>
+        </fieldset>
+
+        <div class="form-check form-switch mt-3">
+          <input class="form-check-input" type="checkbox" id="r-globals">
+          <label class="form-check-label" for="r-globals"><strong>Include globals</strong>
+            <span class="small text-secondary d-block">Apply <code>globals.sql</code> (roles, tablespaces) first. Existing roles are kept.</span></label>
+        </div>
+        <div class="form-check form-switch mt-2">
+          <input class="form-check-input" type="checkbox" id="r-hold">
+          <label class="form-check-label" for="r-hold"><strong>Pause the 02:00 refresh (hold)</strong>
+            <span class="small text-secondary d-block">Writes the hold flag so tonight's refresh-test-db.sh run skips and does not
+              drop what you are restoring. Stays on until you release it here or on the dashboard.</span></label>
+        </div>
+        {% if hold and not hold.script_patched %}
+        <div class="alert alert-warning py-2 small mt-2 mb-0">
+          <i class="bi bi-exclamation-triangle me-1"></i>
+          refresh-test-db.sh does not check the hold flag yet — the hold has <strong>no effect</strong> until the one-line
+          patch in <code>docs/SCRIPT_PATCH.md</code> is applied.
+        </div>
+        {% endif %}
+      </div>
+      <div class="card-footer d-flex align-items-center gap-2">
+        <small class="text-secondary me-auto" id="r-summary"></small>
+        <button type="submit" class="btn btn-warning" id="r-submit"><i class="bi bi-play-fill me-1"></i>Start restore</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="col-xl-5">
+    <div class="card tile mb-3 {% if hold and hold.on %}border-warning{% endif %}">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-pause-circle text-warning"></i><strong>02:00 refresh hold</strong>
+      </div>
+      <div class="card-body small" id="hold-panel"
+           data-on="{{ 'true' if hold and hold.on else 'false' }}">
+        {% if hold is none %}
+          <span class="text-danger">Hold state unavailable.</span>
+        {% elif hold.on %}
+          <div class="fs-6 fw-bold text-warning mb-1"><i class="bi bi-pause-fill"></i> HELD</div>
+          <div>Reason: {{ hold.reason or '—' }}</div>
+          <div>Since: {% if hold.since %}<time data-utc="{{ hold.since }}">{{ hold.since }}</time>{% else %}—{% endif %}</div>
+        {% else %}
+          <div class="fs-6 fw-semibold text-success mb-1"><i class="bi bi-play-fill"></i> Not held — the refresh runs normally</div>
+        {% endif %}
+        {% if hold %}
+        <div class="text-secondary mt-1">Flag file: <code>{{ hold.path }}</code> ·
+          script {{ 'patched' if hold.script_patched else 'NOT patched' }}</div>
+        <div class="d-flex gap-2 mt-2">
+          {% if hold.on %}
+          <button class="btn btn-sm btn-warning" id="btn-hold-off"><i class="bi bi-play-circle me-1"></i>Release hold</button>
+          {% else %}
+          <button class="btn btn-sm btn-outline-warning" id="btn-hold-on"><i class="bi bi-pause-circle me-1"></i>Hold now</button>
+          {% endif %}
+        </div>
+        {% endif %}
+      </div>
+    </div>
+
+    <div class="card tile">
+      <div class="card-header"><i class="bi bi-cloud-upload me-1"></i><strong>Pushing a restored database to production (manual)</strong></div>
+      <div class="card-body small">
+        <p class="mb-2">Only when production itself must be recovered, after checking the restored copy. Run as a
+          role that may create databases on the production cluster (VIP <code>10.201.2.150</code>). Stop the
+          applications using it first.</p>
+        <div class="cmd-block mb-2" id="push-cmds"></div>
+        <button type="button" class="btn btn-xs btn-outline-secondary" id="btn-copy-cmds"><i class="bi bi-clipboard me-1"></i>Copy</button>
+        <p class="text-secondary mt-2 mb-0">321Backup never runs these. <code>--clean --if-exists</code> drops existing objects in the target first.</p>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/restore.js') }}"></script>
+{% endblock %}

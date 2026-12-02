@@ -1,0 +1,28 @@
+<div class="modal fade" id="driveEditModal" tabindex="-1" aria-labelledby="driveEditTitle" aria-hidden="true">
+  <div class="modal-dialog modal-fullscreen-sm-down">
+    <form class="modal-content" id="drive-edit-form" novalidate>
+      <div class="modal-header">
+        <h5 class="modal-title" id="driveEditTitle"><i class="bi bi-pencil me-2"></i>Edit drive</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="edit-drive-id">
+        <div class="mb-3">
+          <label class="form-label fw-semibold" for="edit-name">Name</label>
+          <input class="form-control font-monospace" id="edit-name" maxlength="12" autocomplete="off" required>
+          <div class="form-text">1–12 characters: letters, digits, <code>_</code> or <code>-</code>.
+            The marker on the drive is updated the next time it is mounted. The filesystem label keeps the old name.</div>
+        </div>
+        <div class="mb-1">
+          <label class="form-label fw-semibold" for="edit-notes">Notes</label>
+          <textarea class="form-control" id="edit-notes" rows="3" maxlength="2000"
+                    placeholder="where it is kept, who has it…"></textarea>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="submit" class="btn btn-primary" id="btn-edit-save"><i class="bi bi-check2 me-1"></i>Save</button>
+      </div>
+    </form>
+  </div>
+</div>

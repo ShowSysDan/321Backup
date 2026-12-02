@@ -35,6 +35,7 @@ _handlers: dict = {}
 _queue: "queue.Queue[int]" = queue.Queue()
 _worker: threading.Thread | None = None
 _current_job_id: int | None = None
+_cancel_flags: set[int] = set()
 _app = None
 _lock = threading.Lock()
 
@@ -101,11 +102,21 @@ class JobContext:
             db.session.commit()
 
     def cancel_requested(self) -> bool:
+        """True once cancel() was called for this job.
+
+        Live cancels are seen through the in-process flag set by cancel(). The DB flag is
+        read with a column query (never expire_all(), which would throw away attribute
+        changes the handler has not flushed yet), and only when the handler's session holds
+        no pending changes, so the check never flushes half-finished work."""
         from app import db
         from app.models import Job
-        db.session.expire_all()
-        job = db.session.get(Job, self.job_id)
-        return bool(job and job.cancel_requested)
+        if self.job_id in _cancel_flags:
+            return True
+        s = db.session
+        if s.new or s.dirty or s.deleted:
+            return False
+        val = s.query(Job.cancel_requested).filter(Job.id == self.job_id).scalar()
+        return bool(val)
 
     def check_cancel(self) -> None:
         if self.cancel_requested():
@@ -157,6 +168,7 @@ def cancel(job_id: int) -> bool:
         job.summary = "cancelled before start"
     else:
         job.cancel_requested = True
+        _cancel_flags.add(job_id)
     db.session.commit()
     return True
 
@@ -202,8 +214,8 @@ def _finish(job_id: int, status: str, summary: str) -> None:
     if job.kind in KUMA_KINDS and status != "cancelled":
         try:
             from app.services import kuma
-            kuma.push(_app, "down" if status == "failed" else "up",
-                      f"{job.kind} #{job.id} {status}: {job.summary}"[:200])
+            # Kuma always gets overall health (kuma.health); the job result is in the message.
+            kuma.push_after_job(_app, job)
         except Exception:
             logger.exception("kuma push after job %s failed", job_id)
 
@@ -243,6 +255,7 @@ def run_job_now(app, job_id: int) -> str:
         logger.error("job %s failed:\n%s", job_id, traceback.format_exc())
     finally:
         _current_job_id = None
+        _cancel_flags.discard(job_id)
     _finish(job_id, status, summary)
     return status
 

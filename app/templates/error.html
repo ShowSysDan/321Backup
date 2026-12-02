@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}{{ code }} — 321Backup{% endblock %}
+{% block content %}
+<div class="text-center py-5">
+  <div class="display-4 text-secondary">{{ code }}</div>
+  <p class="lead">{{ message }}</p>
+  <a class="btn btn-outline-warning" href="{{ url_for('main.index') }}"><i class="bi bi-speedometer2 me-1"></i>Dashboard</a>
+</div>
+{% endblock %}

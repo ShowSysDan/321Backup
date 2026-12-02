@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% from "_macros.html" import status_badge, ts %}
+{% block title %}Jobs — 321Backup{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-auto"><i class="bi bi-list-task me-2 text-secondary"></i>Jobs</h2>
+  <form class="d-flex flex-wrap gap-2" method="get" id="job-filter">
+    <select class="form-select form-select-sm w-auto" name="kind" aria-label="Kind" onchange="this.form.submit()">
+      <option value="">all kinds</option>
+      {% for k in kinds %}<option value="{{ k }}" {% if k == kind %}selected{% endif %}>{{ k }}</option>{% endfor %}
+    </select>
+    <select class="form-select form-select-sm w-auto" name="status" aria-label="Status" onchange="this.form.submit()">
+      <option value="">all statuses</option>
+      {% for s in statuses %}<option value="{{ s }}" {% if s == status %}selected{% endif %}>{{ s }}</option>{% endfor %}
+    </select>
+    <noscript><button class="btn btn-sm btn-secondary">Filter</button></noscript>
+  </form>
+</div>
+
+<div class="card tile">
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead>
+          <tr><th>#</th><th>Kind</th><th>Drive</th><th class="d-none d-md-table-cell">Trigger</th><th>Status</th>
+              <th>Created</th><th class="d-none d-sm-table-cell">Duration</th><th class="d-none d-lg-table-cell">Summary</th></tr>
+        </thead>
+        <tbody id="jobs-body" data-kind="{{ kind }}" data-status="{{ status }}">
+        {% for j in jobs %}
+          <tr>
+            <td><a href="{{ url_for('main.job_detail', job_id=j.id) }}">{{ j.id }}</a></td>
+            <td>{{ j.kind }}{% if j.night %}<div class="small text-secondary">{{ j.night }}</div>{% endif %}</td>
+            <td>{{ j.drive_name or '—' }}</td>
+            <td class="small d-none d-md-table-cell">{{ j.trigger }}</td>
+            <td>{{ status_badge(j.status) }}{% if j.status == 'running' %} <span class="small tabular">{{ j.progress }}%</span>{% endif %}</td>
+            <td class="small">{{ ts(j.created_at) }}</td>
+            <td class="small tabular d-none d-sm-table-cell">{{ j.duration_s | fmt_duration }}</td>
+            <td class="small text-break d-none d-lg-table-cell">{{ j.summary }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="8" class="text-secondary text-center py-4">No jobs{% if kind or status %} match the filter{% endif %}.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/jobs.js') }}"></script>
+{% endblock %}

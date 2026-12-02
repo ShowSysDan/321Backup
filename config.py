@@ -28,6 +28,10 @@ class Config:
     START_BACKGROUND = True
     # First-boot seed overrides (env → DB on first start only), e.g. DRIVE_BACKEND=sim
     SEED_FROM_ENV = True
+    # Host names / IPs the app answers to (comma-separated; "*" = no check). There is no
+    # login, so this is what stops DNS-rebinding pages from driving the API. None = only
+    # localhost and this machine's own names/addresses (app/routes/guard.py).
+    TRUSTED_HOSTS = os.environ.get("TRUSTED_HOSTS") or None
 
     @classmethod
     def init_app(cls, app):

@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% from "_macros.html" import status_badge, ts %}
+{% block title %}Drives — 321Backup{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-auto"><i class="bi bi-device-ssd me-2 text-secondary"></i>Drives</h2>
+  <span class="badge bg-success">{{ drives | selectattr('present') | list | length }} in dock</span>
+  <span class="badge bg-secondary">{{ drives | rejectattr('present') | list | length }} offsite</span>
+</div>
+
+<div class="card tile">
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead>
+          <tr>
+            <th>Name</th><th>Status</th><th>Nights</th><th class="d-none d-md-table-cell">Range</th>
+            <th>Used / free</th><th>Last sync</th><th class="d-none d-lg-table-cell">Last verify</th>
+            <th class="d-none d-lg-table-cell">Notes</th><th class="text-end">Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for d in drives %}
+          <tr data-drive-id="{{ d.id }}">
+            <td>
+              <a class="fw-semibold text-warning text-decoration-none" href="{{ url_for('main.drive_detail', drive_id=d.id) }}">{{ d.name }}</a>
+              <div class="small text-secondary">{{ d.model or '' }}{% if d.serial %} · {{ d.serial }}{% endif %}</div>
+            </td>
+            <td class="small">
+              {% if d.present %}
+                <span class="text-success"><i class="bi bi-hdd-rack me-1"></i>in dock{% if d.bay %} (bay {{ d.bay }}){% endif %}</span>
+                {% if d.busy %}<div><span class="badge bg-danger">in use</span></div>{% endif %}
+              {% else %}
+                <span class="text-secondary"><i class="bi bi-geo-alt me-1"></i>offsite since {{ ts(d.last_seen) }}</span>
+              {% endif %}
+            </td>
+            <td class="tabular">{{ d.night_count }}</td>
+            <td class="small tabular d-none d-md-table-cell">{% if d.oldest_night %}{{ d.oldest_night }} → {{ d.newest_night }}{% else %}—{% endif %}</td>
+            <td class="small tabular">{{ d.used_bytes | fmt_bytes }} / {{ d.free_bytes | fmt_bytes }}</td>
+            <td class="small">{{ ts(d.last_sync_at, ago=true) }} {% if d.last_sync_status %}{{ status_badge(d.last_sync_status) }}{% endif %}</td>
+            <td class="small d-none d-lg-table-cell">{{ ts(d.last_scrub_at, ago=true) }}</td>
+            <td class="small d-none d-lg-table-cell text-break">{{ d.notes }}</td>
+            <td class="text-end text-nowrap">
+              <button class="btn btn-xs btn-outline-secondary btn-edit" title="Rename / notes"
+                      data-drive-id="{{ d.id }}" data-name="{{ d.name }}" data-notes="{{ d.notes }}">
+                <i class="bi bi-pencil"></i></button>
+              {% if d.present %}
+              <button class="btn btn-xs btn-outline-warning" data-drive-action="sync" data-drive-id="{{ d.id }}"
+                      data-drive-name="{{ d.name }}" title="Sync now" {% if d.busy %}disabled{% endif %}><i class="bi bi-arrow-repeat"></i></button>
+              <button class="btn btn-xs btn-outline-info" data-drive-action="scrub" data-drive-id="{{ d.id }}"
+                      data-drive-name="{{ d.name }}" title="Verify files" {% if d.busy %}disabled{% endif %}><i class="bi bi-shield-check"></i></button>
+              <button class="btn btn-xs btn-outline-secondary" data-drive-action="eject" data-drive-id="{{ d.id }}"
+                      data-drive-name="{{ d.name }}" title="Eject" {% if d.busy %}disabled{% endif %}><i class="bi bi-eject"></i></button>
+              {% else %}
+              <button class="btn btn-xs btn-outline-danger btn-forget" data-drive-id="{{ d.id }}" data-name="{{ d.name }}"
+                      title="Forget this drive (removes it and its night records from the catalog)"><i class="bi bi-trash"></i></button>
+              {% endif %}
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="9" class="text-secondary text-center py-4">
+            No drives yet. Put an SSD in the dock and initialize it from the <a href="{{ url_for('main.index') }}">Dashboard</a>.
+          </td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+{% include "_drive_edit_modal.html" %}
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/drives.js') }}"></script>
+{% endblock %}

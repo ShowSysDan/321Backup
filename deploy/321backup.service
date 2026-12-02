@@ -1,0 +1,38 @@
+# /etc/systemd/system/321backup.service — written by install.sh (which replaces
+# /opt/321Backup with the real install folder). Keep these rules if you edit it:
+#
+#   * --workers 1: the job runner, drive poller and scheduler live inside the one
+#     worker process. A second worker would run a second scheduler and job queue,
+#     and two syncs could prune and copy the same drive at once. Never --preload.
+#   * gthread + --threads 8: a long CSV export or TOC request must not block the
+#     dashboard or the worker heartbeat (the default sync worker is killed after 30 s,
+#     taking a running copy job with it).
+#   * NO NoNewPrivileges=, PrivateTmp=, ProtectSystem=, ProtectHome=, PrivateDevices=
+#     or other mount-namespace options: drives are mounted through sudo and the
+#     privileged helper, which needs new privileges, and mounts made inside a private
+#     mount namespace would be invisible to (and stranded from) the rest of headset.
+[Unit]
+Description=321Backup - nightly dump copies to grab-and-go SSDs
+Documentation=file:///opt/321Backup/README.md file:///opt/321Backup/docs/OPERATIONS.md
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=backup321
+Group=backup321
+WorkingDirectory=/opt/321Backup
+EnvironmentFile=/opt/321Backup/.env
+Environment=PYTHONUNBUFFERED=1
+# Creates /var/lib/321backup (owned by backup321): SQLite DB and the hold flag live here.
+StateDirectory=321backup
+StateDirectoryMode=0750
+ExecStart=/opt/321Backup/venv/bin/gunicorn --workers 1 --worker-class gthread --threads 8 --timeout 300 --graceful-timeout 60 --bind 0.0.0.0:5321 --access-logfile - run:app
+Restart=on-failure
+RestartSec=5
+# A copy that is interrupted is cleaned up on the next start (*.partial folders are removed).
+TimeoutStopSec=90
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

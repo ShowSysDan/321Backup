@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% from "_macros.html" import status_badge, ts %}
+{% block title %}Job #{{ job.id }} — 321Backup{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb small mb-2">
+    <li class="breadcrumb-item"><a href="{{ url_for('main.jobs') }}">Jobs</a></li>
+    <li class="breadcrumb-item active" aria-current="page">#{{ job.id }}</li>
+  </ol>
+</nav>
+
+<div id="job" data-job-id="{{ job.id }}">
+  <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+    <h2 class="mb-0 me-2">Job #{{ job.id }} <span class="text-secondary fw-normal">{{ job.kind }}</span></h2>
+    <span id="job-status">{{ status_badge(job.status) }}</span>
+    <button class="btn btn-sm btn-outline-danger ms-auto {{ '' if job.status in ('queued', 'running') else 'd-none' }}"
+            id="btn-cancel" {% if job.cancel_requested %}disabled{% endif %}>
+      <i class="bi bi-x-octagon me-1"></i>{{ 'Cancelling…' if job.cancel_requested else 'Cancel' }}
+    </button>
+  </div>
+
+  <div class="row g-3 mb-3">
+    <div class="col-lg-8">
+      <div class="progress mb-2" style="height:1.4rem" role="progressbar" aria-label="Progress">
+        <div class="progress-bar {{ 'progress-bar-striped progress-bar-animated' if job.status == 'running' }}" id="job-progress"
+             style="width: {{ job.progress }}%">{{ job.progress }}%</div>
+      </div>
+      <div class="small"><span class="text-secondary">Summary:</span> <span id="job-summary">{{ job.summary or '—' }}</span></div>
+    </div>
+    <div class="col-lg-4 small">
+      <dl class="row mb-0">
+        <dt class="col-5 text-secondary fw-normal">Drive</dt>
+        <dd class="col-7">{% if job.drive_id %}<a href="{{ url_for('main.drive_detail', drive_id=job.drive_id) }}">{{ job.drive_name }}</a>{% else %}—{% endif %}</dd>
+        <dt class="col-5 text-secondary fw-normal">Night</dt>
+        <dd class="col-7">{% if job.night %}<a href="{{ url_for('main.night_detail', night=job.night) }}">{{ job.night }}</a>{% else %}—{% endif %}</dd>
+        <dt class="col-5 text-secondary fw-normal">Trigger</dt><dd class="col-7">{{ job.trigger }}</dd>
+        <dt class="col-5 text-secondary fw-normal">Created</dt><dd class="col-7">{{ ts(job.created_at) }}</dd>
+        <dt class="col-5 text-secondary fw-normal">Started</dt><dd class="col-7" id="job-started">{{ ts(job.started_at) }}</dd>
+        <dt class="col-5 text-secondary fw-normal">Duration</dt><dd class="col-7 tabular" id="job-duration">{{ job.duration_s | fmt_duration }}</dd>
+      </dl>
+    </div>
+  </div>
+
+  {% if job.params %}
+  <details class="small mb-2">
+    <summary class="text-secondary">Parameters</summary>
+    <pre class="log-box mt-1 mb-0">{{ job.params | tojson(indent=2) }}</pre>
+  </details>
+  {% endif %}
+
+  <div class="d-flex align-items-center gap-2 mb-1">
+    <h6 class="small-label mb-0">Log</h6>
+    <div class="form-check form-switch ms-auto small mb-0">
+      <input class="form-check-input" type="checkbox" id="log-follow" checked>
+      <label class="form-check-label" for="log-follow">follow</label>
+    </div>
+  </div>
+  <div class="log-box tall" id="job-log"></div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/job_detail.js') }}"></script>
+{% endblock %}

@@ -1,0 +1,108 @@
+{% extends "base.html" %}
+{% block title %}Settings — 321Backup{% endblock %}
+
+{% set group_icons = {
+  'Source': 'bi-folder2-open text-info',
+  'Drives': 'bi-device-ssd text-warning',
+  'Schedule': 'bi-calendar-event text-primary',
+  'Verify Restore': 'bi-patch-check text-success',
+  'Syslog': 'bi-journal-text text-info',
+  'Uptime Kuma': 'bi-activity text-danger',
+} %}
+
+{% block content %}
+<div class="row justify-content-center">
+  <div class="col-lg-9 col-xl-7">
+
+    <div class="d-flex align-items-center mb-3 gap-3">
+      <h2 class="mb-0"><i class="bi bi-gear me-2 text-secondary"></i>Settings</h2>
+      <span class="badge bg-secondary">Stored in SQLite</span>
+    </div>
+
+    <div class="alert alert-info d-flex gap-2 mb-4 small" role="alert">
+      <i class="bi bi-info-circle-fill flex-shrink-0 mt-1"></i>
+      <div>
+        Settings are stored in 321Backup's own local <strong>SQLite</strong> database and apply immediately — no restart
+        required. It is deliberately not the PostgreSQL cluster being backed up, so the app keeps working while that
+        cluster is broken or being rebuilt. On first start values are seeded from the environment or built-in defaults;
+        <strong>DATABASE_URL</strong> and <strong>SECRET_KEY</strong> stay in the <code>.env</code> file.
+      </div>
+    </div>
+
+    <form id="settings-form" novalidate>
+      {% for group_name, settings in setting_groups.items() %}
+      <div class="card tile mb-4">
+        <div class="card-header d-flex align-items-center gap-2">
+          <i class="bi {{ group_icons.get(group_name, 'bi-sliders') }}"></i>
+          <strong>{{ group_name }}</strong>
+          {% if group_name == 'Syslog' %}
+          <button type="button" class="btn btn-sm btn-outline-info ms-auto" id="btn-syslog-test"
+                  title="Send a test record to the configured syslog target">
+            <i class="bi bi-send me-1"></i>Send Test
+          </button>
+          {% elif group_name == 'Uptime Kuma' %}
+          <button type="button" class="btn btn-sm btn-outline-danger ms-auto" id="btn-kuma-test"
+                  title="Push the current health to the Uptime Kuma push monitor now">
+            <i class="bi bi-send me-1"></i>Send Test Push
+          </button>
+          {% endif %}
+        </div>
+        <div class="card-body">
+          {% for s in settings %}
+          <div class="mb-3">
+            {% if s.type == 'bool' %}
+            <div class="form-check form-switch">
+              <input type="checkbox" class="form-check-input setting-input" id="field-{{ s.key }}"
+                     data-key="{{ s.key }}" data-bool="true"
+                     {% if s.value in ('1', 'true', 'True', 'yes', 'on') %}checked{% endif %}>
+              <label class="form-check-label fw-semibold" for="field-{{ s.key }}">{{ s.label }}</label>
+            </div>
+            {% else %}
+            <label class="form-label fw-semibold" for="field-{{ s.key }}">{{ s.label }}</label>
+            {% if s.sensitive %}
+            <input type="password" class="form-control font-monospace setting-input" id="field-{{ s.key }}"
+                   data-key="{{ s.key }}" data-sensitive="true" autocomplete="off"
+                   placeholder="{{ '(set — type to change)' if s.value == '***' else '(not set)' }}">
+            {% if s.value == '***' %}
+            <div class="form-check small mt-1">
+              <input class="form-check-input setting-clear" type="checkbox" id="clear-{{ s.key }}" data-key="{{ s.key }}">
+              <label class="form-check-label text-secondary" for="clear-{{ s.key }}">clear this value</label>
+            </div>
+            {% endif %}
+            {% elif s.type == 'choice' %}
+            <select class="form-select setting-input" id="field-{{ s.key }}" data-key="{{ s.key }}">
+              {% for c in s.choices %}<option value="{{ c }}" {% if c == s.value %}selected{% endif %}>{{ c }}</option>{% endfor %}
+            </select>
+            {% elif s.type == 'time' %}
+            <input type="time" class="form-control font-monospace setting-input w-auto" id="field-{{ s.key }}"
+                   data-key="{{ s.key }}" value="{{ s.value }}" step="60">
+            {% elif s.type == 'int' %}
+            <input type="number" class="form-control font-monospace setting-input" id="field-{{ s.key }}"
+                   data-key="{{ s.key }}" value="{{ s.value }}" step="1"
+                   {% if s.min is not none %}min="{{ s.min }}"{% endif %} {% if s.max is not none %}max="{{ s.max }}"{% endif %}>
+            {% else %}
+            <input type="text" class="form-control font-monospace setting-input" id="field-{{ s.key }}"
+                   data-key="{{ s.key }}" value="{{ s.value }}" spellcheck="false">
+            {% endif %}
+            {% endif %}
+            <div class="invalid-feedback" id="err-{{ s.key }}"></div>
+            {% if s.description %}<div class="form-text text-secondary">{{ s.description }}</div>{% endif %}
+          </div>
+          {% endfor %}
+          <div class="d-flex justify-content-end mt-2">
+            <button type="button" class="btn btn-sm btn-primary btn-save-group" data-group="{{ group_name }}">
+              <i class="bi bi-check2 me-1"></i>Save {{ group_name }}
+            </button>
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </form>
+
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/settings.js') }}"></script>
+{% endblock %}

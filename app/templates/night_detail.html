@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+{% from "_macros.html" import status_badge, ts %}
+{% block title %}{{ night }} — 321Backup{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb small mb-2">
+    <li class="breadcrumb-item"><a href="{{ url_for('main.nights') }}">Backups</a></li>
+    <li class="breadcrumb-item active" aria-current="page">{{ night }}</li>
+  </ol>
+</nav>
+
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-auto"><i class="bi bi-moon-stars me-2 text-info"></i>Night {{ night }}</h2>
+  <a class="btn btn-sm btn-outline-warning" href="{{ url_for('main.restore') }}?night={{ night }}">
+    <i class="bi bi-arrow-counterclockwise me-1"></i>Restore this night…</a>
+</div>
+
+<div class="row g-3 mb-3">
+  <div class="col-lg-5">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-pc-display me-1"></i><strong>On headset</strong></div>
+      <div class="card-body small">
+        {% if source %}
+        <dl class="row mb-0">
+          <dt class="col-5 text-secondary fw-normal">Folder</dt><dd class="col-7 font-monospace text-break">{{ source.path }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Still on headset</dt><dd class="col-7">{{ 'yes' if source.present else 'no (rotated away)' }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Refresh log</dt><dd class="col-7">{{ status_badge(source.log_status) }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Valid</dt>
+          <dd class="col-7">{% if source.valid %}<span class="text-success">yes</span>{% else %}<span class="text-danger fw-semibold">no</span>{% endif %}</dd>
+          <dt class="col-5 text-secondary fw-normal">Size</dt><dd class="col-7 tabular">{{ source.size_bytes | fmt_bytes }} ({{ source.file_count or 0 }} files)</dd>
+          <dt class="col-5 text-secondary fw-normal">Checksums</dt><dd class="col-7">{{ {'script': 'written by refresh script', 'app': 'computed by 321Backup'}.get(source.sums_origin, '—') }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Checked</dt><dd class="col-7">{{ ts(source.checked_at) }}</dd>
+        </dl>
+        {% if source.problems %}
+        <div class="alert alert-danger py-2 mt-2 mb-0">
+          <ul class="mb-0 ps-3">{% for p in source.problems %}<li>{{ p }}</li>{% endfor %}</ul>
+        </div>
+        {% endif %}
+        {% else %}
+        <span class="text-secondary">This night is not in the headset catalog.</span>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-7">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-device-ssd me-1"></i><strong>Copies on SSDs</strong></div>
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-sm mb-0 align-middle">
+            <thead><tr><th>Drive</th><th>Status</th><th>Size</th><th>Copied</th><th>Verified</th></tr></thead>
+            <tbody>
+            {% for c in copies %}
+              <tr>
+                <td><a href="{{ url_for('main.drive_detail', drive_id=c.drive_id) }}">{{ c.drive_name }}</a>
+                  {% if c.drive_present %}<span class="badge bg-success ms-1">dock</span>{% else %}<span class="badge bg-secondary ms-1">offsite</span>{% endif %}</td>
+                <td>{{ status_badge(c.status) }}</td>
+                <td class="tabular small">{{ c.size_bytes | fmt_bytes }}</td>
+                <td class="small">{{ ts(c.copied_at) }}</td>
+                <td class="small">{{ ts(c.verified_at) }}</td>
+              </tr>
+            {% else %}
+              <tr><td colspan="5" class="text-secondary small p-3">No SSD holds this night.</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card tile mb-3">
+  <div class="card-header d-flex flex-wrap align-items-center gap-2">
+    <i class="bi bi-binoculars text-warning"></i><strong>Explore</strong>
+    <label class="small text-secondary ms-md-3" for="copy-select">Copy</label>
+    <select class="form-select form-select-sm w-auto mw-100" id="copy-select" data-night="{{ night }}">
+      {% for c in choices %}
+      <option value="{{ c.value }}" {% if not c.available %}disabled{% endif %}
+              {% if selected is not none and c.value == selected %}selected{% endif %}>{{ c.label }}</option>
+      {% endfor %}
+    </select>
+    <small class="text-secondary d-none d-lg-inline">Drive copies are mounted only while being read.</small>
+  </div>
+  <div class="card-body">
+    {% if selected is none %}
+    <div class="text-secondary" id="no-copy">
+      <i class="bi bi-info-circle me-1"></i>No readable copy is available: the night is not on headset and no SSD holding it is in the dock.
+    </div>
+    {% endif %}
+    <div id="explorer" {% if selected is none %}class="d-none"{% endif %}>
+      <h6 class="small-label mb-2">Files</h6>
+      <div id="files" class="mb-3"><div class="loader-overlay"><span class="spinner-border spinner-border-sm me-2"></span>Loading…</div></div>
+
+      <h6 class="small-label mb-2">Databases</h6>
+      <div id="db-list" class="d-flex flex-wrap gap-2 mb-3"></div>
+
+      <div id="toc" class="d-none">
+        <div class="row g-3 mb-2">
+          <div class="col-md-6">
+            <dl class="row small mb-0" id="toc-header"></dl>
+          </div>
+          <div class="col-md-6">
+            <div class="d-flex flex-wrap gap-1" id="toc-counts"></div>
+          </div>
+        </div>
+        <div class="input-group input-group-sm mb-2">
+          <span class="input-group-text"><i class="bi bi-funnel"></i></span>
+          <input type="search" class="form-control" id="toc-filter" placeholder="Filter schemas, tables, views, sequences…" autocomplete="off">
+        </div>
+        <div id="toc-tree" class="toc-tree"></div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/explorer.js') }}"></script>
+{% endblock %}

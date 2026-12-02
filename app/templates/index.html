@@ -1,0 +1,167 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — 321Backup{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-auto"><i class="bi bi-speedometer2 me-2 text-secondary"></i>Dashboard</h2>
+  <small class="text-secondary">Updated <span id="updated-at">—</span></small>
+  <button class="btn btn-sm btn-outline-secondary" id="btn-refresh" title="Refresh now">
+    <i class="bi bi-arrow-clockwise"></i>
+  </button>
+</div>
+
+<div id="health-banner" class="alert health-banner py-2 mb-3 d-flex align-items-center gap-2 d-none" role="status">
+  <i class="bi" id="health-icon"></i><span id="health-text"></span>
+</div>
+
+<div id="hold-banner" class="alert hold-banner py-3 mb-3 d-flex flex-wrap align-items-center gap-3 d-none" role="alert">
+  <i class="bi bi-pause-circle-fill fs-3"></i>
+  <div class="me-auto">
+    <div class="fw-bold">The 02:00 test-database refresh is ON HOLD</div>
+    <div class="small"><span id="hold-reason"></span> · since <span id="hold-since"></span></div>
+    <div class="small text-danger fw-semibold d-none" id="hold-unpatched">
+      refresh-test-db.sh is not patched (docs/SCRIPT_PATCH.md): the hold has NO effect.
+    </div>
+  </div>
+  <button class="btn btn-warning fw-semibold" id="btn-hold-release">
+    <i class="bi bi-play-circle me-1"></i>Release hold
+  </button>
+</div>
+
+<div id="status-errors" class="alert alert-danger py-2 small mb-3 d-none"></div>
+
+<!-- Dock -->
+<div class="card tile mb-3">
+  <div class="card-header d-flex align-items-center gap-2">
+    <i class="bi bi-hdd-rack text-warning"></i><strong>Dock</strong>
+    <small class="text-secondary ms-2 d-none d-md-inline">Blackmagic 4-bay — drives are only mounted while a job uses them</small>
+  </div>
+  <div class="card-body">
+    <div class="row g-3" id="dock"></div>
+  </div>
+</div>
+
+<div class="row g-3 mb-3">
+  <div class="col-lg-6">
+    <div class="card tile h-100">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-gear-wide-connected text-primary"></i><strong>Current job</strong>
+        <span class="ms-auto small text-secondary" id="queued-count"></span>
+      </div>
+      <div class="card-body" id="current-job"></div>
+    </div>
+  </div>
+  <div class="col-md-6 col-lg-3">
+    <div class="card tile h-100">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-moon-stars text-info"></i><strong>Last 02:00 refresh</strong>
+      </div>
+      <div class="card-body" id="last-refresh"></div>
+    </div>
+  </div>
+  <div class="col-md-6 col-lg-3">
+    <div class="card tile h-100">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-patch-check text-success"></i><strong>Last verify restore</strong>
+      </div>
+      <div class="card-body" id="last-verify"></div>
+    </div>
+  </div>
+</div>
+
+<div class="row g-3">
+  <div class="col-lg-4">
+    <div class="card tile h-100">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-arrow-repeat text-warning"></i><strong>Last sync per drive</strong>
+      </div>
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-sm table-hover mb-0 align-middle">
+            <thead><tr><th>Drive</th><th>Where</th><th>Last sync</th><th>Result</th></tr></thead>
+            <tbody id="last-syncs"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-3">
+    <div class="card tile h-100">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-clock text-info"></i><strong>Next scheduled runs</strong>
+      </div>
+      <div class="card-body">
+        <ul class="list-unstyled mb-0 small" id="next-runs"></ul>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-5">
+    <div class="card tile h-100">
+      <div class="card-header d-flex align-items-center gap-2">
+        <i class="bi bi-journal-text text-secondary"></i><strong>Recent events</strong>
+      </div>
+      <div class="card-body event-feed" id="events"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Initialize drive modal -->
+<div class="modal fade" id="initModal" tabindex="-1" aria-labelledby="initModalTitle" aria-hidden="true">
+  <div class="modal-dialog modal-fullscreen-sm-down">
+    <form class="modal-content" id="init-form" novalidate>
+      <div class="modal-header">
+        <h5 class="modal-title" id="initModalTitle"><i class="bi bi-device-ssd me-2"></i>Initialize drive</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <p class="small mb-2">
+          Device <strong class="font-monospace" id="init-dev"></strong>
+          <span class="text-secondary" id="init-devmeta"></span>
+        </p>
+        <div class="alert alert-danger py-2 small d-none" id="init-foreign-warning">
+          <i class="bi bi-exclamation-octagon-fill me-1"></i>
+          <strong>ALL DATA ON THIS DRIVE WILL BE ERASED.</strong>
+          It currently holds <span class="font-monospace" id="init-fsinfo"></span>.
+          Make sure this is the drive you mean — the dock may hold other drives.
+        </div>
+        <div class="alert alert-secondary py-2 small" id="init-blank-note">
+          The drive will be partitioned and formatted as ext4 labelled <span class="font-monospace">321B-&lt;name&gt;</span>.
+        </div>
+        <div class="mb-3">
+          <label class="form-label fw-semibold" for="init-name">Drive name</label>
+          <input class="form-control font-monospace" id="init-name" maxlength="12" autocomplete="off"
+                 pattern="[A-Za-z0-9_\-]{1,12}" required placeholder="e.g. Blue-1">
+          <div class="form-text">1–12 characters: letters, digits, <code>_</code> or <code>-</code>. Write it on the drive's label too.</div>
+        </div>
+        <div class="mb-3">
+          <label class="form-label fw-semibold" for="init-notes">Notes</label>
+          <input class="form-control" id="init-notes" maxlength="2000" placeholder="optional, e.g. offsite at the box office safe">
+        </div>
+        <div class="mb-3">
+          <label class="form-label fw-semibold" for="init-confirm">Type the name again to confirm</label>
+          <input class="form-control font-monospace" id="init-confirm" maxlength="12" autocomplete="off" required>
+        </div>
+        <div class="mb-1 d-none" id="init-device-confirm-group">
+          <label class="form-label fw-semibold" for="init-confirm-device">
+            Type the device's <span id="init-device-ident-kind">serial number</span>
+            <span class="font-monospace" id="init-device-ident"></span> to confirm erasing it
+          </label>
+          <input class="form-control font-monospace" id="init-confirm-device" maxlength="128" autocomplete="off">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="submit" class="btn btn-danger" id="btn-init-go" disabled>
+          <i class="bi bi-eraser me-1"></i>Erase &amp; initialize
+        </button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<script id="initial-status" type="application/json">{{ status|tojson }}</script>
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/dashboard.js') }}"></script>
+{% endblock %}

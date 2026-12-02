@@ -1,0 +1,120 @@
+"""
+Settings API (/api).
+
+  GET  /api/settings              all settings (sensitive values masked as '***')
+  PUT  /api/settings              {KEY: value, ...} bulk update
+  POST /api/settings/syslog/test  send a test record to the configured syslog target
+  POST /api/settings/kuma/test    push the current health to Uptime Kuma now
+
+Settings live in the app's own SQLite database (app_settings) and apply
+immediately. A PUT validates every key first-to-last, writes the valid ones
+(update_setting(..., apply=False)) and then runs apply_side_effects() ONCE for
+all changed keys, so saving a whole group reschedules / reconfigures syslog a
+single time. Sensitive keys sent as '***' or '' are left unchanged; JSON null
+clears them.
+"""
+import logging
+
+from flask import Blueprint, current_app, jsonify, request
+
+from app import db
+from app.routes._helpers import err
+from app.services.settings_service import (
+    SCHEMA_MAP,
+    all_settings_dicts,
+    apply_side_effects,
+    update_setting,
+    validate,
+)
+
+logger = logging.getLogger(__name__)
+
+settings_api_bp = Blueprint("settings_api", __name__)
+
+
+@settings_api_bp.route("/settings", methods=["GET"])
+def get_settings():
+    return jsonify(all_settings_dicts(mask_sensitive=True))
+
+
+@settings_api_bp.route("/settings", methods=["PUT"])
+def put_settings():
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict) or not body:
+        return err("Expected a JSON object of {key: value} pairs")
+    app = current_app._get_current_object()
+
+    errors: dict[str, str] = {}
+    cleaned: dict[str, str] = {}
+    for key, raw in body.items():
+        schema = SCHEMA_MAP.get(key)
+        if schema is None:
+            errors[str(key)] = f"Unknown setting {key!r}"
+            continue
+        if isinstance(raw, (dict, list)):
+            errors[key] = f"{schema['label']}: invalid value"
+            continue
+        if schema.get("sensitive"):
+            if raw is None:
+                raw = ""            # explicit null clears a sensitive value
+            elif str(raw).strip() in ("", "***"):
+                continue            # placeholder / untouched field: keep the stored secret
+        ok, value, msg = validate(key, raw)
+        if not ok:
+            errors[key] = msg
+            continue
+        cleaned[key] = value
+
+    changed: list[str] = []
+    for key, value in cleaned.items():
+        current = app.config.get(key)
+        try:
+            update_setting(app, key, value, apply=False)
+        except ValueError as exc:
+            errors[key] = str(exc)
+            continue
+        except Exception as exc:
+            db.session.rollback()
+            logger.exception("settings: saving %s failed", key)
+            errors[key] = f"could not be saved: {exc}"
+            continue
+        if app.config.get(key) != current:
+            changed.append(key)
+
+    if changed:
+        apply_side_effects(app, changed)
+        try:
+            from app.services.events import event
+            event("INFO", "SETTINGS_CHANGED", ", ".join(changed))
+        except Exception:
+            pass
+
+    payload = {"updated": changed, "saved": sorted(cleaned.keys() - errors.keys()),
+               "errors": list(errors.values()), "error_keys": errors}
+    if errors and not cleaned:
+        payload["error"] = "; ".join(errors.values())
+        return jsonify(payload), 400
+    return jsonify(payload)
+
+
+@settings_api_bp.route("/settings/syslog/test", methods=["POST"])
+def syslog_test():
+    from app.services.syslog_service import send_test_message
+    try:
+        return jsonify(send_test_message(current_app._get_current_object()))
+    except Exception as exc:
+        logger.exception("syslog test failed")
+        return jsonify({"sent": False, "reason": f"{type(exc).__name__}: {exc}"})
+
+
+@settings_api_bp.route("/settings/kuma/test", methods=["POST"])
+def kuma_test():
+    from app.services import kuma
+    app = current_app._get_current_object()
+    if not (app.config.get("KUMA_PUSH_URL") or "").strip():
+        return jsonify({"ok": False, "message": "No Uptime Kuma push URL is configured."})
+    try:
+        return jsonify(kuma.test_push(app))
+    except Exception as exc:
+        logger.exception("kuma test failed")
+        return jsonify({"ok": False, "message": f"{type(exc).__name__}: {exc}"})

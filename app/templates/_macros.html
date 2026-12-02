@@ -1,0 +1,18 @@
+{# Shared Jinja macros. Times are emitted as <time data-utc> and converted to
+   local time by B321.localizeTimes() in main.js. #}
+
+{% macro status_badge(status) -%}
+{%- set cls = {
+  'ok': 'bg-success', 'done': 'bg-success', 'warning': 'bg-warning text-dark',
+  'partial': 'bg-warning text-dark', 'failed': 'bg-danger', 'corrupt': 'bg-danger',
+  'running': 'bg-primary', 'queued': 'bg-secondary', 'cancelled': 'bg-secondary',
+  'skipped': 'bg-info text-dark', 'missing': 'bg-secondary', 'unknown': 'bg-secondary'
+}.get(status or '', 'bg-secondary') -%}
+<span class="badge {{ cls }}">{{ status or '—' }}</span>
+{%- endmacro %}
+
+{% macro ts(iso, ago=false) -%}
+{%- if iso -%}
+<time class="utc-time" data-utc="{{ iso }}"{% if ago %} data-ago="1"{% endif %} title="{{ iso }}">{{ iso }}</time>
+{%- else -%}<span class="text-secondary">—</span>{%- endif -%}
+{%- endmacro %}

@@ -1,0 +1,165 @@
+/* ── 321Backup custom styles (Bootstrap 5 dark, same look as Leash) ── */
+
+:root {
+  --b321-ok: #28a745;
+  --b321-bad: #dc3545;
+  --b321-warn: #ffc107;
+  --b321-muted: #6c757d;
+  --b321-card: #1f2228;
+}
+
+body { background: #16181c; }
+
+.brand-sub { font-size: 0.65em; opacity: 0.7; letter-spacing: 0.03em; }
+.brand-ver { font-size: 0.55em; opacity: 0.5; }
+
+#toast-container { z-index: 9999; }
+.min-w-0 { min-width: 0; }
+
+.btn-xs {
+  padding: 0.2rem 0.45rem;
+  font-size: 0.75rem;
+  line-height: 1.2;
+  border-radius: 0.3rem;
+}
+
+.tabular { font-variant-numeric: tabular-nums; }
+.small-label {
+  font-size: 0.65rem;
+  letter-spacing: 0.08em;
+  font-weight: 600;
+  text-transform: uppercase;
+  opacity: 0.65;
+}
+
+/* Generic tile (same family as Leash's receiver cards) */
+.tile {
+  border-radius: 0.6rem;
+  background: linear-gradient(180deg, rgba(255,255,255,0.02) 0%, rgba(255,255,255,0) 100%), var(--b321-card);
+  box-shadow: 0 1px 2px rgba(0,0,0,0.25);
+}
+.tile .card-header {
+  font-size: 0.85rem;
+  background: rgba(255,255,255,0.03);
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+
+/* ── Dock bays ── */
+.bay-card {
+  min-height: 100%;
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+.bay-card.bay-empty {
+  border-style: dashed;
+  opacity: 0.55;
+}
+.bay-card .drive-name { font-size: 1.15rem; font-weight: 700; letter-spacing: 0.02em; }
+.bay-card .dev-meta { font-size: 0.75rem; opacity: 0.7; word-break: break-all; }
+
+.removal-indicator {
+  border-radius: 0.45rem;
+  padding: 0.55rem 0.5rem;
+  text-align: center;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  font-size: 0.95rem;
+}
+.removal-indicator.safe {
+  background: rgba(40, 167, 69, 0.18);
+  color: #5fdc7f;
+  border: 2px solid var(--b321-ok);
+}
+.removal-indicator.in-use {
+  background: rgba(220, 53, 69, 0.22);
+  color: #ff6b78;
+  border: 2px solid var(--b321-bad);
+  animation: b321-pulse 1.4s ease-in-out infinite;
+}
+@keyframes b321-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(220, 53, 69, 0.55); }
+  50%      { box-shadow: 0 0 0 8px rgba(220, 53, 69, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .removal-indicator.in-use { animation: none; }
+}
+
+/* Capacity bar: used | free (minus reserve) | reserve */
+.cap-bar { height: 0.9rem; background: rgba(255,255,255,0.06); }
+.cap-bar .progress-bar.cap-reserve {
+  background: repeating-linear-gradient(45deg, rgba(255,193,7,0.45), rgba(255,193,7,0.45) 4px,
+                                        rgba(255,193,7,0.15) 4px, rgba(255,193,7,0.15) 8px);
+}
+.cap-legend { font-size: 0.72rem; opacity: 0.8; }
+.cap-legend .sw { display: inline-block; width: 0.7em; height: 0.7em; border-radius: 2px; margin-right: 0.25em; vertical-align: -0.05em; }
+
+/* ── Banners ── */
+.hold-banner {
+  border: 2px solid var(--b321-warn);
+  background: rgba(255, 193, 7, 0.16);
+  color: #ffd75e;
+  font-size: 1.05rem;
+}
+.health-banner { font-weight: 600; }
+
+/* ── Logs / events ── */
+.log-box {
+  background: #0d0f12;
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 0.4rem;
+  font-family: var(--bs-font-monospace);
+  font-size: 0.78rem;
+  line-height: 1.35;
+  padding: 0.5rem 0.6rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.log-box.tall { max-height: 70vh; overflow-y: auto; }
+.log-box.short { max-height: 11rem; overflow-y: auto; }
+.log-line .log-ts { color: #6c757d; margin-right: 0.5em; }
+.log-line.lvl-WARNING { color: #ffd75e; }
+.log-line.lvl-ERROR { color: #ff6b78; }
+
+.event-feed { max-height: 22rem; overflow-y: auto; }
+.event-feed .ev { font-size: 0.8rem; border-bottom: 1px solid rgba(255,255,255,0.05); padding: 0.25rem 0; }
+.event-feed .ev:last-child { border-bottom: 0; }
+
+/* ── Coverage matrix ── */
+.matrix td.cell { text-align: center; font-weight: 700; width: 4.5rem; }
+.matrix .cell-ok { color: #5fdc7f; }
+.matrix .cell-bad { color: #ff6b78; }
+.matrix .cell-warn { color: #ffd75e; }
+.matrix .cell-none { color: #555; font-weight: 400; }
+.matrix thead th { white-space: nowrap; }
+
+/* ── Explorer ── */
+.toc-tree .schema-head { cursor: pointer; user-select: none; }
+.toc-tree .obj-row { font-size: 0.85rem; padding: 0.15rem 0; border-bottom: 1px solid rgba(255,255,255,0.04); }
+.toc-tree .obj-row .obj-name { word-break: break-all; }
+.sha-short { font-family: var(--bs-font-monospace); font-size: 0.8rem; }
+
+/* ── Restore ── */
+.danger-zone { border: 2px solid var(--b321-bad) !important; }
+.cmd-block {
+  background: #0d0f12;
+  border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 0.4rem;
+  padding: 0.6rem 0.75rem;
+  font-family: var(--bs-font-monospace);
+  font-size: 0.78rem;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+.loader-overlay {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 80px;
+  color: #6c757d;
+}
+
+/* Phones: keep tables scrollable inside their card, never the page */
+@media (max-width: 575.98px) {
+  .removal-indicator { font-size: 0.85rem; }
+  h2 { font-size: 1.4rem; }
+}

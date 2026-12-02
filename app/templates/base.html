@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en" data-bs-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{% block title %}321Backup — SSD Backup Manager{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/bootstrap.min.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='vendor/bootstrap-icons.min.css') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body>
+
+{% set ep = request.endpoint or '' %}
+<nav class="navbar navbar-expand-lg navbar-dark bg-dark border-bottom border-secondary">
+  <div class="container-fluid">
+    <a class="navbar-brand d-flex align-items-baseline gap-2 text-decoration-none"
+       href="{{ url_for('main.index') }}">
+      <span class="fw-bold text-warning"><i class="bi bi-device-ssd me-1"></i>321Backup</span>
+      <small class="text-light fw-normal brand-sub">SSD Backup Manager</small>
+      <small class="text-secondary brand-ver">v{{ config.APP_VERSION }}</small>
+    </a>
+    <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navMenu"
+            aria-controls="navMenu" aria-expanded="false" aria-label="Toggle navigation">
+      <span class="navbar-toggler-icon"></span>
+    </button>
+    <div class="collapse navbar-collapse" id="navMenu">
+      <ul class="navbar-nav me-auto mb-2 mb-lg-0">
+        <li class="nav-item">
+          <a class="nav-link {% if ep == 'main.index' %}active{% endif %}" href="{{ url_for('main.index') }}">
+            <i class="bi bi-speedometer2 me-1"></i>Dashboard</a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link {% if ep.startswith('main.drive') %}active{% endif %}" href="{{ url_for('main.drives') }}">
+            <i class="bi bi-device-ssd me-1"></i>Drives</a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link {% if ep.startswith('main.night') %}active{% endif %}" href="{{ url_for('main.nights') }}">
+            <i class="bi bi-calendar3 me-1"></i>Backups</a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link {% if ep == 'main.restore' %}active{% endif %}" href="{{ url_for('main.restore') }}">
+            <i class="bi bi-arrow-counterclockwise me-1"></i>Restore</a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link {% if ep == 'main.verify' %}active{% endif %}" href="{{ url_for('main.verify') }}">
+            <i class="bi bi-patch-check me-1"></i>Verify</a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link {% if ep.startswith('main.job') %}active{% endif %}" href="{{ url_for('main.jobs') }}">
+            <i class="bi bi-list-task me-1"></i>Jobs</a>
+        </li>
+        <li class="nav-item">
+          <a class="nav-link {% if ep == 'main.settings' %}active{% endif %}" href="{{ url_for('main.settings') }}">
+            <i class="bi bi-gear me-1"></i>Settings</a>
+        </li>
+      </ul>
+    </div>
+  </div>
+</nav>
+
+<div id="toast-container" class="toast-container position-fixed bottom-0 end-0 p-3"></div>
+
+<main class="container-fluid py-3">
+  {% if page_errors %}
+  <div class="alert alert-danger py-2 mb-3" role="alert">
+    <div class="fw-semibold"><i class="bi bi-exclamation-octagon me-1"></i>Part of this page could not be loaded</div>
+    <ul class="mb-0 small">
+      {% for e in page_errors %}<li class="font-monospace">{{ e }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  {% block content %}{% endblock %}
+</main>
+
+<script src="{{ url_for('static', filename='vendor/bootstrap.bundle.min.js') }}"></script>
+<script src="{{ url_for('static', filename='js/main.js') }}"></script>
+{% block extra_js %}{% endblock %}
+</body>
+</html>

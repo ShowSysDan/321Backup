@@ -1,0 +1,225 @@
+#!/bin/bash
+# 321backup-helper — the ONLY command the 321Backup service user may run as root
+# (see deploy/sudoers.321backup). Install root-owned, mode 0755, as
+# /usr/local/sbin/321backup-helper.
+#
+#   321backup-helper mount  <fsdev>   <mountdir>        mount a 321B-* ext4 fs (noatime,nodev,nosuid,noexec)
+#   321backup-helper umount <mountdir>                  sync + unmount (lazy if the device is gone), rmdir
+#   321backup-helper init   <diskdev> <name> <owner> [<serial|-> <size_bytes>]
+#                                                       wipe, GPT + one partition, mkfs.ext4 -L 321B-<name>,
+#                                                       chown the fs root to <owner>. With serial/size the
+#                                                       disk must still report exactly that serial and size
+#                                                       (protects against /dev names moving to another disk)
+#
+# Every argument is validated here; the caller is not trusted. The helper refuses
+# any disk that has a mounted partition (outside /mnt/321backup for mount) or that
+# backs /, /home, /boot, /var or swap. Every action is logged with logger -t 321backup-helper.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+umask 022
+
+readonly TAG=321backup-helper
+readonly MOUNT_ROOT=/mnt/321backup
+readonly LABEL_PREFIX=321B-
+readonly LOCK_FILE=/run/321backup-helper.lock
+readonly MOUNT_OPTS=noatime,nodev,nosuid,noexec
+
+log()  { logger -t "$TAG" -- "$*" 2>/dev/null || true; }
+die()  { log "REFUSED/FAILED: $*"; echo "321backup-helper: $*" >&2; exit 1; }
+usage() { die "usage: $0 mount <fsdev> <mountdir> | umount <mountdir> | init <diskdev> <name> <owner> [<serial|-> <size_bytes>]"; }
+
+# ── validation helpers ───────────────────────────────────────────────────
+
+valid_dev()  { [[ "$1" =~ ^/dev/(sd[a-z]+[0-9]*|nvme[0-9]+n[0-9]+(p[0-9]+)?)$ ]]; }
+valid_disk() { [[ "$1" =~ ^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+)$ ]]; }
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9_-]{1,12}$ ]]; }
+valid_owner(){ [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] && id -u "$1" >/dev/null 2>&1; }
+valid_mountdir() {
+    [[ "$1" =~ ^/mnt/321backup/[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]] && [[ "$1" != *..* ]]
+}
+
+# Whole-disk name (sdb) for a block device (sdb, sdb1, or an lvm/crypt stack on top of it).
+disks_of() {
+    lsblk -nrso NAME,TYPE "$1" 2>/dev/null | awk '$2 == "disk" { print $1 }' | sort -u
+}
+
+disk_of_dev() {
+    local pk
+    pk=$(lsblk -ndo PKNAME "$1" 2>/dev/null || true)
+    if [[ -n "$pk" ]]; then echo "$pk"; else basename "$1"; fi
+}
+
+# Disks that back the running system: /, /home, /boot, /var and every swap device.
+protected_disks() {
+    local m src
+    {
+        for m in / /home /boot /var; do
+            src=$(findmnt -n -o SOURCE --target "$m" 2>/dev/null || true)
+            src=${src%%\[*}                      # strip btrfs subvolume suffix
+            [[ "$src" == /dev/* ]] && disks_of "$src"
+        done
+        while read -r src; do
+            [[ "$src" == /dev/* ]] && disks_of "$src"
+        done < <(swapon --show=NAME --noheadings 2>/dev/null || true)
+    } | sort -u
+}
+
+refuse_if_protected() {   # $1 = disk name (sdb)
+    local d
+    while read -r d; do
+        [[ -n "$d" && "$d" == "$1" ]] && die "/dev/$1 backs a system filesystem or swap"
+    done < <(protected_disks)
+    return 0
+}
+
+# Mount points of anything on disk $1 (name), one per line.
+mounts_on_disk() {
+    lsblk -nrpo NAME "/dev/$1" 2>/dev/null | while read -r dev; do
+        findmnt -n -o TARGET --source "$dev" 2>/dev/null || true
+    done
+}
+
+# ── verbs ────────────────────────────────────────────────────────────────
+
+do_mount() {
+    local dev=$1 dir=$2 disk label fstype current
+    valid_dev "$dev" || die "invalid device '$dev'"
+    valid_mountdir "$dir" || die "mount dir must be ${MOUNT_ROOT}/<id>: '$dir'"
+    [[ -b "$dev" ]] || die "$dev is not a block device"
+    disk=$(disk_of_dev "$dev")
+    refuse_if_protected "$disk"
+
+    current=$(findmnt -n -o TARGET --source "$dev" 2>/dev/null | head -n1 || true)
+    if [[ -n "$current" ]]; then
+        [[ "$current" == "$dir" ]] && { log "mount: $dev already mounted at $dir"; return 0; }
+        die "$dev is already mounted at $current"
+    fi
+    while read -r m; do
+        [[ -z "$m" ]] && continue
+        [[ "$m" == "$MOUNT_ROOT"/* ]] || die "/dev/$disk has a filesystem mounted at $m"
+    done < <(mounts_on_disk "$disk")
+    mountpoint -q "$dir" 2>/dev/null && die "$dir is already a mount point"
+
+    label=$(blkid -p -o value -s LABEL "$dev" 2>/dev/null || true)
+    fstype=$(blkid -p -o value -s TYPE "$dev" 2>/dev/null || true)
+    [[ "$label" == "$LABEL_PREFIX"* ]] || die "$dev is not a 321Backup filesystem (label '$label')"
+    [[ "$fstype" == ext4 ]] || die "$dev is $fstype, expected ext4"
+
+    mkdir -p "$dir"
+    mount -t ext4 -o "$MOUNT_OPTS" "$dev" "$dir" || die "mount $dev $dir failed"
+    log "mounted $dev ($label) at $dir"
+}
+
+do_umount() {
+    local dir=$1 src
+    valid_mountdir "$dir" || die "mount dir must be ${MOUNT_ROOT}/<id>: '$dir'"
+    if ! mountpoint -q "$dir" 2>/dev/null; then
+        rmdir "$dir" 2>/dev/null || true
+        log "umount: $dir not mounted"
+        return 0
+    fi
+    src=$(findmnt -n -o SOURCE --mountpoint "$dir" 2>/dev/null || true)
+    if [[ -n "$src" && -b "$src" ]]; then
+        sync -f "$dir" 2>/dev/null || sync
+        umount "$dir" || die "umount $dir failed (busy?)"
+        log "unmounted $dir ($src)"
+    else
+        # Device already pulled: detach the dead mount so the path can be reused.
+        umount -l "$dir" || die "lazy umount $dir failed"
+        log "lazily unmounted $dir (device $src gone)"
+    fi
+    rmdir "$dir" 2>/dev/null || true
+}
+
+part_path() {   # first partition device of disk $1 (/dev/sdb → /dev/sdb1, /dev/nvme0n1 → /dev/nvme0n1p1)
+    if [[ "$1" =~ [0-9]$ ]]; then echo "${1}p1"; else echo "${1}1"; fi
+}
+
+do_init() {
+    local disk=$1 name=$2 owner=$3 want_serial=${4:-} want_size=${5:-} dname type part label tmp i m have
+    valid_disk "$disk" || die "invalid disk '$disk' (whole disk expected)"
+    valid_name "$name" || die "invalid name '$name'"
+    valid_owner "$owner" || die "invalid owner '$owner'"
+    [[ -b "$disk" ]] || die "$disk is not a block device"
+    type=$(lsblk -ndo TYPE "$disk" 2>/dev/null || true)
+    [[ "$type" == disk ]] || die "$disk is not a disk ($type)"
+    if [[ -n "$want_size" ]]; then
+        [[ "$want_size" =~ ^[0-9]{1,20}$ ]] || die "invalid size '$want_size'"
+        [[ "$want_serial" =~ ^(-|[A-Za-z0-9._:-]{1,64})$ ]] || die "invalid serial '$want_serial'"
+        have=$(lsblk -dnbo SIZE "$disk" 2>/dev/null | tr -d '[:space:]')
+        [[ "$have" == "$want_size" ]] || die "$disk is $have bytes, expected $want_size: not the confirmed disk"
+        if [[ "$want_serial" != "-" ]]; then
+            have=$(lsblk -dno SERIAL "$disk" 2>/dev/null | tr -d '[:space:]')
+            [[ "$have" == "$want_serial" ]] || die "$disk has serial '$have', expected '$want_serial': not the confirmed disk"
+        fi
+    fi
+    dname=$(basename "$disk")
+    refuse_if_protected "$dname"
+    while read -r m; do
+        [[ -n "$m" ]] && die "$disk has a mounted filesystem at $m"
+    done < <(mounts_on_disk "$dname")
+    if lsblk -nrpo NAME,TYPE "$disk" | awk '$2 != "disk" && $2 != "part" { f = 1 } END { exit !f }'; then
+        die "$disk is in use by LVM/RAID/crypt"
+    fi
+
+    label="${LABEL_PREFIX}${name}"
+    label=${label:0:16}                  # ext4 label limit; the full name lives in the marker
+    log "init: wiping $disk for $label (owner $owner)"
+
+    while read -r p; do
+        [[ -n "$p" && "$p" != "$disk" ]] && wipefs -a "$p" >/dev/null
+    done < <(lsblk -nrpo NAME "$disk")
+    wipefs -a "$disk" >/dev/null
+
+    if command -v sgdisk >/dev/null 2>&1; then
+        sgdisk --zap-all "$disk" >/dev/null
+        sgdisk -n 1:0:0 -t 1:8300 -c 1:321backup "$disk" >/dev/null
+    elif command -v parted >/dev/null 2>&1; then
+        parted -s -a optimal "$disk" mklabel gpt mkpart 321backup ext4 1MiB 100%
+    else
+        die "neither sgdisk nor parted is installed"
+    fi
+    partprobe "$disk" 2>/dev/null || blockdev --rereadpt "$disk" 2>/dev/null || true
+    udevadm settle 2>/dev/null || true
+
+    part=$(part_path "$disk")
+    for i in $(seq 1 20); do
+        [[ -b "$part" ]] && break
+        sleep 0.5
+    done
+    [[ -b "$part" ]] || die "partition $part did not appear"
+
+    mkfs.ext4 -q -F -L "$label" -m 0 "$part" || die "mkfs.ext4 $part failed"
+    log "init: created ext4 $label on $part"
+
+    tmp="$MOUNT_ROOT/.init-$dname"
+    mkdir -p "$tmp"
+    mountpoint -q "$tmp" && die "$tmp is already a mount point"
+    mount -t ext4 -o "$MOUNT_OPTS" "$part" "$tmp" || die "temporary mount of $part failed"
+    trap 'umount "$tmp" 2>/dev/null || true; rmdir "$tmp" 2>/dev/null || true' EXIT
+    chown "$owner:$owner" "$tmp"
+    chmod 0755 "$tmp"
+    sync -f "$tmp" 2>/dev/null || sync
+    umount "$tmp" || die "umount $tmp failed"
+    rmdir "$tmp" 2>/dev/null || true
+    trap - EXIT
+    udevadm settle 2>/dev/null || true
+    log "init: $disk ready as $label (root owned by $owner)"
+}
+
+# ── main ─────────────────────────────────────────────────────────────────
+
+[[ $EUID -eq 0 ]] || die "must run as root (via sudo)"
+[[ $# -ge 1 ]] || usage
+verb=$1; shift
+
+exec 9>"$LOCK_FILE"
+flock -w 120 9 || die "another 321backup-helper is running"
+
+case "$verb" in
+    mount)  [[ $# -eq 2 ]] || usage; do_mount "$1" "$2" ;;
+    umount) [[ $# -eq 1 ]] || usage; do_umount "$1" ;;
+    init)   [[ $# -eq 3 || $# -eq 5 ]] || usage; do_init "$@" ;;
+    *)      usage ;;
+esac

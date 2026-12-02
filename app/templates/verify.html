@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% from "_macros.html" import status_badge, ts %}
+{% block title %}Verify — 321Backup{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-auto"><i class="bi bi-patch-check me-2 text-secondary"></i>Verify restores</h2>
+  <select class="form-select form-select-sm w-auto" id="v-drive" aria-label="Drive to verify from">
+    <option value="">newest night on any SSD in the dock</option>
+    {% for d in drives %}<option value="{{ d.id }}">newest night on {{ d.name }}</option>{% endfor %}
+  </select>
+  <button class="btn btn-sm btn-success" id="btn-verify-run"><i class="bi bi-play-fill me-1"></i>Run verify restore now</button>
+</div>
+
+<p class="small text-secondary">
+  Each run restores every database of a night from an SSD into local PostgreSQL and compares it with the live
+  test copy: exact row counts per table, table counts and database size. The newest SSD night must be at most
+  <em>Maximum backup age</em> hours old (Settings → Verify Restore), otherwise the run is skipped.
+</p>
+
+{% for run in runs %}
+<div class="card tile mb-3 {{ 'border-success' if run.ok else 'border-danger' }}">
+  <div class="card-header d-flex flex-wrap align-items-center gap-2">
+    {% if run.ok %}<i class="bi bi-check-circle-fill text-success"></i>{% else %}<i class="bi bi-x-octagon-fill text-danger"></i>{% endif %}
+    <strong>Night {{ run.night or '—' }}</strong>
+    <span class="text-secondary small">from {{ run.drive_name or 'headset' }}</span>
+    {% if run.job %}
+      <a class="small ms-2" href="{{ url_for('main.job_detail', job_id=run.job.id) }}">job #{{ run.job.id }}</a>
+      {{ status_badge(run.job.status) }}
+      <span class="small text-secondary ms-auto">{{ ts(run.job.finished_at or run.job.created_at) }}</span>
+    {% endif %}
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-sm align-middle mb-0">
+        <thead>
+          <tr><th>Database</th><th>Result</th><th class="d-none d-md-table-cell">Restored as</th>
+              <th>Tables<br><span class="small text-secondary fw-normal">restored / dump / ref</span></th>
+              <th>Rows<br><span class="small text-secondary fw-normal">restored / ref</span></th>
+              <th class="d-none d-sm-table-cell">Size<br><span class="small text-secondary fw-normal">restored / ref</span></th>
+              <th></th></tr>
+        </thead>
+        <tbody>
+        {% for r in run.results %}
+          {% set rid = 'mm-' ~ r.id %}
+          <tr>
+            <td class="font-monospace small">{{ r.database }}</td>
+            <td>{% if r.ok %}<span class="badge bg-success">ok</span>{% else %}<span class="badge bg-danger">FAILED</span>{% endif %}</td>
+            <td class="font-monospace small d-none d-md-table-cell">{{ r.restored_name or '—' }}{% if r.reference_name %} <span class="text-secondary">vs {{ r.reference_name }}</span>{% endif %}</td>
+            <td class="tabular small">{{ r.tables_restored if r.tables_restored is not none else '—' }} / {{ r.tables_expected if r.tables_expected is not none else '—' }} / {{ r.tables_reference if r.tables_reference is not none else '—' }}</td>
+            <td class="tabular small {{ 'text-danger' if r.rows_reference is not none and r.rows_restored != r.rows_reference }}">
+              {{ '{:,}'.format(r.rows_restored) if r.rows_restored is not none else '—' }} / {{ '{:,}'.format(r.rows_reference) if r.rows_reference is not none else '—' }}</td>
+            <td class="tabular small d-none d-sm-table-cell">{{ r.size_restored | fmt_bytes }} / {{ r.size_reference | fmt_bytes }}</td>
+            <td class="text-end">
+              {% if r.mismatches or r.detail %}
+              <button class="btn btn-xs btn-outline-{{ 'danger' if r.mismatches else 'secondary' }}" type="button"
+                      data-bs-toggle="collapse" data-bs-target="#{{ rid }}" aria-expanded="false" aria-controls="{{ rid }}">
+                {% if r.mismatches %}{{ r.mismatches | length }} mismatch{{ 'es' if r.mismatches | length != 1 }}{% else %}details{% endif %}
+              </button>
+              {% endif %}
+            </td>
+          </tr>
+          {% if r.mismatches or r.detail %}
+          <tr class="collapse" id="{{ rid }}">
+            <td colspan="7" class="bg-body-tertiary">
+              {% if r.detail %}<div class="small text-secondary mb-1 text-break">{{ r.detail }}</div>{% endif %}
+              {% if r.mismatches %}
+              <table class="table table-sm table-borderless mb-0 small">
+                <thead><tr><th>Table</th><th>Restored</th><th>Reference</th></tr></thead>
+                <tbody>
+                {% for m in r.mismatches %}
+                  <tr><td class="font-monospace text-break">{{ m.table }}</td>
+                      <td class="tabular">{{ m.restored if m.restored is not none else 'missing' }}</td>
+                      <td class="tabular">{{ m.reference if m.reference is not none else 'missing' }}</td></tr>
+                {% endfor %}
+                </tbody>
+              </table>
+              {% endif %}
+            </td>
+          </tr>
+          {% endif %}
+        {% else %}
+          <tr><td colspan="7" class="text-secondary small p-3">No per-database results recorded{% if run.job %} — {{ run.job.summary }}{% endif %}.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% else %}
+<div class="text-secondary text-center py-5">
+  <i class="bi bi-patch-question fs-1 d-block mb-2"></i>
+  No verify restore has run yet. The weekly run is configured in <a href="{{ url_for('main.settings') }}">Settings</a>.
+</div>
+{% endfor %}
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/verify.js') }}"></script>
+{% endblock %}

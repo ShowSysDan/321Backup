@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% from "_macros.html" import status_badge, ts %}
+{% block title %}{{ drive.name }} — 321Backup{% endblock %}
+
+{% block content %}
+<nav aria-label="breadcrumb">
+  <ol class="breadcrumb small mb-2">
+    <li class="breadcrumb-item"><a href="{{ url_for('main.drives') }}">Drives</a></li>
+    <li class="breadcrumb-item active" aria-current="page">{{ drive.name }}</li>
+  </ol>
+</nav>
+
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-2"><i class="bi bi-device-ssd me-2 text-warning"></i>{{ drive.name }}</h2>
+  {% if drive.present %}
+    <span class="badge bg-success"><i class="bi bi-hdd-rack me-1"></i>in dock</span>
+    {% if drive.safe_to_remove %}<span class="badge bg-success">safe to remove</span>
+    {% else %}<span class="badge bg-danger">in use — do not remove</span>{% endif %}
+  {% else %}
+    <span class="badge bg-secondary"><i class="bi bi-geo-alt me-1"></i>offsite</span>
+  {% endif %}
+  <div class="ms-auto d-flex flex-wrap gap-1">
+    <button class="btn btn-sm btn-outline-secondary btn-edit" data-drive-id="{{ drive.id }}"
+            data-name="{{ drive.name }}" data-notes="{{ drive.notes }}"><i class="bi bi-pencil me-1"></i>Edit</button>
+    {% if drive.present %}
+    <button class="btn btn-sm btn-outline-warning" data-drive-action="sync" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
+            {% if drive.busy %}disabled{% endif %}><i class="bi bi-arrow-repeat me-1"></i>Sync now</button>
+    <button class="btn btn-sm btn-outline-info" data-drive-action="scrub" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
+            {% if drive.busy %}disabled{% endif %}><i class="bi bi-shield-check me-1"></i>Verify files</button>
+    <button class="btn btn-sm btn-outline-secondary" data-drive-action="eject" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
+            {% if drive.busy %}disabled{% endif %}><i class="bi bi-eject me-1"></i>Eject</button>
+    {% else %}
+    <button class="btn btn-sm btn-outline-danger btn-forget" data-drive-id="{{ drive.id }}" data-name="{{ drive.name }}"
+            data-redirect="{{ url_for('main.drives') }}"><i class="bi bi-trash me-1"></i>Forget</button>
+    {% endif %}
+  </div>
+</div>
+
+<div class="row g-3 mb-3">
+  <div class="col-md-6 col-xl-4">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-info-circle me-1"></i><strong>Details</strong></div>
+      <div class="card-body small">
+        <dl class="row mb-0">
+          <dt class="col-5 text-secondary fw-normal">Model</dt><dd class="col-7">{{ drive.model or '—' }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Serial</dt><dd class="col-7 font-monospace text-break">{{ drive.serial or '—' }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Drive UUID</dt><dd class="col-7 font-monospace text-break">{{ drive.uuid }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Filesystem UUID</dt><dd class="col-7 font-monospace text-break">{{ drive.fs_uuid or '—' }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Device</dt><dd class="col-7 font-monospace">{{ drive.device_path or '—' }}{% if drive.bay %} (bay {{ drive.bay }}){% endif %}</dd>
+          <dt class="col-5 text-secondary fw-normal">First seen</dt><dd class="col-7">{{ ts(drive.first_seen) }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Last seen</dt><dd class="col-7">{{ ts(drive.last_seen) }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Notes</dt><dd class="col-7 text-break">{{ drive.notes or '—' }}</dd>
+        </dl>
+      </div>
+    </div>
+  </div>
+  <div class="col-md-6 col-xl-4">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-pie-chart me-1"></i><strong>Space &amp; status</strong></div>
+      <div class="card-body small">
+        <dl class="row mb-0">
+          <dt class="col-5 text-secondary fw-normal">Capacity</dt><dd class="col-7 tabular">{{ drive.capacity_bytes | fmt_bytes }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Used</dt><dd class="col-7 tabular">{{ drive.used_bytes | fmt_bytes }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Free</dt><dd class="col-7 tabular">{{ drive.free_bytes | fmt_bytes }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Reserve</dt><dd class="col-7 tabular">{{ drive.reserve_bytes | fmt_bytes }} ({{ drive.reserve_percent }}%)</dd>
+          <dt class="col-5 text-secondary fw-normal">Good nights</dt><dd class="col-7 tabular">{{ drive.night_count }}</dd>
+          <dt class="col-5 text-secondary fw-normal">Last sync</dt><dd class="col-7">{{ ts(drive.last_sync_at) }} {% if drive.last_sync_status %}{{ status_badge(drive.last_sync_status) }}{% endif %}</dd>
+          <dt class="col-5 text-secondary fw-normal">Last verify</dt><dd class="col-7">{{ ts(drive.last_scrub_at) }}</dd>
+        </dl>
+        {% if drive.prune_hold %}
+        <div class="alert alert-warning py-2 small mt-3 mb-0">
+          <i class="bi bi-pause-circle-fill me-1"></i><strong>Pruning paused.</strong>
+          A copy to this drive failed, so scheduled and insert syncs no longer delete old nights
+          to make room. Check the drive (or its bay), then run <strong>Sync</strong> by hand:
+          a manual sync prunes again, and a good copy ends the pause.
+          <div class="text-secondary mt-1 text-break">{{ drive.prune_hold }}</div>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+  <div class="col-xl-4">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-list-task me-1"></i><strong>Recent jobs</strong></div>
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-sm mb-0 align-middle">
+            <tbody>
+            {% for j in jobs %}
+              <tr>
+                <td><a href="{{ url_for('main.job_detail', job_id=j.id) }}">#{{ j.id }}</a></td>
+                <td>{{ j.kind }}</td>
+                <td>{{ status_badge(j.status) }}</td>
+                <td class="small">{{ ts(j.created_at, ago=true) }}</td>
+              </tr>
+            {% else %}
+              <tr><td class="text-secondary small p-3">No jobs for this drive.</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card tile">
+  <div class="card-header"><i class="bi bi-calendar3 me-1"></i><strong>Nights on this drive</strong></div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-hover align-middle mb-0">
+        <thead><tr><th>Night</th><th>Status</th><th>Size</th><th class="d-none d-sm-table-cell">Files</th><th>Copied</th><th>Verified</th><th class="d-none d-md-table-cell">Detail</th></tr></thead>
+        <tbody>
+        {% for n in drive.nights %}
+          <tr>
+            <td><a href="{{ url_for('main.night_detail', night=n.night) }}?drive={{ drive.id }}">{{ n.night }}</a></td>
+            <td>{{ status_badge(n.status) }}</td>
+            <td class="tabular small">{{ n.size_bytes | fmt_bytes }}</td>
+            <td class="tabular small d-none d-sm-table-cell">{{ n.file_count if n.file_count is not none else '—' }}</td>
+            <td class="small">{{ ts(n.copied_at) }}</td>
+            <td class="small">{{ ts(n.verified_at) }}</td>
+            <td class="small text-break d-none d-md-table-cell">{{ n.detail }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="7" class="text-secondary text-center py-3">No nights on this drive yet.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+{% include "_drive_edit_modal.html" %}
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/drives.js') }}"></script>
+{% endblock %}

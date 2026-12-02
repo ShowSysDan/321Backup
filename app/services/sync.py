@@ -1,0 +1,925 @@
+"""
+Sync: bring one 321Backup drive up to date with the nights on headset.
+
+A sync job (``run_sync``) works on exactly one drive:
+
+  1. ``source.scan`` refreshes the catalog; ``source.eligible_nights`` gives the
+     complete & valid nights, newest first.
+  2. The drive is mounted (``drive_manager.mounted``) for the rest of the job.
+  3. ``reconcile`` makes the DB agree with the drive: stale ``*.partial``
+     folders are removed, night folders without a DriveNight row are adopted
+     from their manifest (status ok, verified_at None → the next scrub checks
+     them; an unusable manifest makes them ``corrupt``), rows whose folder is
+     gone are deleted.
+  4. ``plan_sync`` (pure) decides what to copy and what to prune.
+  5. The planned nights are then handled ONE AT A TIME, newest first:
+       a. a corrupt copy of the night is deleted (NIGHT_REPLACED) and, only
+          if the drive is short of space right now, the oldest planned
+          nights are pruned (NIGHT_PRUNED) — just in time, never ahead;
+       b. the night is copied into ``<night>.partial`` (chunked copy, each
+          file's SHA-256 checked against the source catalog), SHA256SUMS
+          written, files and folders fsync'd;
+       c. the drive is unmounted and mounted again (drops the page cache so
+          the following reads really come from the SSD). If that cycle is
+          impossible (umount busy, device gone) the copy counts as
+          unverified and is deleted — it is never re-read through the old
+          mount;
+       d. the copy is re-hashed, every dump listed with ``pg_restore -l``
+          and, with FULL_READ_VERIFY, decompressed end to end. Only a copy
+          that passed gets ``manifest.json`` and is renamed ``.partial`` →
+          ``YYYY-MM-DD`` (NIGHT_COPIED).
+     The FIRST copy or verify failure deletes that copy and stops the job
+     (``failed``, or ``partial`` if earlier nights made it): no further
+     nights are pruned or copied.
+  6. A failure writing to or reading back from the drive sets ``Drive.prune_hold``. While it is set, scheduled
+     and insert syncs of that drive copy only what fits WITHOUT pruning, so
+     a drive (or bay) that corrupts every write cannot eat one good night per
+     run. A manual sync prunes again; any night copied and verified clears
+     the hold.
+  7. The drive folders are opened through drive_manager.nights_dir(), which
+     refuses symlinks, so a crafted SSD cannot redirect deletes or writes.
+  8. Drive space and last_sync_* are recorded; a scrub job is queued when
+     one is due (SCRUB_INTERVAL_DAYS).
+
+Drive layout: ``<mount>/321backup/nights/YYYY-MM-DD/`` holding the night's
+files plus ``SHA256SUMS`` and ``manifest.json``::
+
+    {"night": "2026-12-01", "source_host": "headset",
+     "source_path": "/home/pgbackups/2026-12-01",
+     "copied_at": "2026-12-01T08:31:02Z", "verified_at": "2026-12-01T08:40:11Z",
+     "files": {"globals.sql": {"size": 1234, "sha256": "..."}, ...},
+     "databases": ["ProductionDatabase"],
+     "toc": {"ProductionDatabase": {"server_version": "17.2", "pg_dump_version": "17.2",
+                                    "table_count": 412, "archive_created": "..."}},
+     "app_version": "0.1.0", "format": 1}
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import socket
+import tempfile
+import time
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
+
+from app import db
+from app.models import Drive, DriveNight, SourceNight
+from app.services import drive_manager, integrity, pgtools, source
+from app.services.drives import get_backend
+from app.services.drives.base import DriveError
+from app.services.events import event
+from app.services.jobs import JobCancelled, JobSkipped
+
+logger = logging.getLogger(__name__)
+
+MANIFEST_NAME = integrity.MANIFEST_NAME
+MANIFEST_FORMAT = 1
+PARTIAL_SUFFIX = ".partial"
+BLOCK = 4096                    # ext4 block: files are rounded up to this on disk
+META_OVERHEAD = 4 * BLOCK       # folder entry + SHA256SUMS + manifest.json + slack
+CANCEL_CHECK_SECONDS = 2.0      # check_cancel hits the DB; do it at most this often inside copies
+
+_NIGHT_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+# ── Planning (pure) ──────────────────────────────────────────────────────
+
+@dataclass
+class Plan:
+    """Result of ``plan_sync``.
+
+    copy     nights to copy, newest first
+    prune    drive nights to delete first, oldest first
+    skipped  (night, reason) for candidates that will not be copied
+    reason   why the plan stopped early ("" when every candidate fits; "nothing new" when none)
+    discard  nights whose existing bad (corrupt/partial) copy is deleted because it is re-copied
+    reserve  bytes kept free: ceil(fs_total * reserve_pct / 100)
+    free_after  expected free bytes after the plan has been carried out
+    """
+    copy: list[date] = field(default_factory=list)
+    prune: list[date] = field(default_factory=list)
+    skipped: list[tuple[date, str]] = field(default_factory=list)
+    reason: str = ""
+    discard: list[date] = field(default_factory=list)
+    reserve: int = 0
+    free_after: int = 0
+
+
+def reserve_bytes(fs_total: int, reserve_pct) -> int:
+    """ceil(fs_total * reserve_pct / 100), exact for integer percentages."""
+    fs_total = max(0, int(fs_total))
+    if isinstance(reserve_pct, int):
+        return -(-fs_total * max(0, reserve_pct) // 100)
+    return int(math.ceil(fs_total * max(0.0, float(reserve_pct)) / 100.0))
+
+
+def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int],
+              candidates: dict[date, int], discard: dict[date, int] | None = None) -> Plan:
+    """Decide which candidate nights to copy and which drive nights to prune.
+
+    Arguments (all sizes in bytes):
+
+    * ``fs_total``, ``fs_free`` — the drive filesystem now.
+    * ``reserve_pct`` — keep at least ``reserve = ceil(fs_total * pct / 100)`` free.
+    * ``on_drive`` — nights on the drive that may be pruned → bytes freed by deleting them.
+      Good (status ok) copies count as *present*: a candidate that is also in
+      ``on_drive`` is ignored.
+    * ``candidates`` — eligible source nights not (validly) on the drive → bytes the copy needs.
+    * ``discard`` — nights with a bad (corrupt/partial) copy on the drive → bytes it occupies.
+      Such a night is treated as absent; when it is copied again its old bytes are freed
+      first (it then appears in ``Plan.discard``). A bad copy that is not re-copied stays
+      (it should be passed in ``on_drive`` so it can be pruned like any other night).
+
+    Rules:
+
+    * Candidates are taken newest first. For night ``n`` with size ``need``: while
+      ``free - need < reserve``, prune the oldest remaining drive night that is OLDER than
+      ``n``; each prune adds its bytes to ``free``. If it then fits, copy it
+      (``free -= need``); otherwise any prunes tried for ``n`` are undone (pointless
+      deletions), ``n`` is skipped as "no space" and planning STOPS: an older night
+      could only fit by deleting a newer one.
+    * A night larger than the whole usable space (``fs_total - reserve``) is skipped
+      and planning stops.
+    * Invariant: every pruned night is strictly older than every copied night. If a
+      candidate is not newer than a night already pruned for a newer candidate, planning
+      stops there (copying it would trade a newer backup for an older one).
+    * Every remaining older candidate is reported in ``skipped`` with a reason.
+
+    Worked examples (GB = 10**9 bytes; dates written MM-DD):
+
+    1. Room after pruning the oldest night::
+
+           fs_total=100 GB, fs_free=30 GB, reserve_pct=10  → reserve 10 GB
+           on_drive  = {11-28: 20, 11-29: 20, 11-30: 20}
+           candidates = {12-01: 25}
+           12-01: 30-25=5 < 10 → prune 11-28 (free 50) → 50-25=25 ≥ 10 → copy
+           Plan(copy=[12-01], prune=[11-28], free_after=25 GB)
+
+    2. Several new nights, prunes accumulate::
+
+           fs_total=100, fs_free=50, reserve 10
+           on_drive = {11-29: 20, 11-30: 20}, candidates = {12-02: 25, 12-01: 25}
+           12-02: 50-25=25 ≥ 10 → copy (free 25)
+           12-01: 25-25=0 < 10 → prune 11-29 (free 45) → 20 ≥ 10 → copy (free 20)
+           Plan(copy=[12-02, 12-01], prune=[11-29])
+
+    3. An old back-filled night never pushes out newer ones::
+
+           fs_total=100, fs_free=20, reserve 10
+           on_drive = {12-01: 70}, candidates = {11-20: 30}
+           11-20: 20-30 < 10 and nothing on the drive is older than 11-20
+           Plan(copy=[], skipped=[(11-20, "no space ...")], reason="no space for 11-20 ...")
+
+    4. A night bigger than the drive's usable space::
+
+           fs_total=100, fs_free=100, reserve 10 (usable 90), candidates = {12-01: 95, 11-30: 5}
+           Plan(copy=[], skipped=[(12-01, "larger than ..."), (11-30, "not attempted ...")])
+
+    5. Replacing a corrupt copy frees its bytes first::
+
+           fs_total=100, fs_free=15, reserve 10
+           on_drive = {11-30: 40}, candidates = {12-01: 30}, discard = {12-01: 30}
+           12-01: free 15+30=45 → 45-30=15 ≥ 10 → copy
+           Plan(copy=[12-01], discard=[12-01], prune=[])
+
+    6. Reserve rounding: fs_total=1001 bytes, reserve_pct=10 → reserve = ceil(100.1) = 101.
+    """
+    discard = {d: max(0, int(v)) for d, v in (discard or {}).items()}
+    on_drive = {d: max(0, int(v)) for d, v in on_drive.items()}
+    reserve = reserve_bytes(fs_total, reserve_pct)
+    usable = max(0, int(fs_total) - reserve)
+    free = int(fs_free)
+    plan = Plan(reserve=reserve)
+
+    cands = sorted((d for d in candidates if d not in on_drive), reverse=True)
+    if not cands:
+        plan.reason = "nothing new"
+        plan.free_after = free
+        return plan
+
+    prunable = sorted(on_drive)          # oldest first
+    pruned: list[date] = []
+
+    def _stop(i: int, why: str, reason: str) -> None:
+        plan.skipped.append((cands[i], why))
+        for later in cands[i + 1:]:
+            plan.skipped.append((later, f"not attempted: newer night {cands[i].isoformat()} could not be copied"))
+        plan.reason = reason
+
+    for i, n in enumerate(cands):
+        need = max(0, int(candidates[n]))
+        if pruned and max(pruned) >= n:
+            newest_pruned = max(pruned).isoformat()
+            _stop(i, f"older than {newest_pruned}, which is pruned to make room for newer nights",
+                  f"{n.isoformat()} and older would only fit by keeping them instead of newer nights")
+            break
+        if need > usable:
+            _stop(i, f"larger ({need} bytes) than the drive's usable space ({usable} bytes)",
+                  f"{n.isoformat()} ({need} bytes) is larger than the drive's usable space ({usable} bytes)")
+            break
+        trial_free = free + discard.get(n, 0)
+        trial_pruned: list[date] = []
+        avail = [p for p in prunable if p < n and p not in pruned]
+        while trial_free - need < reserve and avail:
+            p = avail.pop(0)
+            trial_pruned.append(p)
+            trial_free += on_drive[p]
+        if trial_free - need >= reserve:
+            pruned.extend(trial_pruned)
+            free = trial_free - need
+            plan.copy.append(n)
+            if n in discard:
+                plan.discard.append(n)
+            continue
+        short = reserve - (trial_free - need)
+        _stop(i, f"no space: needs {need} bytes, {short} bytes short even after pruning every older night",
+              f"no space for {n.isoformat()} ({short} bytes short after pruning every older night)")
+        break
+
+    plan.prune = sorted(pruned)
+    plan.free_after = free
+    return plan
+
+
+# ── Drive folder helpers ─────────────────────────────────────────────────
+
+def _parse_night_name(name: str) -> date | None:
+    if not _NIGHT_NAME_RE.match(name):
+        return None
+    try:
+        return date.fromisoformat(name)
+    except ValueError:
+        return None
+
+
+def list_drive_dir(ndir: str) -> tuple[dict[date, str], list[str], list[str]]:
+    """Classify entries of a drive's nights folder:
+    ({night: path}, [stale *.partial paths], [unexpected entry names])."""
+    nights: dict[date, str] = {}
+    partials: list[str] = []
+    unknown: list[str] = []
+    try:
+        entries = list(os.scandir(ndir))
+    except FileNotFoundError:
+        return nights, partials, unknown
+    for e in sorted(entries, key=lambda x: x.name):
+        is_dir = e.is_dir(follow_symlinks=False)
+        if is_dir and e.name.endswith(PARTIAL_SUFFIX) and \
+                _parse_night_name(e.name[: -len(PARTIAL_SUFFIX)]) is not None:
+            partials.append(e.path)
+            continue
+        d = _parse_night_name(e.name) if is_dir else None
+        if d is not None:
+            nights[d] = e.path
+        else:
+            unknown.append(e.name)
+    return nights, partials, unknown
+
+
+def tree_bytes(path: str) -> int:
+    """Apparent size of every regular file under ``path`` (what deleting it frees, at least)."""
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for f in files:
+            try:
+                st = os.lstat(os.path.join(root, f))
+            except OSError:
+                continue
+            if not os.path.islink(os.path.join(root, f)):
+                total += st.st_size
+    return total
+
+
+def _round_block(n: int) -> int:
+    return -(-max(0, int(n)) // BLOCK) * BLOCK
+
+
+def estimate_need(night: SourceNight) -> int:
+    """Bytes a copy of ``night`` will take on the drive (block-rounded files + metadata)."""
+    sizes = source.get_sizes(night)
+    if sizes:
+        return sum(_round_block(s) for s in sizes.values()) + META_OVERHEAD
+    return int(night.size_bytes or 0) + (int(night.file_count or 0) + 1) * BLOCK + META_OVERHEAD
+
+
+def _iso_z(dt: datetime | None) -> str | None:
+    return dt.replace(microsecond=0).isoformat() + "Z" if dt else None
+
+
+def _parse_iso_utc(value) -> datetime | None:
+    """ISO string (with Z / offset / naive=UTC) → naive UTC datetime, or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    s = value[:-1] + "+00:00" if value.endswith("Z") else value
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _fmt_bytes(n) -> str:
+    n = float(n or 0)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024 or unit == "TiB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TiB"
+
+
+# ── Manifest ─────────────────────────────────────────────────────────────
+
+def build_manifest(night: date, source_path: str, copied_at: datetime, verified_at: datetime,
+                   sums: dict[str, str], sizes: dict[str, int], databases: list[str],
+                   tocs: dict[str, dict], app_version: str) -> dict:
+    return {
+        "night": night.isoformat(),
+        "source_host": socket.gethostname(),
+        "source_path": source_path,
+        "copied_at": _iso_z(copied_at),
+        "verified_at": _iso_z(verified_at),
+        "files": {n: {"size": int(sizes[n]), "sha256": sums[n]} for n in sorted(sums)},
+        "databases": list(databases),
+        "toc": {dbn: {"server_version": t.get("server_version"),
+                      "pg_dump_version": t.get("pg_dump_version"),
+                      "table_count": t.get("table_count"),
+                      "archive_created": t.get("archive_created")}
+                for dbn, t in sorted(tocs.items())},
+        "app_version": app_version,
+        "format": MANIFEST_FORMAT,
+    }
+
+
+def write_manifest(dir_path: str, manifest: dict) -> str:
+    """Atomically write ``manifest.json`` (tmp + fsync + rename + dir fsync); returns its SHA-256."""
+    data = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=".manifest.", suffix=".tmp", dir=dir_path)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(dir_path, MANIFEST_NAME))
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    integrity.fsync_dir(dir_path)
+    return hashlib.sha256(data).hexdigest()
+
+
+def manifest_sha256(dir_path: str) -> str | None:
+    try:
+        return integrity.sha256_file(os.path.join(dir_path, MANIFEST_NAME))
+    except OSError:
+        return None
+
+
+def _safe_file_name(name) -> bool:
+    return isinstance(name, str) and bool(name) and "/" not in name and "\\" not in name \
+        and "\x00" not in name and name not in (".", "..")
+
+
+def load_manifest(dir_path: str, night: date | None = None) -> tuple[dict | None, list[str]]:
+    """Read and validate ``manifest.json``. Returns (manifest or None, problems)."""
+    path = os.path.join(dir_path, MANIFEST_NAME)
+    try:
+        with open(path, "rb") as f:
+            m = json.loads(f.read().decode("utf-8"))
+    except FileNotFoundError:
+        return None, ["manifest.json missing"]
+    except (OSError, ValueError) as exc:
+        return None, [f"manifest.json unreadable: {exc}"]
+    if not isinstance(m, dict):
+        return None, ["manifest.json is not an object"]
+    problems: list[str] = []
+    if m.get("format") != MANIFEST_FORMAT:
+        problems.append(f"manifest.json format {m.get('format')!r} not supported")
+    if night is not None and m.get("night") != night.isoformat():
+        problems.append(f"manifest.json is for night {m.get('night')!r}, folder is {night.isoformat()}")
+    files = m.get("files")
+    if not isinstance(files, dict) or not files:
+        problems.append("manifest.json lists no files")
+    else:
+        for name, meta in files.items():
+            if not _safe_file_name(name) or not isinstance(meta, dict) \
+                    or not isinstance(meta.get("size"), int) or meta["size"] < 0 \
+                    or not isinstance(meta.get("sha256"), str) or not _HEX_RE.match(meta["sha256"]):
+                problems.append(f"manifest.json has an invalid entry for {name!r}")
+    if not isinstance(m.get("databases", []), list):
+        problems.append("manifest.json databases is not a list")
+    return (m if not problems else None), problems
+
+
+def manifest_sums(m: dict) -> dict[str, str]:
+    return {n: meta["sha256"] for n, meta in m["files"].items()}
+
+
+def manifest_sizes(m: dict) -> dict[str, int]:
+    return {n: int(meta["size"]) for n, meta in m["files"].items()}
+
+
+def manifest_databases(m: dict) -> list[str]:
+    from app.routes._helpers import DB_NAME_RE
+    return [d for d in m.get("databases", []) if isinstance(d, str) and DB_NAME_RE.match(d)]
+
+
+# ── Reconcile DB ↔ drive ─────────────────────────────────────────────────
+
+def _adopt_night(drive: Drive, night: date, path: str) -> DriveNight:
+    """DriveNight for a folder the DB did not know: ok (unverified) if its manifest,
+    SHA256SUMS and file sizes agree; otherwise corrupt."""
+    m, problems = load_manifest(path, night)
+    sums = None
+    try:
+        sums = integrity.read_sums(path)
+        if sums is None:
+            problems.append("SHA256SUMS missing")
+    except ValueError as exc:
+        problems.append(f"SHA256SUMS malformed: {exc}")
+    if m is not None and sums is not None:
+        if manifest_sums(m) != sums:
+            problems.append("manifest.json and SHA256SUMS disagree")
+        present = set(integrity.list_data_files(path))
+        if present != set(sums):
+            problems.append("files on drive differ from SHA256SUMS")
+        on_disk = integrity.file_sizes(path, sums)
+        for n, sz in manifest_sizes(m).items():
+            if on_disk.get(n) != sz:
+                problems.append(f"size mismatch: {n}")
+    size, count = integrity.dir_size(path)
+    row = DriveNight(drive_id=drive.id, night=night, size_bytes=size, file_count=count)
+    if problems:
+        row.status = "corrupt"
+        row.detail = ("adopted: " + "; ".join(problems))[:4000]
+    else:
+        row.status = "ok"
+        row.copied_at = _parse_iso_utc(m.get("copied_at"))
+        row.verified_at = None
+        row.manifest_sha256 = manifest_sha256(path)
+        row.detail = "adopted from manifest; not yet re-verified on this system"
+    return row
+
+
+def reconcile(ctx, drive: Drive, ndir: str, remove_partials: bool = True) -> dict[date, tuple[DriveNight, str]]:
+    """Make DriveNight rows match the folders in ``ndir``. Returns {night: (row, path)}.
+    Commits."""
+    nights, partials, unknown = list_drive_dir(ndir)
+    for p in partials:
+        if remove_partials:
+            shutil.rmtree(p, ignore_errors=True)
+            ctx.info(f"removed unfinished copy {os.path.basename(p)}")
+        else:
+            ctx.info(f"unfinished copy {os.path.basename(p)} present (the next sync removes it)")
+    for name in unknown:
+        ctx.warn(f"unexpected entry in the nights folder of {drive.name}: {name} (left alone)")
+
+    rows = {r.night: r for r in DriveNight.query.filter_by(drive_id=drive.id).all()}
+    for d, r in rows.items():
+        if d not in nights:
+            ctx.warn(f"{d.isoformat()} is recorded on {drive.name} but its folder is gone; forgetting it")
+            db.session.delete(r)
+    out: dict[date, tuple[DriveNight, str]] = {}
+    for d, path in sorted(nights.items()):
+        row = rows.get(d)
+        if row is None:
+            row = _adopt_night(drive, d, path)
+            db.session.add(row)
+            if row.status == "ok":
+                ctx.info(f"adopted {d.isoformat()} found on {drive.name} (will be re-verified by a scrub)")
+            else:
+                ctx.warn(f"found {d.isoformat()} on {drive.name} without a usable manifest: {row.detail}")
+        out[d] = (row, path)
+    db.session.commit()
+    return out
+
+
+# ── Progress / cancel helpers ────────────────────────────────────────────
+
+class _Progress:
+    """Maps bytes of work onto the job's lo..hi percent band."""
+
+    def __init__(self, ctx, total: int, lo: float = 5, hi: float = 98):
+        self.ctx, self.total, self.lo, self.hi = ctx, max(1, int(total)), lo, hi
+        self.done = 0
+
+    def _emit(self, value: int) -> None:
+        self.ctx.progress(self.lo + (self.hi - self.lo) * min(1.0, value / self.total))
+
+    def cb(self):
+        base = self.done
+        return lambda n: self._emit(base + n)
+
+    def advance(self, n: int) -> None:
+        self.done += max(0, int(n))
+        self._emit(self.done)
+
+
+def throttled_cancel(ctx, interval: float = CANCEL_CHECK_SECONDS):
+    """cancel_cb for tight loops: ctx.check_cancel() at most every ``interval`` seconds.
+    (check_cancel expires the session, so callers commit before entering such loops.)"""
+    last = [0.0]
+
+    def cb() -> None:
+        now = time.monotonic()
+        if now - last[0] >= interval:
+            last[0] = now
+            ctx.check_cancel()
+    return cb
+
+
+# ── Scrub scheduling ─────────────────────────────────────────────────────
+
+def scrub_due(app, drive: Drive) -> bool:
+    """SCRUB_INTERVAL_DAYS > 0 and the drive's last scrub (or any ok night's last
+    verification) is missing or older than the interval."""
+    try:
+        days = int(app.config.get("SCRUB_INTERVAL_DAYS", 30))
+    except (TypeError, ValueError):
+        days = 30
+    if days <= 0:
+        return False
+    cutoff = datetime.utcnow() - timedelta(days=days)
+    if drive.last_scrub_at is None or drive.last_scrub_at < cutoff:
+        return True
+    stale = DriveNight.query.filter(DriveNight.drive_id == drive.id, DriveNight.status == "ok",
+                                    (DriveNight.verified_at.is_(None)) | (DriveNight.verified_at < cutoff)).first()
+    return stale is not None
+
+
+def _maybe_submit_scrub(ctx, drive_id: int) -> None:
+    from app.services import jobs
+    try:
+        drive = db.session.get(Drive, drive_id)
+        if drive is None or not drive.present or not scrub_due(ctx.app, drive):
+            return
+        job = ctx.job
+        trigger = job.trigger if job is not None else "schedule"
+        sj = jobs.submit("scrub", "scrub.run_scrub", drive_id=drive_id,
+                         params={"drive_id": drive_id, "nights": None, "due_only": True}, trigger=trigger)
+        ctx.info(f"scrub due on {drive.name}: queued job #{sj.id}")
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception("could not queue scrub for drive %s", drive_id)
+        ctx.warn(f"could not queue the due scrub: {exc}")
+
+
+# ── Copy / verify ────────────────────────────────────────────────────────
+
+class _NightError(Exception):
+    """One night could not be copied/verified; other nights continue."""
+
+
+@dataclass
+class _Pending:
+    night: date
+    name: str                    # "<night>.partial"
+    sums: dict[str, str]
+    sizes: dict[str, int]
+    databases: list[str]
+    source_path: str
+    copied_at: datetime
+    tocs: dict[str, dict] = field(default_factory=dict)
+
+
+def _remove_night(ctx, drive: Drive, night: date, path: str, row: DriveNight | None,
+                  code: str, level: str, why: str) -> None:
+    shutil.rmtree(path)
+    if row is not None:
+        db.session.delete(row)
+    db.session.commit()
+    msg = f"deleted {night.isoformat()} from {drive.name}: {why}"
+    ctx.log(msg, "INFO" if level == "INFO" else "WARNING")
+    event(level, code, msg, drive=drive.name, night=night.isoformat())
+
+
+def _copy_night(ctx, sn: SourceNight, ndir: str, prog: _Progress, cancel_cb) -> _Pending:
+    app = ctx.app
+    night = sn.night
+    ns = night.isoformat()
+    src = source.night_path(app, night)
+    sums = source.get_sums(sn)
+    if not sums:
+        raise _NightError(f"{ns}: the source catalog has no checksums for this night")
+    sizes = source.get_sizes(sn)
+    for name in sums:
+        if name not in sizes:
+            sizes[name] = os.path.getsize(os.path.join(src, name))
+    partial_name = ns + PARTIAL_SUFFIX
+    partial = os.path.join(ndir, partial_name)
+    if os.path.lexists(partial):
+        shutil.rmtree(partial)
+    os.mkdir(partial)
+    try:
+        ctx.info(f"copying {ns}: {len(sums)} file(s), {_fmt_bytes(sum(sizes.values()))}")
+        for name in sorted(sums):
+            digest = integrity.copy_file(os.path.join(src, name), os.path.join(partial, name),
+                                         cancel_cb=cancel_cb, progress_cb=prog.cb())
+            prog.advance(sizes[name])
+            if digest != sums[name].lower():
+                raise _NightError(f"{ns}: {name} changed on headset or was misread during the copy "
+                                  "(SHA-256 differs from the catalog)")
+        integrity.write_sums_file(partial, sums)
+        integrity.fsync_dir(partial)
+        integrity.fsync_dir(ndir)
+    except BaseException:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    return _Pending(night=night, name=partial_name, sums=dict(sums), sizes=sizes,
+                    databases=sn.database_list, source_path=src, copied_at=datetime.utcnow())
+
+
+def _verify_pending(ctx, p: _Pending, ndir: str, prog: _Progress, cancel_cb, full_read: bool) -> list[str]:
+    """Re-read a copied night from the drive. Returns problems ([] = good); fills ``p.tocs``."""
+    app = ctx.app
+    path = os.path.join(ndir, p.name)
+    problems = integrity.verify_dir(path, p.sums, cancel_cb=cancel_cb, sizes=p.sizes, progress_cb=prog.cb())
+    prog.advance(sum(p.sizes.values()))
+    p.tocs = {}
+    if problems:
+        return problems
+    for dbn in p.databases:
+        dump = os.path.join(path, f"{dbn}.dump")
+        try:
+            p.tocs[dbn] = pgtools.toc_summary(pgtools.toc(app, dump))
+        except pgtools.PgToolError as exc:
+            problems.append(f"{dbn}.dump: pg_restore -l failed: {exc}")
+            continue
+        if full_read:
+            ctx.info(f"{p.night.isoformat()}: full read of {dbn}.dump")
+            try:
+                pgtools.full_read(app, dump, cancel_cb=cancel_cb)
+            except pgtools.PgToolError as exc:
+                problems.append(f"{dbn}.dump: full read failed: {exc}")
+            prog.advance(p.sizes.get(f"{dbn}.dump", 0))
+    return problems
+
+
+def _finalize(ctx, drive: Drive, p: _Pending, ndir: str) -> None:
+    path = os.path.join(ndir, p.name)
+    final = os.path.join(ndir, p.night.isoformat())
+    verified_at = datetime.utcnow()
+    manifest = build_manifest(p.night, p.source_path, p.copied_at, verified_at, p.sums, p.sizes,
+                              p.databases, p.tocs, ctx.app.config.get("APP_VERSION", ""))
+    msha = write_manifest(path, manifest)
+    if os.path.lexists(final):
+        shutil.rmtree(final)
+    os.rename(path, final)
+    integrity.fsync_dir(ndir)
+    size, count = integrity.dir_size(final)
+    row = DriveNight.query.filter_by(drive_id=drive.id, night=p.night).first()
+    if row is None:
+        row = DriveNight(drive_id=drive.id, night=p.night)
+        db.session.add(row)
+    row.size_bytes, row.file_count = size, count
+    row.copied_at, row.verified_at = p.copied_at, verified_at
+    row.status, row.manifest_sha256, row.detail = "ok", msha, ""
+    db.session.commit()
+    ns = p.night.isoformat()
+    ctx.info(f"{ns} copied and verified on {drive.name} ({_fmt_bytes(size)})")
+    event("INFO", "NIGHT_COPIED", f"copied {ns} to {drive.name}", drive=drive.name, night=ns)
+
+
+@dataclass
+class _Outcome:
+    copied: list[date] = field(default_factory=list)
+    failures: list[str] = field(default_factory=list)
+    pruned: list[date] = field(default_factory=list)
+    replaced: list[date] = field(default_factory=list)
+    not_copied: list[tuple[date, str]] = field(default_factory=list)
+
+
+class _NoFit(Exception):
+    """The newest eligible night cannot be placed on the drive."""
+
+
+def _set_prune_hold(drive_id: int, reason: str | None) -> None:
+    """Record (reason) or clear (None) the drive's prune hold. Commits."""
+    drive = db.session.get(Drive, drive_id)
+    if drive is not None and (drive.prune_hold or None) != reason:
+        drive.prune_hold = reason[:1000] if reason else None
+        db.session.commit()
+
+
+def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: _Outcome) -> None:
+    app = ctx.app
+    drive_id, name = drive.id, drive.name
+    ndir = drive_manager.nights_dir(mp, create=True)     # refuses symlinked drive folders
+    entries = reconcile(ctx, drive, ndir, remove_partials=True)
+
+    src_by_night = {sn.night: sn for sn in eligible}
+    ok_on = {d: tree_bytes(p) for d, (r, p) in entries.items() if r.status == "ok"}
+    bad_on = {d: tree_bytes(p) for d, (r, p) in entries.items() if r.status != "ok"}
+    candidates = {d: estimate_need(sn) for d, sn in src_by_night.items() if d not in ok_on}
+    discard = {d: bad_on[d] for d in candidates if d in bad_on}
+    on_drive = dict(ok_on)
+    on_drive.update({d: v for d, v in bad_on.items() if d not in candidates})
+
+    # After a failed copy, scheduled/insert syncs must not keep deleting good nights to
+    # make room for copies that keep failing (bad bay, cable, dying SSD). Only a manual
+    # sync, or a night copied and verified again, lifts the hold.
+    job = ctx.job
+    manual = job is not None and job.trigger == "manual"
+    hold = drive.prune_hold
+    plan_on_drive = on_drive
+    if hold and not manual:
+        ctx.warn(f"pruning is paused on {name} because an earlier copy failed ({hold}); "
+                 "copying only what fits without deleting nights. A manual sync resumes pruning.")
+        plan_on_drive = {}
+    elif hold:
+        ctx.info(f"manual sync: pruning resumes on {name} (paused after: {hold})")
+
+    backend = get_backend(app)
+    total, free = backend.statvfs(mp)
+    pct = app.config.get("RESERVE_PERCENT", 10)
+    plan = plan_sync(total, free, pct, plan_on_drive, candidates, discard=discard)
+    ctx.info(f"{name}: {_fmt_bytes(total)} total, {_fmt_bytes(free)} free, reserve {pct}% "
+             f"({_fmt_bytes(plan.reserve)}); {len(ok_on)} good night(s) on drive, "
+             f"{len(candidates)} eligible night(s) not on it")
+    out.not_copied = list(plan.skipped)
+    for n, why in plan.skipped:
+        ctx.info(f"not copying {n.isoformat()}: {why}")
+
+    if not plan.copy:
+        newest = eligible[0].night if eligible else None
+        newest_on = max(ok_on) if ok_on else None
+        if newest is not None and newest not in ok_on and (newest_on is None or newest > newest_on):
+            why = plan.reason + ("; pruning is paused after a failed copy" if plan_on_drive is not on_drive else "")
+            raise _NoFit(f"newest night {newest.isoformat()} does not fit on {name}: {why}")
+        if not eligible:
+            raise JobSkipped("no eligible nights on headset")
+        raise JobSkipped("nothing new" if not candidates else f"nothing new that fits ({plan.reason})")
+
+    ctx.info("plan: copy " + ", ".join(d.isoformat() for d in plan.copy)
+             + ("; prune up to " + ", ".join(d.isoformat() for d in plan.prune) if plan.prune else "")
+             + f"; expected free afterwards {_fmt_bytes(plan.free_after)}")
+
+    full_read = bool(app.config.get("FULL_READ_VERIFY", True))
+    copy_bytes = sum(sum(source.get_sizes(src_by_night[d]).values()) or (src_by_night[d].size_bytes or 0)
+                     for d in plan.copy)
+    dump_bytes = 0
+    if full_read:
+        for d in plan.copy:
+            sz = source.get_sizes(src_by_night[d])
+            dump_bytes += sum(v for k, v in sz.items() if k.endswith(".dump"))
+    prog = _Progress(ctx, copy_bytes * 2 + dump_bytes)
+    cancel_cb = throttled_cancel(ctx)
+    prune_queue = list(plan.prune)          # oldest first; every one is older than every copy
+    cur_mp = mp
+
+    def fail(d: date, msg: str, code: str, drive_fault: bool = True) -> None:
+        out.failures.append(msg[:2000])
+        ctx.error(msg)
+        event("ERROR", code, msg[:1000], drive=name, night=d.isoformat())
+        if drive_fault:     # writing to / reading back from this drive went wrong
+            _set_prune_hold(drive_id, f"{d.isoformat()} failed on {datetime.utcnow():%Y-%m-%d %H:%M} UTC: {msg}"[:1000])
+        ctx.error("stopping this sync: no more nights are pruned or copied after a failure")
+
+    # One night at a time: make room just in time, copy, remount, verify, finalize.
+    # The first failure stops the job, so a failing drive loses at most the nights
+    # pruned for that one copy (and with the prune hold, nothing more on later runs).
+    for d in plan.copy:
+        ctx.check_cancel()
+        ns = d.isoformat()
+        need = candidates[d]
+        if d in plan.discard:
+            row, path = entries[d]
+            _remove_night(ctx, drive, d, path, row, "NIGHT_REPLACED", "WARNING",
+                          f"bad copy ({row.status}) is replaced by a fresh copy")
+            out.replaced.append(d)
+        _, free_now = backend.statvfs(cur_mp)
+        while prune_queue and free_now - need < plan.reserve:
+            ctx.check_cancel()
+            p = prune_queue.pop(0)
+            row, path = entries[p]
+            _remove_night(ctx, drive, p, path, row, "NIGHT_PRUNED", "INFO", "oldest night pruned to make room")
+            out.pruned.append(p)
+            _, free_now = backend.statvfs(cur_mp)
+        if free_now - need < plan.reserve:
+            why = (f"needs {_fmt_bytes(need)}, only {_fmt_bytes(free_now)} free with a "
+                   f"{_fmt_bytes(plan.reserve)} reserve")
+            ctx.warn(f"not copying {ns}: {why}")
+            out.not_copied.append((d, why))
+            if not out.copied:
+                raise _NoFit(f"night {ns} does not fit on {name}: {why}")
+            break
+
+        try:
+            pending = _copy_night(ctx, src_by_night[d], ndir, prog, cancel_cb)
+        except _NightError as exc:          # the source changed or has no sums: not the drive's fault
+            fail(d, str(exc), "NIGHT_COPY_FAILED", drive_fault=False)
+            break
+        except (OSError, pgtools.PgToolError) as exc:
+            fail(d, f"{ns}: copy failed: {exc}", "NIGHT_COPY_FAILED")
+            break
+
+        partial = os.path.join(ndir, pending.name)
+        try:
+            ctx.info(f"{ns}: flushed; remounting {name} to verify from the SSD")
+            try:
+                cur_mp = drive_manager.remount(app, drive)
+                ndir = drive_manager.nights_dir(cur_mp)
+                partial = os.path.join(ndir, pending.name)
+            except DriveError as exc:
+                # Never verify through the old mount: the reads would come from the
+                # page cache, not the SSD. Unverified means not copied.
+                fail(d, f"{ns}: could not remount {name} to verify the copy ({exc}); "
+                        "the copy is discarded", "NIGHT_VERIFY_FAILED")
+                break
+            ctx.info(f"verifying {ns} on {name}")
+            problems = _verify_pending(ctx, pending, ndir, prog, cancel_cb, full_read)
+            if problems:
+                fail(d, f"{ns}: verification failed on {name}: " + "; ".join(problems), "NIGHT_VERIFY_FAILED")
+                break
+            _finalize(ctx, drive, pending, ndir)
+            partial = None
+            out.copied.append(d)
+            _set_prune_hold(drive_id, None)
+        finally:
+            if partial is not None:      # failed, cancelled or aborted before it was finalized
+                shutil.rmtree(partial, ignore_errors=True)
+
+
+def run_sync(ctx, drive_id) -> str:
+    """Job handler: copy every new eligible night onto one drive (see module docstring)."""
+    app = ctx.app
+    drive = db.session.get(Drive, int(drive_id))
+    if drive is None:
+        raise ValueError(f"drive {drive_id} does not exist")
+    if not drive.present:
+        raise JobSkipped(f"drive {drive.name} is not in the dock")
+    name = drive.name
+
+    ctx.info("checking source nights on headset")
+    source.scan(app, ctx=ctx)
+    db.session.commit()
+    eligible = source.eligible_nights(app)
+    ctx.info(f"{len(eligible)} eligible night(s) on headset"
+             + (f", newest {eligible[0].night.isoformat()}" if eligible else ""))
+    ctx.progress(5)
+    ctx.check_cancel()
+
+    out = _Outcome()
+    status = "failed"
+    result_exc: BaseException | None = None
+    try:
+        with drive_manager.mounted(app, drive, cancel_cb=ctx.check_cancel) as mp:
+            try:
+                _sync_mounted(ctx, drive, mp, eligible, out)
+            finally:
+                try:
+                    db.session.rollback()
+                    drive = db.session.get(Drive, int(drive_id))
+                    drive_manager.update_space(app, drive, mp)
+                    db.session.commit()
+                except Exception:
+                    db.session.rollback()
+                    logger.exception("could not record space of drive %s", name)
+        status = ("partial" if out.copied else "failed") if out.failures else "ok"
+    except JobSkipped as exc:
+        status, result_exc = "skipped", exc
+    except JobCancelled as exc:
+        status, result_exc = None, exc
+    except _NoFit as exc:
+        status, result_exc = "failed", RuntimeError(str(exc))
+        event("ERROR", "SYNC_NO_SPACE", str(exc), drive=name)
+    except Exception as exc:
+        status, result_exc = "failed", exc
+
+    db.session.rollback()
+    drive = db.session.get(Drive, int(drive_id))
+    if drive is not None and status is not None:
+        drive.last_sync_at = datetime.utcnow()
+        drive.last_sync_status = status
+        db.session.commit()
+    if status is not None:
+        _maybe_submit_scrub(ctx, int(drive_id))
+    if result_exc is not None:
+        raise result_exc
+
+    parts = []
+    if out.copied:
+        parts.append("copied " + ", ".join(d.isoformat() for d in sorted(out.copied, reverse=True)))
+    if out.pruned:
+        parts.append(f"pruned {len(out.pruned)}")
+    if out.replaced:
+        parts.append(f"replaced {len(out.replaced)} bad cop{'y' if len(out.replaced) == 1 else 'ies'}")
+    if out.not_copied:
+        parts.append(f"{len(out.not_copied)} older night(s) do not fit")
+    summary = f"{name}: " + ("; ".join(parts) or "no changes")
+    if out.failures:
+        raise RuntimeError(f"{name}: {len(out.failures)} night(s) failed ({out.failures[0][:200]}); "
+                           + "; ".join(parts))
+    return summary

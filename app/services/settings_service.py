@@ -88,7 +88,8 @@ SETTINGS_SCHEMA: list[dict] = [
     dict(key="RESTORE_JOBS", type="int", default="2", min=1, max=16, group="Verify Restore",
          label="Parallel restore workers", description="pg_restore -j. headset has 4 GB RAM; keep this small."),
     dict(key="LOCAL_PG_HOST", type="string", default="", group="Verify Restore",
-         label="Local PostgreSQL host", description="Empty = Unix socket (peer auth)."),
+         label="Local PostgreSQL host",
+         description="Empty = Unix socket (peer auth). Only a socket directory or localhost is accepted: restores drop and recreate databases."),
     dict(key="LOCAL_PG_PORT", type="int", default="5432", min=1, max=65535, group="Verify Restore",
          label="Local PostgreSQL port", description=""),
     dict(key="LOCAL_PG_USER", type="string", default="backup321", group="Verify Restore",
@@ -132,6 +133,14 @@ _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
 
 # ── Coercion / validation ────────────────────────────────────────────────
+
+LOCAL_PG_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def local_pg_host_ok(value: str) -> bool:
+    """LOCAL_PG_HOST may only name the local cluster: empty, a socket directory or loopback."""
+    v = (value or "").strip()
+    return v == "" or (v.startswith("/") and "\x00" not in v and "\n" not in v) or v.lower() in LOCAL_PG_HOSTS
 
 def coerce(key: str, raw: str) -> Any:
     s = SCHEMA_MAP.get(key)
@@ -183,6 +192,10 @@ def validate(key: str, raw: Any) -> tuple[bool, str, str]:
         if val and not re.match(r"^https?://[^\s]+$", val):
             return False, val, f"{s['label']}: must start with http:// or https://"
         return True, val, ""
+    if key == "LOCAL_PG_HOST" and not local_pg_host_ok(val):
+        return False, val, (f"{s['label']}: must be empty (default socket), a socket directory "
+                            "(absolute path) or localhost / 127.0.0.1 / ::1 — restores drop databases, "
+                            "so they never go to another server")
     if key == "SYSLOG_TAG" and not re.match(r"^[A-Za-z0-9._-]{1,32}$", val):
         return False, val, f"{s['label']}: letters, digits, . _ - only (max 32)"
     if "\n" in val or "\x00" in val:

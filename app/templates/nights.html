@@ -1,0 +1,98 @@
+{% extends "base.html" %}
+{% from "_macros.html" import status_badge, ts %}
+{% block title %}Backups — 321Backup{% endblock %}
+
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-auto"><i class="bi bi-calendar3 me-2 text-secondary"></i>Backups</h2>
+  <button class="btn btn-sm btn-outline-info" id="btn-source-check"
+          title="Scan {{ config.SOURCE_ROOT }} again and check every changed night">
+    <i class="bi bi-search me-1"></i>Re-check source folder
+  </button>
+</div>
+
+<p class="small text-secondary mb-2">
+  One row per night. <strong>headset</strong> is the folder written by the 02:00 refresh; the other columns are the SSDs.
+  <span class="cell-legend ms-2"><span class="text-success fw-bold">✓</span> ok</span>
+  <span class="cell-legend ms-2"><span class="text-danger fw-bold">✗</span> corrupt / invalid</span>
+  <span class="cell-legend ms-2"><span class="text-warning fw-bold">!</span> partial / missing</span>
+  <span class="cell-legend ms-2"><span class="text-secondary">—</span> absent</span>
+</p>
+
+<div class="card tile">
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-sm table-hover align-middle mb-0 matrix">
+        <thead>
+          <tr>
+            <th>Night</th>
+            <th class="text-center">headset</th>
+            {% for d in matrix.drives %}
+            <th class="text-center">
+              <a class="text-decoration-none {{ 'text-warning' if d.present else 'text-secondary' }}"
+                 href="{{ url_for('main.drive_detail', drive_id=d.id) }}"
+                 title="{{ 'in dock' if d.present else 'offsite' }}">{{ d.name }}</a>
+            </th>
+            {% endfor %}
+            <th>Size</th>
+            <th class="d-none d-md-table-cell">Databases</th>
+            <th>Refresh</th>
+            <th class="d-none d-sm-table-cell">Valid</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for n in matrix.nights %}
+          {% set src = n.source %}
+          <tr>
+            <td class="text-nowrap"><a href="{{ url_for('main.night_detail', night=n.night) }}">{{ n.night }}</a></td>
+            {% if src and src.present %}
+              {% if src.valid %}
+              <td class="cell cell-ok" data-bs-toggle="tooltip" title="on headset, valid ({{ src.size_bytes | fmt_bytes }})">✓</td>
+              {% else %}
+              <td class="cell cell-bad" data-bs-toggle="tooltip"
+                  title="on headset but invalid: {{ (src.problems or ['not checked yet']) | join('; ') }}">✗</td>
+              {% endif %}
+            {% else %}
+              <td class="cell cell-none" data-bs-toggle="tooltip" title="no longer on headset">—</td>
+            {% endif %}
+            {% for d in matrix.drives %}
+              {% set c = n.drives.get(d.id|string) %}
+              {% if not c %}
+              <td class="cell cell-none" data-bs-toggle="tooltip" title="not on {{ d.name }}">—</td>
+              {% elif c.status == 'ok' %}
+              <td class="cell cell-ok" data-bs-toggle="tooltip"
+                  title="{{ d.name }}: ok, {{ c.size_bytes | fmt_bytes }}, copied {{ c.copied_at or '?' }}, verified {{ c.verified_at or 'never' }} (UTC)">✓</td>
+              {% elif c.status == 'corrupt' %}
+              <td class="cell cell-bad" data-bs-toggle="tooltip" title="{{ d.name }}: CORRUPT {{ c.detail }}">✗</td>
+              {% else %}
+              <td class="cell cell-warn" data-bs-toggle="tooltip" title="{{ d.name }}: {{ c.status }} {{ c.detail }}">!</td>
+              {% endif %}
+            {% endfor %}
+            <td class="small tabular text-nowrap">{{ n.size_bytes | fmt_bytes }}</td>
+            <td class="small d-none d-md-table-cell">
+              {% if n.databases %}<span title="{{ n.databases | join(', ') }}">{{ n.databases | length }}: {{ n.databases[:3] | join(', ') }}{% if n.databases | length > 3 %}, …{% endif %}</span>{% else %}—{% endif %}
+            </td>
+            <td>{% if src %}{{ status_badge(src.log_status) }}{% else %}<span class="text-secondary">—</span>{% endif %}</td>
+            <td class="d-none d-sm-table-cell">
+              {% if src %}{% if src.valid %}<span class="text-success">yes</span>{% else %}<span class="text-danger fw-semibold">no</span>{% endif %}{% else %}—{% endif %}
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="{{ 6 + matrix.drives | length }}" class="text-secondary text-center py-4">
+            No nights known yet. Click <em>Re-check source folder</em> to scan {{ config.SOURCE_ROOT }}.
+          </td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+document.getElementById('btn-source-check').addEventListener('click', (ev) => {
+  window.B321.action(ev.currentTarget, 'POST', '/api/source/check', {}, 'Source check queued');
+});
+</script>
+{% endblock %}

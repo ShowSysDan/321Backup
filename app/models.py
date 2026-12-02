@@ -56,6 +56,9 @@ class Drive(db.Model):
     used_bytes = db.Column(db.BigInteger)
     free_bytes = db.Column(db.BigInteger)
     notes = db.Column(db.Text)
+    # Set (to the reason) when a copy to this drive failed: scheduled/insert syncs then
+    # stop pruning old nights until a night is copied and verified again (sync.py).
+    prune_hold = db.Column(db.Text)
 
     nights = db.relationship(
         "DriveNight", back_populates="drive", cascade="all, delete-orphan",
@@ -82,6 +85,7 @@ class Drive(db.Model):
             "used_bytes": self.used_bytes,
             "free_bytes": self.free_bytes,
             "notes": self.notes or "",
+            "prune_hold": self.prune_hold or None,
             "night_count": len([n for n in self.nights if n.status == "ok"]),
             "newest_night": _date(max((n.night for n in self.nights if n.status == "ok"), default=None)),
             "oldest_night": _date(min((n.night for n in self.nights if n.status == "ok"), default=None)),
