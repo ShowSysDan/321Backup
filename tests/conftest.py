@@ -60,6 +60,8 @@ def _reset_module_state() -> None:
     identify.shutdown()
     identify._last_error = None
     identify._last_start = identify._last_event = -1e9
+    from app.services import health
+    health.reset_state()
 
 
 # ── PostgreSQL ───────────────────────────────────────────────────────────

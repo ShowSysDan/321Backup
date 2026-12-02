@@ -91,6 +91,16 @@ class Drive(db.Model):
     # do I take?" prefers the up-to-date drive that has been in the dock the longest, so
     # drives rotate and the one that just came back stays to receive tonight's copy.
     inserted_at = db.Column(db.DateTime)
+    # SMART summary of the newest reading (app/services/health.py; history in drive_health).
+    smart_checked_at = db.Column(db.DateTime)
+    smart_verdict = db.Column(db.String(8))          # ok | warn | fail | unknown
+    smart_passed = db.Column(db.Boolean)             # smartctl's overall verdict (None = not reported)
+    smart_wear_pct = db.Column(db.Integer)
+    smart_temp_c = db.Column(db.Integer)
+    smart_summary = db.Column(db.Text)
+    smart_error = db.Column(db.Text)                 # why the last reading failed (cleared by a good one)
+    smart_error_at = db.Column(db.DateTime)
+    smart_selftest_at = db.Column(db.DateTime)       # last short self-test started from 321Backup
 
     nights = db.relationship(
         "DriveNight", back_populates="drive", cascade="all, delete-orphan",
@@ -105,6 +115,23 @@ class Drive(db.Model):
     @property
     def repair_night_list(self) -> list:
         return sorted(self.repair_night_intents)
+
+    def smart_dict(self) -> dict:
+        try:
+            from flask import current_app
+            if not current_app.config.get("SMART_ENABLED", True):
+                # Monitoring is off: no (stale) verdict on badges and in the readout.
+                return {"verdict": None, "checked_at": _iso(self.smart_checked_at), "passed": None,
+                        "wear_pct_used": self.smart_wear_pct, "temp_c": None,
+                        "summary": "SMART monitoring is off (SMART_ENABLED)", "error": None, "error_at": None,
+                        "selftest_at": _iso(self.smart_selftest_at), "off": True}
+        except RuntimeError:
+            pass
+        return {"verdict": self.smart_verdict or None, "checked_at": _iso(self.smart_checked_at),
+                "passed": self.smart_passed, "wear_pct_used": self.smart_wear_pct,
+                "temp_c": self.smart_temp_c, "summary": self.smart_summary or None,
+                "error": self.smart_error or None, "error_at": _iso(self.smart_error_at),
+                "selftest_at": _iso(self.smart_selftest_at)}
 
     def to_dict(self, include_nights: bool = False) -> dict:
         d = {
@@ -134,6 +161,7 @@ class Drive(db.Model):
             "fsck_problem": self.fsck_problem or None,
             "last_fsck_at": _iso(self.last_fsck_at),
             "inserted_at": _iso(self.inserted_at),
+            "smart": self.smart_dict(),
             "night_count": len([n for n in self.nights if n.status == "ok"]),
             "newest_night": _date(max((n.night for n in self.nights if n.status == "ok"), default=None)),
             "oldest_night": _date(min((n.night for n in self.nights if n.status == "ok"), default=None)),
@@ -179,6 +207,41 @@ class DriveNight(db.Model):
             "detail": self.detail or "",
             "origin": self.origin or "unknown",
         }
+
+
+class DriveHealth(db.Model):
+    """One SMART reading of one drive (app/services/health.py). Key numbers as columns;
+    the trimmed smartctl report zlib-compressed in ``raw`` (dropped after 30 days)."""
+    __tablename__ = "drive_health"
+    __table_args__ = (db.Index("ix_drive_health_drive_taken", "drive_id", "taken_at"),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    drive_id = db.Column(db.Integer, db.ForeignKey("drives.id", ondelete="CASCADE"), nullable=False)
+    serial = db.Column(db.String(128))               # the SSD that answered (normalized); see health._readings
+    taken_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+    trigger = db.Column(db.String(16))               # insert | after_sync | daily | manual
+    verdict = db.Column(db.String(8))                # ok | warn | fail | unknown
+    passed = db.Column(db.Boolean)
+    power_on_hours = db.Column(db.Integer)
+    power_cycles = db.Column(db.Integer)
+    wear_pct_used = db.Column(db.Integer)
+    tbw_bytes = db.Column(db.BigInteger)             # total bytes written by the host
+    temp_c = db.Column(db.Integer)
+    temp_max_c = db.Column(db.Integer)
+    reallocated = db.Column(db.BigInteger)
+    pending = db.Column(db.BigInteger)
+    uncorrectable = db.Column(db.BigInteger)
+    crc_errors = db.Column(db.BigInteger)
+    unsafe_shutdowns = db.Column(db.BigInteger)
+    program_fail = db.Column(db.BigInteger)
+    erase_fail = db.Column(db.BigInteger)
+    runtime_bad_block = db.Column(db.BigInteger)
+    used_reserved = db.Column(db.BigInteger)
+    problems = db.Column(db.Text)                    # JSON list from health.analyze()
+    raw = db.Column(db.LargeBinary)
+
+    drive = db.relationship("Drive", backref=db.backref("health_readings", cascade="all, delete-orphan",
+                                                        passive_deletes=True, lazy="dynamic"))
 
 
 # ── Source nights on headset ──────────────────────────────────────────────

@@ -299,6 +299,14 @@ def _finish(job_id: int, status: str, summary: str) -> None:
     event(level, f"JOB_{status.upper()}", f"{job.kind}: {job.summary}", job=job.id,
           drive=(job.drive.name if job.drive else None))
 
+    if job.kind == "sync" and job.drive_id is not None:
+        try:
+            from app.services import health
+            # Read SMART once the copy is over (never during it); it runs on the scheduler.
+            health.request(_app, job.drive_id, "after_sync")
+        except Exception:
+            logger.exception("SMART reading after job %s could not be queued", job_id)
+
     if job.kind in KUMA_KINDS and status != "cancelled":
         try:
             from app.services import kuma

@@ -564,6 +564,24 @@ def fsck_device(backend, drive, dev: DeviceInfo, why: str) -> tuple[int, str]:
     return code, out
 
 
+SMART_READ_WAIT_SECONDS = 160  # longer than one SMART read can take (linux.SMART_TIMEOUT + grace)
+
+
+def _wait_for_smart_read(drive, timeout: float = SMART_READ_WAIT_SECONDS) -> None:
+    """A SMART read of this drive that started just before its mount was reserved is let
+    finish first: passthrough commands during the first I/O of a copy are what some USB
+    bridges trip over. New reads are refused meanwhile (the drive counts as mounted)."""
+    from app.services import health
+    if not health.drive_being_read(drive.id):
+        return
+    logger.info("waiting for the SMART read of %s to finish before mounting it", drive.name)
+    end = time.monotonic() + timeout
+    while health.drive_being_read(drive.id):
+        if time.monotonic() >= end:
+            raise DriveError(f"drive {drive.name}: its SMART read did not finish within {int(timeout)} s")
+        time.sleep(0.2)
+
+
 def _mount_new(backend, drive) -> tuple[str, DeviceInfo]:
     """Mount a drive that mounted() has reserved in _mounted. Runs WITHOUT _lock held.
     Returns (mount path, device).
@@ -572,6 +590,7 @@ def _mount_new(backend, drive) -> tuple[str, DeviceInfo]:
     (_device_for_drive), its marker is read without mounting and must name this
     Drive, and a drive that was not cleanly unmounted last time (dirty) gets
     e2fsck -p first."""
+    _wait_for_smart_read(drive)
     dev = _device_for_drive(backend.list_devices(), drive)
     if dev is None:
         raise DriveError(f"drive {drive.name} is not in the dock")
@@ -1163,6 +1182,13 @@ def _poll(app) -> None:
             event("INFO", "DRIVE_INSERTED", f"{drive.name} inserted", drive=drive.name, bay=drive.bay)
         if is_ambiguous(drive):
             continue
+        try:
+            # Identity confirmed (a registered drive, not a clone): read its SMART now,
+            # before the insert sync starts (never for blank/foreign devices).
+            from app.services import health
+            health.request(app, drive.id, "insert")
+        except Exception:
+            logger.exception("SMART reading of %s could not be queued", drive.name)
         if needs_repair(drive) or app.config.get("SYNC_ON_INSERT", True):
             _schedule_insert_sync(app, drive.id)
 
@@ -1389,6 +1415,12 @@ def run_initialize(ctx, device_key: str, name: str, notes: str = "", force: bool
         db.session.commit()
         event("INFO", "DRIVE_INITIALIZED", f"{dev.dev_path} initialized as {name}",
               drive=name, serial=new.serial, fs_uuid=new.fs_uuid)
+        try:
+            # Its first SMART reading (the baseline for later warnings and the forecast).
+            from app.services import health
+            health.request(ctx.app, drive.id, "insert")
+        except Exception:
+            logger.exception("SMART reading of %s could not be queued", name)
         gib = (drive.capacity_bytes or 0) / 1024 ** 3
         return f"initialized {name} ({gib:.1f} GiB)"
     finally:

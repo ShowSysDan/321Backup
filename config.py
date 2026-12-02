@@ -42,6 +42,8 @@ class Config:
     HELPER_CONF = os.environ.get("HELPER_CONF", "/etc/321backup/helper.conf")
     # Root-owned id of this installation, written into every drive marker (install.sh).
     INSTALL_ID_FILE = os.environ.get("INSTALL_ID_FILE", "/etc/321backup/install-id")
+    # Host key of the SSH status readout (app/services/terminal.py): created once, 0600.
+    TERMINAL_HOST_KEY = os.environ.get("TERMINAL_HOST_KEY") or str(BASE_DIR / "data" / "ssh_host_key")
 
     @classmethod
     def init_app(cls, app):

@@ -94,6 +94,24 @@ SETTINGS_SCHEMA: list[dict] = [
                      "It is the only check that catches a truncated dump on a drive, so it can only be turned off in "
                      ".env (and a banner shows while it is off). The check of each new night on headset always does it."),
 
+    # ── Drive health (SMART) ──────────────────────────────────────────────
+    dict(key="SMART_ENABLED", type="bool", default="true", group="Drive health",
+         label="Monitor SSD health (SMART)",
+         description="Read each SSD's own health report when it is inserted, after each sync and once a day; "
+                     "warn early and estimate how long it will last. Read-only. Off = only the Read SMART "
+                     "button works, and no SMART warnings are shown."),
+    dict(key="SMART_DAILY_TIME", type="time", default="06:15", group="Drive health",
+         label="Daily reading time", description="Local time to read the health of every drive in the dock."),
+    dict(key="SMART_TEMP_WARN_C", type="int", default="60", min=30, max=90, group="Drive health",
+         label="Temperature warning (°C)", description="Warn when an SSD reports a higher temperature than this."),
+    dict(key="SMART_WEAR_WARN_PCT", type="int", default="80", min=1, max=99, group="Drive health",
+         label="Wear warning (%)",
+         description="Warn when this much of an SSD's rated life is used. At 95 % it is an error: replace the drive."),
+    dict(key="SMART_RATED_TBW", type="int", default="0", min=0, max=100000, group="Drive health",
+         label="Rated endurance (TB written)",
+         description="How many terabytes the SSDs are rated to write (TBW), for the life forecast. "
+                     "0 = look it up by model (Samsung 870 EVO 500GB: 300 TB)."),
+
     # ── Schedule ──────────────────────────────────────────────────────────
     dict(key="DAILY_SYNC_TIME", type="time", default="03:30", group="Schedule",
          label="Daily sync time", description="Local time to copy new nights to every drive in the dock."),
@@ -153,6 +171,24 @@ SETTINGS_SCHEMA: list[dict] = [
     dict(key="SYSLOG_FORMAT", type="choice", default="rfc5424", choices=["rfc5424", "rfc3164"], group="Syslog",
          label="Message format", description="Use rfc3164 if the server shows garbled lines."),
 
+    # ── Status readout over SSH ───────────────────────────────────────────
+    dict(key="TERMINAL_SSH_PORT", locked=True, type="int", default="5322", min=0, max=65535, group="Status readout",
+         label="SSH port",
+         description="Read-only status board for any terminal: ssh -p 5322 status@<this host>. No password, "
+                     "like the web page. 0 = off. Changed in .env, then restart 321backup."),
+    dict(key="TERMINAL_BIND", locked=True, type="string", default="0.0.0.0", group="Status readout",
+         label="Listen address",
+         description="IP address the SSH status readout listens on: 0.0.0.0 = every IPv4 address, :: = IPv4 "
+                     "and IPv6, or one address of this machine to keep it on one network."),
+    dict(key="TERMINAL_MAX_SESSIONS", locked=True, type="int", default="8", min=1, max=64, group="Status readout",
+         label="Most viewers at once", description="Further connections get a one-line 'too many viewers' message."),
+    dict(key="TERMINAL_REFRESH_SECONDS", type="int", default="2", min=1, max=60, group="Status readout",
+         label="Refresh every (s)", description="How often the SSH status readout is updated while someone watches it."),
+    dict(key="TERMINAL_ASCII", type="bool", default="false", group="Status readout",
+         label="Plain ASCII boxes",
+         description="Draw the SSH status readout with + - | instead of line-drawing characters for every viewer. "
+                     "A single viewer can get this by connecting as ascii@ (ssh -p 5322 ascii@<this host>)."),
+
     # ── Uptime Kuma ───────────────────────────────────────────────────────
     dict(key="KUMA_PUSH_URL", locked=True, type="url", default="", group="Uptime Kuma", sensitive=True,
          label="Push URL",
@@ -185,7 +221,7 @@ PIN_KEYS = ("DRIVE_ALLOWED_MODELS", "DRIVE_ALLOWED_PATHS")
 def is_locked(key: str) -> bool:
     return key in LOCKED_KEYS
 _SCHEDULE_KEYS = {"DRIVE_POLL_SECONDS", "DAILY_SYNC_TIME", "VERIFY_ENABLED", "VERIFY_DAY",
-                  "VERIFY_TIME", "KUMA_HEARTBEAT_MINUTES"}
+                  "VERIFY_TIME", "KUMA_HEARTBEAT_MINUTES", "SMART_ENABLED", "SMART_DAILY_TIME"}
 
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 
@@ -266,6 +302,13 @@ def validate(key: str, raw: Any) -> tuple[bool, str, str]:
         return True, ",".join(parts), ""
     if key in PIN_KEYS and not re.match(r"^[A-Za-z0-9 _.:*?,/+\-\[\]]*$", val):
         return False, val, f"{s['label']}: letters, digits, spaces and . _ - : * ? , / + [ ] only"
+    if key == "TERMINAL_BIND":
+        import ipaddress
+        try:
+            ipaddress.ip_address(val)
+        except ValueError:
+            return False, val, f"{s['label']}: must be an IP address, e.g. 0.0.0.0, :: or 10.201.2.20"
+        return True, val, ""
     if key == "SYSLOG_TAG" and not re.match(r"^[A-Za-z0-9._-]{1,32}$", val):
         return False, val, f"{s['label']}: letters, digits, . _ - only (max 32)"
     if "\n" in val or "\x00" in val:

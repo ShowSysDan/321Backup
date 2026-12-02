@@ -30,6 +30,23 @@
 #                                                       every ON phase it re-checks the disk and stops when the
 #                                                       disk was replaced or something on it is mounted.
 #                                                       SIGTERM/SIGINT/SIGHUP stop it at once.
+#   321backup-helper smart <disk>                       READ-ONLY health report: print the SMART data of
+#                                                       <disk> (/dev/sdX, whole disk) as smartctl's JSON
+#                                                       (smartctl -x -j -d sat <disk>: SAT passthrough through
+#                                                       the dock's USB bridge; once more without -d when that
+#                                                       fails). Never writes. Any USB disk on the pinned dock.
+#                                                       Checks under the helper lock (waiting at most 3 s), then
+#                                                       releases it, so mounts never wait for smartctl; each
+#                                                       smartctl run is limited to 60 s; output is cut at 4 MiB.
+#                                                       Refused while a filesystem of the disk is mounted.
+#                                                       The disk must still be the same disk afterwards.
+#                                                       Exit 75 (and nothing done) when the lock is busy.
+#   321backup-helper smart-test <disk> short            start the SSD's own SHORT self-test (smartctl -t short
+#                                                       -d sat). Only "short" is accepted. The test runs inside
+#                                                       the SSD for about 2 minutes, reads its own media and
+#                                                       never changes any data (non-destructive); removing the
+#                                                       drive only cancels it. Same checks as smart (the
+#                                                       disk's identity is checked again afterwards).
 #
 # Every argument is validated here; the caller is not trusted (the web app has no
 # login). Rules enforced for every verb that touches a device:
@@ -55,10 +72,16 @@ readonly CONF=/etc/321backup/helper.conf
 readonly MARKER_MAX=65536
 readonly SYS_BLOCK=/sys/block
 readonly IDENTIFY_BS_MIB=1             # dd bs=1M, the block size tested on the dock
+readonly SMART_TIMEOUT=60              # seconds per smartctl run
+readonly SMART_MAX=4194304             # bytes of smartctl output passed on
 
 log()  { logger -t "$TAG" -- "$*" 2>/dev/null || true; }
 die()  { log "REFUSED/FAILED: $*"; echo "321backup-helper: $*" >&2; exit 1; }
-usage() { die "usage: $0 probe <fsdev> | mount <fsdev> <mountdir> | umount <mountdir> | fsck <fsdev> | init <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign] | identify <disk> <seconds> <on_ms> <off_ms>"; }
+# Exit 75 (EX_TEMPFAIL): nothing was done because another drive operation holds the lock;
+# the app tries the same request again later instead of counting it as a failure.
+readonly BUSY_EXIT=75
+busy() { log "BUSY: $*"; echo "321backup-helper: $*" >&2; exit "$BUSY_EXIT"; }
+usage() { die "usage: $0 probe <fsdev> | mount <fsdev> <mountdir> | umount <mountdir> | fsck <fsdev> | init <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign] | identify <disk> <seconds> <on_ms> <off_ms> | smart <disk> | smart-test <disk> short"; }
 
 # ── validation helpers ───────────────────────────────────────────────────
 
@@ -581,6 +604,91 @@ do_identify_blink() {
     return 0
 }
 
+# ── smart: read-only SMART report, short self-test ───────────────────────
+
+# Validation part (under the helper lock): a whole USB disk on the pinned dock that does
+# not back the system. Same rules as identify; blank and foreign disks are allowed.
+check_smart_disk() {
+    local disk=$1 dname type m
+    valid_disk "$disk" || die "invalid disk '$disk' (whole disk /dev/sdX or /dev/nvmeXnY expected)"
+    is_block "$disk" || die "$disk is not a block device"
+    type=$(trim "$(lsblk -ndo TYPE "$disk" 2>/dev/null || true)")
+    [[ "$type" == disk ]] || die "$disk is not a disk (${type:-unknown})"
+    dname=$(basename "$disk")
+    refuse_if_protected "$dname"
+    check_dock_disk "$dname"
+    # Never while a filesystem of the disk is mounted (a copy may be running): SMART
+    # passthrough under load is where some USB bridges reset. The app checks this too.
+    while read -r m; do
+        [[ -z "$m" ]] && continue
+        die "$disk is mounted ($m); SMART is read when it is not in use"
+    done < <(mounts_on_disk "$dname")
+    return 0
+}
+
+# smart_run <args...>: run smartctl with a time limit; sets SMART_OUT (cut at SMART_MAX
+# bytes) and SMART_RC (smartctl's exit status: a bit mask, see smartctl(8); 124 = timeout).
+SMART_OUT=""
+SMART_RC=0
+smart_run() {
+    local o rc=0
+    o=$(timeout -k 5 "$SMART_TIMEOUT" smartctl "$@" 2>/dev/null) || rc=$?
+    SMART_OUT=${o:0:$SMART_MAX}
+    SMART_RC=$rc
+}
+
+# A usable report: smartctl could open the disk (bits 0-1 clear) and printed SMART data.
+smart_usable() {
+    (( SMART_RC != 124 && (SMART_RC & 3) == 0 )) || return 1
+    [[ "$SMART_OUT" == *'"smart_status"'* || "$SMART_OUT" == *'"ata_smart_attributes"'* \
+       || "$SMART_OUT" == *'"nvme_smart_health_information_log"'* ]]
+}
+
+do_smart() {
+    local disk=$1 ident=$2 first first_rc
+    command -v smartctl >/dev/null 2>&1 || die "smartctl is not installed (apt install smartmontools)"
+    # -x: everything (attributes, device statistics, logs); -j: JSON. All reads.
+    smart_run -x -j -d sat "$disk"
+    if ! smart_usable; then
+        first=$SMART_OUT; first_rc=$SMART_RC
+        smart_run -x -j "$disk"            # let smartctl pick the device type (NVMe bridges, native SCSI)
+        if ! smart_usable; then
+            (( SMART_RC == 124 && first_rc == 124 )) && die "smartctl did not answer within ${SMART_TIMEOUT} s for $disk"
+            # Neither run found SMART data: pass on the more informative report (the app
+            # shows "not reported"), as long as there is JSON at all.
+            if [[ "$first" == *'"smartctl"'* ]]; then SMART_OUT=$first; SMART_RC=$first_rc; fi
+            [[ "$SMART_OUT" == *'"smartctl"'* ]] || die "smartctl could not read $disk (exit $SMART_RC)"
+        fi
+    fi
+    is_block "$disk" || die "$disk left while it was read"
+    [[ "$(disk_identity "$disk" "$(basename "$disk")")" == "$ident" ]] || die "$disk changed while it was read"
+    log "smart: read SMART of $disk (smartctl exit $SMART_RC, ${#SMART_OUT} bytes)"
+    printf '%s\n' "$SMART_OUT"
+}
+
+do_smart_test() {
+    local disk=$1 kind=$2 ident=$3 out rc=0 msg
+    command -v smartctl >/dev/null 2>&1 || die "smartctl is not installed (apt install smartmontools)"
+    [[ "$kind" == short ]] || die "only a short self-test is allowed, not '$kind'"
+    # The SSD runs the test by itself (offline mode) and keeps serving reads and writes;
+    # it reads its own media and changes nothing.
+    out=$(timeout -k 5 "$SMART_TIMEOUT" smartctl -t short -d sat "$disk" 2>&1) || rc=$?
+    if (( rc == 124 || (rc & 3) != 0 )); then
+        rc=0
+        out=$(timeout -k 5 "$SMART_TIMEOUT" smartctl -t short "$disk" 2>&1) || rc=$?
+    fi
+    if (( rc != 0 )); then
+        msg=$(printf '%s\n' "$out" | grep -iE "can.t|abort|in progress|not supported|fail|error" | head -n1 || true)
+        die "could not start a short self-test on $disk: ${msg:-smartctl exit $rc}"
+    fi
+    is_block "$disk" || die "$disk left while the self-test was started"
+    [[ "$(disk_identity "$disk" "$(basename "$disk")")" == "$ident" ]] \
+        || die "$disk changed while the self-test was started (another disk now has that name)"
+    log "smart-test: short self-test started on $disk"
+    printf '%s\n' "$out" | grep -iE "test will complete|please wait|testing has begun|self-test" | tail -n 3 || true
+    echo "short self-test started"
+}
+
 # ── main ─────────────────────────────────────────────────────────────────
 
 if [[ "${1:-}" == check-pin ]]; then
@@ -600,8 +708,12 @@ verb=$1; shift
 read_conf
 
 exec 9>"$LOCK_FILE"
-if [[ "$verb" == identify ]]; then
-    # A light must not wait minutes behind an initialize or fsck: fail fast instead.
+if [[ "$verb" == smart || "$verb" == smart-test ]]; then
+    # A SMART read must not wait minutes behind an initialize or fsck: fail fast, with the
+    # "busy, try again" exit code.
+    flock -w 3 9 || busy "another drive operation (mount, check or initialize) is running; try again in a minute"
+elif [[ "$verb" == identify ]]; then
+    # A light must not wait minutes behind an initialize or fsck either.
     flock -w 3 9 || die "another drive operation (mount, check or initialize) is running; try again in a minute"
 else
     flock -w 120 9 || die "another 321backup-helper is running"
@@ -623,6 +735,16 @@ case "$verb" in
         exec 9>&-
         echo blinking
         do_identify_blink "$@" "$size_mib" "$ident"
+        ;;
+    smart|smart-test)
+        if [[ "$verb" == smart ]]; then [[ $# -eq 1 ]] || usage; else [[ $# -eq 2 ]] || usage; fi
+        check_smart_disk "$1"
+        ident=$(disk_identity "$1" "$(basename "$1")")
+        # Checked under the lock; release it before smartctl runs so mounts and unmounts
+        # of the drives never wait for a SMART read.
+        flock -u 9
+        exec 9>&-
+        if [[ "$verb" == smart ]]; then do_smart "$1" "$ident"; else do_smart_test "$1" "$2" "$ident"; fi
         ;;
     *)      usage ;;
 esac

@@ -2,9 +2,10 @@
 "Which drive do I take?" — pick the SSD someone should take off-site right now.
 
 A drive qualifies when it is a registered 321Backup drive in the dock, its identity
-is not in question, it is safe to remove (no job using or waiting for it, not
-mounted), it needs no repair, its last sync did not fail, pruning is not paused
-(prune_hold), and its newest night copy is good.
+is not in question, SMART does not say it is failing (health.py), it is safe to
+remove (no job using or waiting for it, not mounted), it needs no repair, its last
+sync did not fail, pruning is not paused (prune_hold), and its newest night copy is
+good. A chosen drive with another SMART error gets a warning.
 
 Among the qualifying drives, one that holds headset's newest valid night (up to
 date) is preferred; among those, the one that has been in the dock the longest
@@ -77,6 +78,8 @@ def _check(app, drive, dev: dict | None, source_newest, mounted: bool, busy_ids:
         return no("not on the pinned dock")
     if kind != "drive":
         return no("not recognised as this drive")
+    if drive.smart_passed is False and app.config.get("SMART_ENABLED", True):
+        return no("SMART says this SSD is failing — replace this drive; do not rely on it as the off-site copy")
     stale = bool(source_newest and (newest_ok is None or newest_ok < source_newest))
     queued = Job.query.filter(Job.drive_id == drive.id, Job.status == "queued").order_by(Job.id).first()
     if queued is not None:
@@ -201,6 +204,9 @@ def suggest(app) -> dict:
                 and runner[0].inserted_at != drive.inserted_at):
             why += " and has been in the dock the longest"
         result["reason"] = f"Take {drive.name}: {why}."
+    if drive.smart_verdict == "fail" and app.config.get("SMART_ENABLED", True):
+        result["warnings"].append(f"{drive.name} has a SMART error ({drive.smart_summary or 'see its page'}). "
+                                  "Its copy is verified, but replace the drive soon.")
     if len(present) == 1:
         result["warnings"].append(f"{drive.name} is the only drive in the dock — taking it leaves nothing "
                                   "to copy tonight. Bring another drive back first if you can.")

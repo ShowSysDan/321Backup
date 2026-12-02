@@ -5,4 +5,5 @@ Werkzeug==3.0.3
 python-dotenv==1.0.1
 gunicorn==22.0.0
 APScheduler>=3.10,<4
+asyncssh>=2.14,<3
 pytest>=8

@@ -16,3 +16,13 @@
 <time class="utc-time" data-utc="{{ iso }}"{% if ago %} data-ago="1"{% endif %} title="{{ iso }}">{{ iso }}</time>
 {%- else -%}<span class="text-secondary">—</span>{%- endif -%}
 {%- endmacro %}
+
+{# SMART verdict badge (drive.smart from Drive.smart_dict()). #}
+{% macro smart_badge(smart) -%}
+{%- set v = (smart or {}).get('verdict') -%}
+{%- if v -%}
+{%- set cls = {'ok': 'bg-success', 'warn': 'bg-warning text-dark', 'fail': 'bg-danger'}.get(v, 'bg-secondary') -%}
+{%- set label = {'ok': 'SMART OK', 'warn': 'SMART WARN', 'fail': 'SMART FAIL'}.get(v, 'SMART ?') -%}
+<span class="badge {{ cls }}" title="{{ smart.summary or '' }}"><i class="bi bi-heart-pulse me-1"></i>{{ label }}{% if smart.wear_pct_used is not none %} · wear {{ smart.wear_pct_used }}%{% endif %}</span>
+{%- endif -%}
+{%- endmacro %}

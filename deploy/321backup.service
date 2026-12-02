@@ -44,6 +44,13 @@ RestartSec=5
 # or re-verified and put in place when they were already complete).
 TimeoutStopSec=90
 KillMode=mixed
+# Memory ceiling for 321Backup (the app and its rsync/sha256sum/pg_restore children), so
+# that if it ever grows out of control the kernel stops 321Backup, not PostgreSQL. It
+# normally uses about 100-150 MB; page cache of the copies is reclaimed, not counted
+# against it. Above MemoryHigh the kernel reclaims hard; MemoryMax is the hard limit
+# (then Restart=always brings it back).
+MemoryHigh=1G
+MemoryMax=1536M
 
 [Install]
 WantedBy=multi-user.target

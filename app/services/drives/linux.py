@@ -22,6 +22,8 @@ itself (USB transport, dock pin from /etc/321backup/helper.conf, identity):
     sudo -n /usr/local/sbin/321backup-helper fsck   <fsdev>                 e2fsck -p, unmounted only
     sudo -n /usr/local/sbin/321backup-helper init   <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign]
     sudo -n /usr/local/sbin/321backup-helper identify <disk> <seconds> <on_ms> <off_ms>   read-only light blink
+    sudo -n /usr/local/sbin/321backup-helper smart <disk>                   read-only SMART report (smartctl JSON)
+    sudo -n /usr/local/sbin/321backup-helper smart-test <disk> short        start the SSD's own short self-test
 
 <disk> is a /dev/disk/by-id link when the disk has one, so the name the operator
 confirmed and the node the helper erases stay bound together.
@@ -38,7 +40,7 @@ import pwd
 import re
 import subprocess
 
-from .base import DeviceInfo, DriveBackend, DriveError, fs_label_for, parse_marker_text
+from .base import DeviceInfo, DriveBackend, DriveBusyError, DriveError, fs_label_for, parse_marker_text
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,12 @@ BY_ID_DIR = "/dev/disk/by-id"
 LSBLK_COLUMNS = "NAME,PATH,SERIAL,VENDOR,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,HOTPLUG"
 LSBLK_COLUMNS_OLD = "NAME,PATH,SERIAL,VENDOR,MODEL,SIZE,TRAN,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT,HOTPLUG"
 MARKER_MAX_BYTES = 64 * 1024
+SMART_MAX_BYTES = 4 * 1024 * 1024        # the helper cuts its output at the same size
+# The helper waits at most 3 s for its lock and gives smartctl 60 s (+5 s to be killed),
+# twice at most: 133 s. The app waits a little longer, so the helper always ends first.
+SMART_TIMEOUT = 150
+HELPER_BUSY_EXIT = 75                    # helper: "another drive operation holds the lock" (EX_TEMPFAIL)
+TERM_GRACE_SECONDS = 5                   # on a timeout: SIGTERM first (sudo passes it on), then SIGKILL
 
 _DEV_RE = re.compile(r"^/dev/(sd[a-z]+[0-9]*|nvme[0-9]+n[0-9]+(p[0-9]+)?)$")
 _DISK_RE = re.compile(r"^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+)$")
@@ -119,18 +127,36 @@ class LinuxBackend(DriveBackend):
     # ── helper / commands ─────────────────────────────────────────────────
 
     def _run(self, argv: list[str], timeout: int) -> subprocess.CompletedProcess:
+        """Run a command. On a timeout it gets SIGTERM first: sudo passes that on to the
+        helper, which then stops too (SIGKILL would kill only sudo and leave the helper
+        running as an orphan); SIGKILL follows after TERM_GRACE_SECONDS."""
         try:
-            return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         except FileNotFoundError as exc:
             raise DriveError(f"{argv[0]} not found") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise DriveError(f"{' '.join(argv[:4])} timed out after {timeout}s") from exc
+        with proc:
+            try:
+                out, err = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=TERM_GRACE_SECONDS)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                # Not waiting for the output pipes: a grandchild that ignored the signal
+                # may still hold them open; closing them (leaving "with") is enough.
+                raise DriveError(f"{' '.join(argv[:4])} timed out after {timeout}s") from exc
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
     def _helper(self, *args: str, timeout: int = 120) -> str:
         argv = ["sudo", "-n", self.helper, *args]
         res = self._run(argv, timeout)
         if res.returncode != 0:
             msg = (res.stderr or res.stdout or "").strip().splitlines()
+            if res.returncode == HELPER_BUSY_EXIT:
+                raise DriveBusyError(f"the helper is busy with another drive operation; try again later "
+                                     f"({msg[-1] if msg else 'lock busy'})")
             raise DriveError(f"helper {args[0]} failed (exit {res.returncode}): "
                              f"{msg[-1] if msg else 'no output'}")
         return res.stdout
@@ -370,6 +396,35 @@ class LinuxBackend(DriveBackend):
                                     start_new_session=True)
         except OSError as exc:
             raise DriveError(f"cannot start the helper: {exc}") from exc
+
+    # ── SMART (read-only report, short self-test) ─────────────────────────
+
+    @staticmethod
+    def smart_argv(dev: DeviceInfo, selftest: bool = False) -> list[str]:
+        """Helper arguments for smart / smart-test (pure; unit-tested). The helper re-checks
+        them, and that the disk is a USB disk on the pinned dock and not a system disk."""
+        if not _DISK_RE.match(dev.dev_path or ""):
+            raise DriveError(f"refusing to read SMART of unexpected device {dev.dev_path!r}")
+        return ["smart-test", dev.dev_path, "short"] if selftest else ["smart", dev.dev_path]
+
+    def smart_report(self, dev: DeviceInfo) -> dict:
+        out = self._helper(*self.smart_argv(dev), timeout=SMART_TIMEOUT)
+        if len(out.encode("utf-8", "replace")) >= SMART_MAX_BYTES:
+            raise DriveError("smartctl output is too large")
+        try:
+            data = json.loads(out or "")
+        except ValueError as exc:
+            raise DriveError(f"smartctl returned invalid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DriveError("smartctl returned no JSON object")
+        return data
+
+    def smart_selftest(self, dev: DeviceInfo, kind: str = "short") -> str:
+        if kind != "short":
+            raise DriveError("only short self-tests are allowed")
+        out = self._helper(*self.smart_argv(dev, selftest=True), timeout=SMART_TIMEOUT)
+        lines = [l for l in (out or "").strip().splitlines() if l.strip()]
+        return lines[-1] if lines else "self-test started"
 
     # ── marker probe / fsck ───────────────────────────────────────────────
 

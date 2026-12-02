@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import status_badge, ts %}
+{% from "_macros.html" import status_badge, ts, smart_badge %}
 {% block title %}Drives — 321Backup{% endblock %}
 
 {% block content %}
@@ -38,6 +38,7 @@
                 <span class="text-secondary"><i class="bi bi-geo-alt me-1"></i>offsite since {{ ts(d.last_seen) }}</span>
                 {% if d.unsafe_removal_at %}<div><span class="badge bg-danger" title="{{ d.unsafe_removal_detail }}">removed too early: put it back to repair</span></div>{% endif %}
               {% endif %}
+              {% if d.smart and d.smart.verdict %}<div>{{ smart_badge(d.smart) }}</div>{% endif %}
             </td>
             <td class="tabular">{{ d.night_count }}</td>
             <td class="small tabular d-none d-md-table-cell">{% if d.oldest_night %}{{ d.oldest_night }} → {{ d.newest_night }}{% else %}—{% endif %}</td>

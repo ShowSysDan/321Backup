@@ -27,6 +27,11 @@ class DriveError(Exception):
     """A drive operation failed (mount, unmount, initialize, enumerate)."""
 
 
+class DriveBusyError(DriveError):
+    """The helper is busy with another drive operation (it holds its lock); nothing was
+    done and the same request can simply be tried again later (helper exit code 75)."""
+
+
 FSCK_OK_MAX = 2          # e2fsck exit codes 0..2: the filesystem is consistent now
 
 
@@ -144,6 +149,16 @@ class DriveBackend(ABC):
         running subprocess.Popen (the caller stops and reaps it), or None when the
         backend has nothing to run (sim: the state is only recorded)."""
         return None
+
+    def smart_report(self, dev: DeviceInfo) -> dict:
+        """READ-ONLY: the disk's SMART/health report as smartctl's JSON (``smartctl -x -j``),
+        parsed into a dict. Raises DriveError when it cannot be read."""
+        raise DriveError(f"SMART is not available with the {self.name} backend")
+
+    def smart_selftest(self, dev: DeviceInfo, kind: str = "short") -> str:
+        """Start the drive's own short self-test (runs inside the SSD, changes no data).
+        Returns smartctl's message. Raises DriveError when it could not be started."""
+        raise DriveError(f"SMART self-tests are not available with the {self.name} backend")
 
     def statvfs(self, mount_path: str) -> tuple[int, int]:
         """(fs_total_bytes, fs_free_bytes) for the filesystem mounted at mount_path.

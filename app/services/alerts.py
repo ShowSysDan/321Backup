@@ -46,6 +46,7 @@ def collect(app) -> list[Alert]:
     if sp:
         out.append(Alert("danger", "scheduler problem", f"Scheduler problem: {sp}. The watchdog is restarting it."))
 
+    smart_on = bool(app.config.get("SMART_ENABLED", True))
     for d in Drive.query.order_by(Drive.name).all():
         link = f"/drives/{d.id}"
         if d.unsafe_removal_at:
@@ -61,6 +62,16 @@ def collect(app) -> list[Alert]:
         if d.fsck_problem:
             out.append(Alert("danger", f"{d.name} filesystem needs repair",
                              f"{d.fsck_problem}. See the recovery steps in docs/OPERATIONS.md.", link))
+        if smart_on and d.smart_verdict == "fail":
+            out.append(Alert("danger", f"{d.name} SSD failing (SMART)" if d.smart_passed is False
+                             else f"{d.name} SMART error",
+                             f"{d.name}: {d.smart_summary or 'SMART reports an error'}. Its backups are still "
+                             "verified by checksums, but do not rely on it: replace this drive "
+                             "(see \"Drive health\" in docs/OPERATIONS.md).", link))
+        elif smart_on and d.smart_verdict == "warn":
+            out.append(Alert("warning", f"{d.name} SMART warning",
+                             f"{d.name}: {d.smart_summary or 'SMART reports a warning'}. "
+                             "See \"Drive health\" in docs/OPERATIONS.md.", link, down=False))
 
     for dev in drive_manager.current_devices():
         kind = dev.get("kind")
@@ -120,6 +131,14 @@ def collect(app) -> list[Alert]:
             out.append(Alert("warning", f"refresh hold set for {hours:.0f} h",
                              f"The 02:00 refresh has been held for {hours:.0f} h ({hold.get('reason') or 'no reason'}). "
                              "Release it on the dashboard when the recovery is finished."))
+
+    try:
+        from app.services import terminal
+        tp = terminal.problem()
+    except Exception:
+        tp = None
+    if tp:
+        out.append(Alert("warning", "status readout over SSH is off", tp, "/settings", down=False))
 
     from app.services.settings_service import ENV_FILE_HINT
     stale = app.config.get("STALE_LOCKED_SETTINGS") or []

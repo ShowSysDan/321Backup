@@ -1,5 +1,5 @@
 #!/bin/bash
-# install.sh — install, upgrade or remove 321Backup on headset (Ubuntu).
+# install.sh — install, upgrade or remove 321Backup on headset (Debian/Ubuntu).
 #
 #   cd ~/321Backup && sudo ./install.sh            install / upgrade, then (re)start the service
 #   sudo ./install.sh --no-start                   install / upgrade, leave the service stopped
@@ -212,7 +212,7 @@ fi
 # live in a folder the service user (and so the login-less web app) can write. Refuse
 # copies others can write, and anything that differs from the git checkout.
 root_files=("$APP_DIR/install.sh" "$APP_DIR/deploy/321backup-helper" "$APP_DIR/deploy/sudoers.321backup" "$APP_DIR/deploy/321backup.service" "$APP_DIR/deploy/refresh-test-db.sh")
-# Ubuntu's default umask (002) makes git checkouts group-writable (775/664), so every
+# A umask of 002 (the Debian/Ubuntu default for users with their own group) makes git checkouts group-writable (775/664), so every
 # `git pull` brings that back. Fix it here instead of failing: as root, take write access
 # away from group and others across the app folder, and give files left owned by root
 # (e.g. after a `sudo git pull`) back to the run user so later pulls work. A file owned
@@ -281,10 +281,12 @@ confirm_change() {    # confirm_change <installed file> <new file> <what>
 # ── 1. tools ─────────────────────────────────────────────────────────────
 step "Checking required tools"
 missing=()
-for t in python3 sudo visudo lsblk wipefs mkfs.ext4 e2fsck debugfs blkid findmnt flock logger mountpoint runuser udevadm cmp getent; do
+for t in python3 sudo visudo lsblk wipefs mkfs.ext4 e2fsck debugfs blkid findmnt flock logger mountpoint runuser udevadm cmp getent smartctl timeout; do
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
 done
-((${#missing[@]} == 0)) || die "missing: ${missing[*]} (apt install python3 python3-venv sudo util-linux e2fsprogs udev)"
+((${#missing[@]} == 0)) || die "missing: ${missing[*]} (apt install python3 python3-venv sudo util-linux e2fsprogs udev smartmontools coreutils)"
+# Drive health (SMART) reads the SSDs through the dock with smartctl -d sat (smartmontools 7.x).
+ok "smartctl present ($(smartctl --version 2>/dev/null | head -n1 | awk '{print $1, $2}'))"
 if command -v sgdisk >/dev/null 2>&1 || command -v parted >/dev/null 2>&1; then
     ok "partitioning tool present ($(command -v sgdisk || command -v parted))"
 else
@@ -330,7 +332,7 @@ if [[ ! -x "$APP_DIR/venv/bin/python" ]]; then
 fi
 as_user "$APP_DIR/venv/bin/python" -m pip install --quiet --disable-pip-version-check -r "$APP_DIR/requirements.txt" \
     || die "pip install -r requirements.txt failed (see above)"
-as_user "$APP_DIR/venv/bin/python" -c 'import flask, flask_sqlalchemy, sqlalchemy, apscheduler, gunicorn, dotenv' \
+as_user "$APP_DIR/venv/bin/python" -c 'import flask, flask_sqlalchemy, sqlalchemy, apscheduler, gunicorn, dotenv, asyncssh' \
     || die "venv is missing packages after pip install"
 ok "requirements installed ($("$APP_DIR/venv/bin/python" -V))"
 
@@ -657,6 +659,13 @@ fi
 step "Done"
 ip=$(hostname -I 2>/dev/null | awk '{print $1}')
 info "Open http://${ip:-$(hostname)}:$PORT/  (also http://$(hostname):$PORT/)"
+ssh_port=$(env_get TERMINAL_SSH_PORT)
+ssh_port=${ssh_port:-5322}
+if [[ "$ssh_port" =~ ^[0-9]+$ ]] && ((ssh_port > 0)); then
+    info "Status readout: ssh -p $ssh_port status@${ip:-$(hostname)}  (read-only, no password; TERMINAL_SSH_PORT=0 in .env turns it off)"
+else
+    info "Status readout over SSH is off (TERMINAL_SSH_PORT=$ssh_port in .env)"
+fi
 info "Then: Settings (syslog, verify schedule), KUMA_PUSH_URL / SYSLOG_HOST in $env_file,"
 info "      and initialize the SSDs from the dashboard. Details: $APP_DIR/README.md"
 if ((${#WARNINGS[@]})); then

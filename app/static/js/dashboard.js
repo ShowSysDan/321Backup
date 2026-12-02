@@ -13,6 +13,7 @@
     weekly_verify: 'Weekly verify restore',
     kuma_heartbeat: 'Uptime Kuma heartbeat',
     events_trim: 'Event log trim',
+    smart_daily: 'Daily SMART reading',
   };
   const KIND_LABELS = {
     drive: null,
@@ -127,6 +128,11 @@
       el('span', { class: 'tabular', text: d.last_sync_at ? B.fmtAgo(d.last_sync_at) : 'never', title: d.last_sync_at ? B.fmtDate(d.last_sync_at, true) : '' }),
     ]);
     body.appendChild(kv('Last sync', syncNode));
+    const smart = dev.smart || d.smart;
+    body.appendChild(kv('Health', smart && smart.verdict
+      ? el('a', { href: `/drives/${d.id}#health-card`, class: 'text-decoration-none' }, [B.smartBadge(smart)])
+      : el('span', { class: 'text-secondary small', text: smart && smart.error ? 'SMART unreadable' : 'not read yet',
+        title: (smart && smart.error) || '' })));
     body.appendChild(el('div', { class: 'mt-2' }, [removalIndicator(safe)]));
     body.appendChild(el('div', { class: 'd-flex flex-wrap gap-1 mt-2' }, [
       el('button', { class: 'btn btn-sm btn-outline-warning', dataset: { driveAction: 'sync', driveId: d.id, driveName: d.name },
@@ -159,6 +165,7 @@
       body.appendChild(el('div', { class: 'small text-warning', text: KIND_NOTES[kind] }));
     }
     if (dev.pin_problem) body.appendChild(el('div', { class: 'small text-secondary', text: dev.pin_problem }));
+    if (dev.smart && dev.smart.verdict) body.appendChild(kv('Health', B.smartBadge(dev.smart)));
     body.appendChild(el('div', { class: 'mt-2' }, [removalIndicator(safe)]));
     const buttons = [];
     if (kind === 'adoptable') {
@@ -175,6 +182,10 @@
     }
     if (kind !== 'outside_dock') {
       buttons.push(identifyButton(dev, KIND_LABELS[kind] || dev.dev_path, dev.busy || dev.mounted));
+      buttons.push(el('button', { class: 'btn btn-sm btn-outline-secondary', disabled: !!(dev.busy || dev.mounted),
+        title: 'Read this SSD\'s own health report (read-only; not stored for unregistered disks)',
+        onclick: (ev) => B.action(ev.currentTarget, 'POST', '/api/devices/health/read', { device_key: dev.key }, 'SMART read')
+          .then(refresh) }, [icon('heart-pulse', 'me-1'), 'Read SMART']));
     }
     body.appendChild(el('div', { class: 'd-flex flex-wrap gap-1 mt-2' }, buttons));
     card.appendChild(body);

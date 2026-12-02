@@ -109,8 +109,13 @@ def create_app(config_name: str = "default") -> Flask:
         init_scheduler(app)
         from app.services import watchdog
         watchdog.start(app)
+        # Read-only status readout over SSH (its own thread and event loop). A taken
+        # port is logged and the app keeps running.
+        from app.services import terminal
+        terminal.start(app)
         from app.services.events import event
-        event("INFO", "APP_START", f"321Backup {__version__} started")
+        with app.app_context():         # db.engine needs an app context, or the event reaches syslog only
+            event("INFO", "APP_START", f"321Backup {__version__} started")
 
     return app
 

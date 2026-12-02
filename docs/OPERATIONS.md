@@ -247,6 +247,89 @@ drive's name. Replace restores never drop the live database first: it is kept as
 `psql -d postgres -c 'ALTER DATABASE "<db>_321old" RENAME TO "<db>"'` (after dropping a
 half-restored `<db>`).
 
+## Drive health (SMART)
+
+321Backup reads each SSD's own health record when it is inserted, after each sync and
+every day at `SMART_DAILY_TIME` (06:15), never while a job is using that drive or while
+it is mounted (automatic readings also wait while another drive in the dock has a job,
+and try again every 15 minutes). The
+verdict is on the dashboard card, the Drives list and the drive page's **Health (SMART)**
+card; warnings and errors also go to the banner, the event feed and syslog, and an
+error turns Kuma DOWN. "Rose" below means: higher than in the latest reading at least 7
+days old, so a warning stays up for a week; the event is sent once, when the reading
+first shows the change.
+
+| Message (event code) | What it means | What to do |
+|---|---|---|
+| **the drive's own health check says FAILED** (`SMART_FAILED`, ERROR) | The SSD itself predicts it will fail. It is no longer offered by *Which drive do I take?*. | Replace it now. Its copies are still verified by checksums, but do not count on it. Initialize a new SSD, let it sync, then **Forget** the old one. |
+| **attribute(s) past the failure threshold now** (`SMART_ATTR_FAILING`, ERROR) | A health value fell below the maker's limit. | Replace it. |
+| **the last self-test failed** (`SMART_SELFTEST_FAILED`, ERROR) | The SSD found unreadable flash when it tested itself. | Replace it. |
+| **N sector(s) are waiting to be reallocated** (`SMART_PENDING`, ERROR: more than one, or one still there at the next reading) | Data in those places could not be read back. | Replace it. Press **Verify files**: a corrupt night is copied again by the next sync. |
+| **1 sector is waiting to be reallocated …** (`SMART_PENDING_ONE`, WARNING) | One pending sector, seen once. Some drives (Crucial MX500) report one briefly during background work. | Nothing yet; **Read SMART now** a little later. It becomes an error if it stays. |
+| **uncorrectable errors rose** (`SMART_UNCORRECTABLE_RISING`, ERROR) | The SSD could not read back some data, again. | As above. |
+| **N % of its rated life is used. Replace this drive** (`SMART_WORN_OUT`, ERROR, from 95 %) | The flash is close to the end of its rated writes. | Replace it. |
+| **the flash is wearing out faster: reallocated sectors +N …** (`SMART_MEDIA_RISING`, WARNING) | The SSD replaced worn-out blocks with spare ones; it still works. | Watch it. If it keeps rising week after week, replace it. |
+| **N reallocated sector(s)** / **N uncorrectable error(s) recorded** (`SMART_REALLOCATED` / `SMART_UNCORRECTABLE`, WARNING) | Old damage, not growing right now. | Watch whether the number grows. |
+| **new link (CRC) error(s): this is the connection, not the SSD** (`SMART_CRC_RISING`, WARNING) | Data was garbled on its way between the SSD and the dock and sent again. | Check the dock bay and the SSD's connector (dust, a loose fit), reseat it, try another bay. Copies are verified, so nothing bad was stored. |
+| **lost power unexpectedly — pulled while powered?** (`SMART_POWER_LOSS`: a WARNING event when it matches a drive *removed too early*, else INFO) | The SSD lost power without being told first. It counts against the verdict only when it matches a drive *removed too early*. | If the drive was pulled while it showed **IN USE**, follow [Drive removed too early](#drive-removed-too-early). If it showed **SAFE TO REMOVE**, it was idle and nothing was lost; some SSDs count every pull from the dock. |
+| **temperature is N °C** (`SMART_HOT`, WARNING, above `SMART_TEMP_WARN_C`; it clears 3 °C below it) | Too warm. Heat shortens flash life. | Give the dock air (not on top of the server, nothing on it). |
+| **N % of its rated life is used. Plan its replacement** (`SMART_WEAR`, WARNING, from `SMART_WEAR_WARN_PCT`) | Wear is getting high. | Order a replacement; the forecast says roughly when. |
+| **could not read SMART** (`SMART_READ_FAILED`, WARNING) | The dock's bridge did not pass the SMART commands, or `smartctl` did not answer. (A helper that is only busy with another drive is not a failure: the reading is simply tried again 15 minutes later.) | Usually harmless; the next reading tries again. If it never works: `sudo smartctl -x -d sat /dev/sdX` on headset shows why. |
+| *SMART not reported* (grey) | The SSD or bridge reports no SMART data. | Nothing to do; 321Backup's own checksums still protect the copies. |
+
+**Life forecast.** Shown on the drive page once readings span 7 days: the years until
+wear reaches 100 % and until the rated endurance (TBW, 300 TB for the Samsung 870 EVO
+500GB; `SMART_RATED_TBW` for other models) is used, whichever comes first. With one
+nightly copy, expect decades. A single 1 % step in wear early on is not extrapolated
+(the data-written estimate is used until wear has risen 2 % or over 90 days). When a
+drive is pointed at another SSD (a clone accepted on the dashboard), its history starts
+again.
+
+**Self-test.** **Run short self-test** on the drive page makes the SSD check itself for
+about 2 minutes. It reads its own flash, changes nothing and does not stop backups; it is
+refused while a job is queued or running on the drive. The result appears under *Last
+self-test* about 3 minutes later. Pulling the drive meanwhile only cancels the test.
+
+**History.** Every reading is kept for 30 days, then one per drive per day for two
+years, then one per month; the full report of a reading is kept for 30 days.
+
+## Status readout over SSH
+
+A read-only status board in any terminal, for a spare screen next to the dock or a quick
+look from a laptop:
+
+```bash
+ssh -p 5322 status@headset          # any user name, no password; "ascii@" = plain ASCII boxes
+```
+
+It shows the dock as four bay boxes (2×2, numbered by the hub port / LUN in the bay's
+USB name, or else by the remembered bay names in sorted order; an empty bay keeps its
+place) with **SAFE TO REMOVE** / **DO NOT REMOVE**, what each drive is doing (with a
+progress bar while copying), its newest night, free space, SMART summary and last error,
+**TAKE THIS ONE** on the drive *Which drive do I take?* picks, and a blinking marker
+while Identify blinks a bay. On the right: the alerts and the event log, newest first.
+The top bar has HEALTH (OK / WARN / DOWN, the same as the dashboard and Kuma), the next
+copy and verify, a refresh hold, and the clock; the bottom line has the keys and the
+off-site drives. Keys: `q` quit, `p` pause the log (the bays and alerts stay live; it
+resumes by itself after a minute), `w` wrap long log lines.
+
+| Symptom | What to do |
+|---|---|
+| `Connection refused` | The readout is off (`TERMINAL_SSH_PORT=0`), the port is blocked by the firewall, or it could not start: the yellow banner "status readout over SSH is off" says why; look for `TERMINAL_LISTEN_FAILED` in the event feed / `journalctl -u 321backup` ("cannot listen on 0.0.0.0:5322: Address already in use"). A taken port is tried again for 2 minutes, then every 5 minutes by the watchdog. If another program holds it, change `TERMINAL_SSH_PORT` in `.env` and restart. The rest of 321Backup runs normally either way. |
+| `Connection closed` right after connecting | More than 4 connections from your address are open (close some), or the login took longer than 10 seconds. |
+| Disconnected with "Too much input" | The client sent a lot of keys or window resizes at once (e.g. a paste). Reconnect. |
+| ssh warns that the host key **changed** | `data/ssh_host_key` was deleted or the app folder was replaced, so a new key was made. Check the fingerprint on headset (`ssh-keygen -lf ~/321Backup/data/ssh_host_key`, also in the service log at start), then `ssh-keygen -R "[headset]:5322"` on your computer. |
+| Boxes are drawn with odd characters | The client is not in UTF-8 (PuTTY: Window → Translation → UTF-8), or connect as `ascii@headset`, or set Settings → Status readout → *Plain ASCII boxes*. |
+| "make the window bigger" | The window is smaller than 40×10. 120×34 or more shows the full layout; smaller windows get a one-column list. |
+| "too many viewers" | `TERMINAL_MAX_SESSIONS` (8) are connected. Close one, or raise it in `.env`. |
+| The log does not move | `LOG PAUSED` in the top bar: press `p` (it also resumes by itself after a minute). The bays stay live while the log is paused. |
+| Bay numbers do not match the physical bays | The numbers come from the USB names (see the README). Note which number each physical bay shows once; if the dock's bays are not ports 1–4 of one hub, the order is the sorted bay names. |
+| `ssh … status@headset somecommand` prints one screen and exits | By design: commands are never run; you get a plain-text snapshot. |
+
+Each viewer that connects or leaves is logged (`TERMINAL_CONNECT` / `TERMINAL_DISCONNECT`,
+INFO, with the client address; in the event feed at most once a minute per client, in
+syslog every time).
+
 ## Uptime Kuma
 
 The monitor shows the same health as the dashboard. A **DOWN** message names its
@@ -269,6 +352,7 @@ reason(s). The most common ones, and what clears them:
 | `last scrub failed (Blue-1)` | A later sync or scrub of that drive succeeds. |
 | `last verify restore failed` | The next verify restore passes (run one from the **Verify** page). A table restored empty while the test copy has rows, or a dump without table data, fails it. |
 | `no drive received a night for N h` | An SSD is docked and synced. |
+| `Blue-1 SSD failing (SMART)` / `Blue-1 SMART error` | A later SMART reading of Blue-1 shows no error (rarely happens: replace the drive, then **Forget** the old one). See [Drive health (SMART)](#drive-health-smart). |
 
 ## Troubleshooting
 

@@ -13,6 +13,12 @@ Each non-hidden subdirectory of SIM_DRIVE_ROOT is one "device" in the dock:
                      /dev/disk/by-path name the dock pin matches)
         vendor       optional
         fsck_exit    optional: exit code the simulated e2fsck -p returns (default 0)
+        smart.json   optional: the smartctl -x -j report returned verbatim by smart_report()
+        smart        optional: name of a fixture in drives/smart_fixtures/ (e.g.
+                     samsung_870evo_degrading); its serial is set to this device's.
+                     Neither file = samsung_870evo_healthy (the real drive on headset).
+        smart_error  optional: smart_report()/smart_selftest() fail with this text
+        .selftest    written by smart_selftest() (the kind of test started)
         .mounted     present only while "mounted"; holds the mount path
         fs/          the filesystem contents
 
@@ -32,6 +38,10 @@ import uuid
 from .base import DEFAULT_SIM_CAPACITY, DeviceInfo, DriveBackend, DriveError, fs_label_for, parse_marker_text
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,12}$")
+_FIXTURE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+SMART_FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "smart_fixtures")
+DEFAULT_SMART_FIXTURE = "samsung_870evo_healthy"
+SMART_MAX_BYTES = 4 * 1024 * 1024
 MOUNTED_FILE = ".mounted"
 FS_DIR = "fs"
 
@@ -201,6 +211,39 @@ class SimBackend(DriveBackend):
             code = 8
         msg = {0: "clean", 1: "errors corrected"}.get(code, "UNEXPECTED INCONSISTENCY; RUN fsck MANUALLY")
         return code, f"e2fsck -p {dev.key}: {msg} (simulated)"
+
+    def smart_report(self, dev: DeviceInfo) -> dict:
+        import json
+        d = self._dir(dev)
+        err = _read(os.path.join(d, "smart_error"))
+        if err:
+            raise DriveError(err)
+        path, fixture = os.path.join(d, "smart.json"), None
+        if not os.path.isfile(path):
+            fixture = _read(os.path.join(d, "smart")) or DEFAULT_SMART_FIXTURE
+            if not _FIXTURE_RE.match(fixture):
+                raise DriveError(f"invalid SMART fixture name {fixture!r}")
+            path = os.path.join(SMART_FIXTURES, fixture + ".json")
+        try:
+            with open(path, "rb") as fh:
+                data = json.loads(fh.read(SMART_MAX_BYTES + 1)[:SMART_MAX_BYTES] or b"{}")
+        except (OSError, ValueError) as exc:
+            raise DriveError(f"simulated smartctl: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DriveError("simulated smartctl returned no JSON object")
+        if fixture is not None:
+            data["serial_number"] = dev.serial
+        return data
+
+    def smart_selftest(self, dev: DeviceInfo, kind: str = "short") -> str:
+        d = self._dir(dev)
+        if kind != "short":
+            raise DriveError("only short self-tests are allowed")
+        err = _read(os.path.join(d, "smart_error"))
+        if err:
+            raise DriveError(err)
+        _write(os.path.join(d, ".selftest"), kind)
+        return "Short self-test started (simulated)."
 
     def statvfs(self, mount_path: str) -> tuple[int, int]:
         mp = os.path.abspath(mount_path)

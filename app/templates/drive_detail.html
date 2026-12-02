@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import status_badge, ts %}
+{% from "_macros.html" import status_badge, ts, smart_badge %}
 {% block title %}{{ drive.name }} — 321Backup{% endblock %}
 
 {% block content %}
@@ -21,6 +21,7 @@
   {% else %}
     <span class="badge bg-secondary"><i class="bi bi-geo-alt me-1"></i>offsite</span>
   {% endif %}
+  {{ smart_badge(drive.smart) }}
   <div class="ms-auto d-flex flex-wrap gap-1">
     <button class="btn btn-sm btn-outline-secondary btn-edit" data-drive-id="{{ drive.id }}"
             data-name="{{ drive.name }}" data-notes="{{ drive.notes }}"><i class="bi bi-pencil me-1"></i>Edit</button>
@@ -143,6 +144,27 @@
   </div>
 </div>
 
+<div class="card tile mb-3" id="health-card" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}">
+  <div class="card-header d-flex flex-wrap align-items-center gap-2">
+    <span><i class="bi bi-heart-pulse me-1"></i><strong>Health (SMART)</strong></span>
+    <span id="health-verdict"></span>
+    <span class="small text-secondary" id="health-checked"></span>
+    {% if drive.present %}
+    <div class="ms-auto d-flex flex-wrap gap-1">
+      <button class="btn btn-xs btn-outline-info" id="btn-smart-read"
+              title="Read the SSD's own health report now (read-only, about a second)">
+        <i class="bi bi-arrow-clockwise me-1"></i>Read SMART now</button>
+      <button class="btn btn-xs btn-outline-secondary" id="btn-smart-test"
+              title="The SSD tests itself for about 2 minutes. It changes no data.">
+        <i class="bi bi-clipboard2-pulse me-1"></i>Run short self-test</button>
+    </div>
+    {% endif %}
+  </div>
+  <div class="card-body small" id="health-body">
+    <div class="loader-overlay"><span class="spinner-border spinner-border-sm me-2"></span>Loading health…</div>
+  </div>
+</div>
+
 <div class="card tile">
   <div class="card-header"><i class="bi bi-calendar3 me-1"></i><strong>Nights on this drive</strong></div>
   <div class="card-body p-0">
@@ -174,4 +196,5 @@
 
 {% block extra_js %}
 <script src="{{ url_for('static', filename='js/drives.js') }}"></script>
+<script src="{{ url_for('static', filename='js/health.js') }}"></script>
 {% endblock %}

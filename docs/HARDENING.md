@@ -60,8 +60,11 @@ or *not on the pinned dock*.
   without the serial confirmation, no signature or data at either end of the disk).
   If you swapped disks while the job waited in the queue, nothing is erased.
 * **The helper is the only root access** the app has (one sudoers line). It accepts
-  only a fixed set of verbs (`probe`, `mount`, `umount`, `fsck`, `init`, `check-pin`)
-  and checks every argument itself. It only mounts `321B-*` ext4 filesystems, always at
+  only a fixed set of verbs (`probe`, `mount`, `umount`, `fsck`, `init`, `identify`,
+  `smart`, `smart-test`, `check-pin`) and checks every argument itself. `smart` only
+  reads (`smartctl -x -j`), `smart-test` only accepts the drive's non-destructive short
+  self-test; both refuse system disks and disks outside the pinned dock, wait at most
+  3 s for the helper lock and give `smartctl` 60 s. It only mounts `321B-*` ext4 filesystems, always at
   `/mnt/321backup/<filesystem uuid>`, with `nosuid,nodev,noexec`.
 * **The only automatic registration** is the "lost app database" case: a marker that
   THIS installation wrote (same installation id) for exactly this filesystem. That
@@ -81,6 +84,7 @@ can reach port 5321 (or who controls what is on an SSD) make it do?
 | Entry point | Who can use it | What it can touch |
 |---|---|---|
 | Web pages and JSON API on port 5321 | anyone on the network who can reach headset | start syncs, scrubs, restores into the **local test cluster**, set the refresh hold, initialize blank or foreign USB disks (with typed confirmations), browse and export dumps as CSV, edit operational settings |
+| SSH status readout on port 5322 (0.3.0) | anyone on the network who can reach headset (no password) | **read-only**: sees what the dashboard shows (drive names and serials, states, alerts, the event feed). Cannot run commands, transfer files or forward ports |
 | An SSD that comes back from off-site | whoever had it | files in its night folders, its marker, manifests, dumps and `globals.sql` |
 | Night folders in `/home/pgbackups` | root's 02:00 script | trusted (written on headset itself) |
 | `.env`, `/etc/321backup/helper.conf` | the service account / root | programs, paths, alert destinations |
@@ -104,6 +108,30 @@ disks or silence monitoring. Everything below is fixed and has a regression test
 | Request floods (DOS-1) | Exhaust memory or processes with explorer requests. | 64 KiB request bodies, at most 2 explorer `pg_restore` processes, CSV exports stop after 30 minutes. |
 | Debugger (DEV-1) | `python run.py` exposed the Werkzeug debugger (code execution). | Listens on 127.0.0.1; debugger only with `FLASK_DEBUG=1`. |
 | Disk identity (ID-1..11) | Erase or mount the wrong disk. | See section 1. |
+
+#### The SSH status readout (0.3.0)
+
+The readout is a second network service with no authentication, so it was built to have
+nothing to attack beyond "look at the status":
+
+| Risk | What could happen | How it is handled |
+|---|---|---|
+| A shell or command through SSH | Run programs as the service account. | It is not a shell. Only an interactive session with a terminal gets the view; a command (`ssh … host cmd`) or a session without a terminal gets one plain-text snapshot and the session ends. Nothing is ever executed. Tested with a real SSH client. |
+| File transfer | Read or write files (sftp, scp). | The sftp subsystem request is refused, scp is off, and there is no shell for scp to run in. Tested. |
+| Port forwarding (`-L`, `-D`, `-R`) | Use headset as a jump host into the network (or to reach the web UI as localhost). | Every channel and listener other than the session is refused (local, remote and Unix-socket forwarding), and agent and X11 forwarding are off. Tested. |
+| Escape-sequence injection | A drive name, model string, event message or alert containing terminal control sequences (from an SSD, a dump folder name or an error message) changes the viewer's terminal title, rewrites the screen or worse. | Every string from data goes through one cleaner: control characters (ESC, C1, DEL), bidi/format characters, combining marks and private-use characters are dropped, double-width characters become `?`. The only escape sequences sent are the screen's own cursor moves and 16-color SGR codes. Tested with hostile strings. |
+| Floods | Exhaust memory or CPU with connections, sessions or typing. | At most `TERMINAL_MAX_SESSIONS` (8) viewers, counted when a session is opened (so sessions opened at the same moment cannot get past it); extra sessions get one line and are closed; at most 2 sessions per connection and 4 connections per client address; connections beyond 2 × the viewer limit + 4 are closed at once; a connection with no open session (after the login, or after its last session ended) is closed after 60 s; handshakes time out after 10 s; only `LANG`, `LC_ALL` and `LC_CTYPE` are accepted from the client's environment; input beyond 4 KiB in a second (or 1 KiB/s for 2 s) disconnects, and window-change, signal and break requests count as input; window changes are coalesced (one redraw per 0.1 s); a client that stops reading is dropped when 1 MiB is waiting for it in the channel **or in the socket buffer** (a client can advertise a huge SSH window and stop reading at TCP level: reproduced in review at +670 MB server memory in 150 s, now flat); the screen is capped at 300×120. One snapshot is built per refresh for all viewers, in its own thread, and only while someone is watching; the database is never queried per viewer. As a last line, the systemd unit caps the service at `MemoryMax=1536M` (`MemoryHigh=1G`), so a runaway 321Backup is stopped and restarted by systemd instead of the OOM killer taking PostgreSQL. |
+| The journal flooded | A client on the network makes the service log thousands of lines (journald then rate-limits the unit and could drop real ERROR events). | asyncssh's own INFO logging (about 15 lines per connection and one per window change) is turned off; per-client warnings (too many connections, input flood, slow client, refused subsystem) are logged at most once a minute per client. |
+| Fake text in the event feed | A crafted terminal type ("Blue-1 FAILED, replace now") written into `TERMINAL_CONNECT`. | The terminal type is shown only if it looks like one (`^[A-Za-z0-9._+-]{1,32}$`), else `?`. The drawing layer also cleans every string itself, whatever the caller passed. |
+| The log panel filled by the readout itself | Reconnecting in a loop floods the event feed. | `TERMINAL_CONNECT` / `TERMINAL_DISCONNECT` go to syslog every time but into the feed at most once a minute per client. |
+| Host key impersonation | Someone answers on port 5322 in headset's place. | The ed25519 host key is created once (`data/ssh_host_key`, mode 0600, repaired if it was readable by others) and kept, so ssh warns if it ever changes. |
+| The port is taken, or the readout breaks | 321Backup does not start, or the readout silently stops. | A failure to listen is an ERROR (`TERMINAL_LISTEN_FAILED`) and the rest of the app runs normally; a taken port is tried again for 2 minutes (a gunicorn reload starts the new worker while the old one still holds the port). The server runs in its own thread and event loop and never blocks the web worker. A render error closes only that viewer; the refresh task is restarted if it ever ends (`TERMINAL_REFRESH_FAILED`); if the thread itself stops, `TERMINAL_STOPPED` (ERROR) is logged, a yellow banner shows it (Kuma stays up) and the watchdog starts it again within 5 minutes (`TERMINAL_RESTARTED`). Shutdown waits at most 3 s for all SSH connections together. |
+
+Residual risk: like the web page, anyone who can reach port 5322 sees drive names,
+serial numbers, the event feed and alerts. It shows no backup contents. Keep it on the
+trusted VLAN (firewall rule in the README), bind it to one address (`TERMINAL_BIND`), or
+turn it off (`TERMINAL_SSH_PORT=0`). The SSH protocol code is asyncssh's; keep the
+package updated with the app (`pip install -r requirements.txt` in `install.sh`).
 
 Other protections that were already in place: a Host-header allowlist
 (`TRUSTED_HOSTS`, against DNS rebinding), state-changing requests must be same-origin
@@ -177,6 +205,29 @@ tracebacks or HTTP errors. Syslog: 280 UDP and 109 TCP lines received over 14 TC
 connections, none left open. One more idle thread than before (12 instead of 11) is
 the new syslog sender thread. The trim check deleted all 238 old job-log lines.
 A 2-minute run is short: it shows nothing broke, not that there is no slow leak.
+
+### 3-minute run with the SSH status readout (0.3.0, after the review fixes)
+
+`./venv/bin/python tests/soak/soak.py --minutes 3`: the same load plus SMART reads, 4
+SSH viewers held for the whole run (resizing, pressing `w`/`p`, 9.1 MB received) and 3
+workers connecting and disconnecting in every way (quit, dropped, `kill -9`, stopped
+client, TCP reset, half handshake, exec, no PTY, sftp, login without a session: 169
+connections), refresh every second. About 33,500 requests. **Passed.**
+
+| | First sample | Idle baseline | Idle end | Highest under load | Trend |
+|---|---|---|---|---|---|
+| Memory (RSS) | 81.6 MiB | 98.9 MiB | 101.1 MiB | 101.1 MiB | +0.62 MiB per minute (3 minutes: still warming up) |
+| Open files | 21 | 29 | 29 | 44 | flat |
+| Threads | 8 | 17 | 18 | 18 | flat |
+| SSH connections | – | 0 | 0 | 7 | – |
+
+0 SSH client errors, 0 ResourceWarnings, no tracebacks, no HTTP 5xx, no zombies or
+mounted drives. SIGTERM to the gunicorn master: the viewers got the goodbye line after
+0.77 s and the service exited after 1.27 s (6.0–6.3 s before the fix, when a lingering
+connection held the shutdown for 5 s and the scheduler logged ERROR tracebacks
+meanwhile). After `kill -HUP` (gunicorn reload) the new worker got the SSH port back
+(before the fix it stayed off until the next restart). The readout costs about 20 MiB
+(asyncssh and cryptography) and 4 threads.
 
 ### What the numbers mean
 
@@ -306,6 +357,9 @@ marked *(code review)*. "Kuma DOWN" means Uptime Kuma turns red with the reason.
 * **The service account can still commit changes** to `install.sh` / `deploy/` in its
   own git checkout. The diff-and-confirm step in `install.sh` is what makes that
   visible; read it before answering yes, or use a dedicated account.
+* **The SSH status readout has no login** (like the web page) and is on by default on
+  port 5322. It is read-only, but shows drive names, serials and the event feed to anyone
+  who can reach the port.
 * **Memory**: slow growth under heavy load is not proven to level off (section 3).
 * Not done from the earlier audit: an exclusive hold on the disk from the final check
   to `mkfs` in the helper (ID-8, low).
@@ -332,6 +386,35 @@ None of the following can run in the development container (no real disks, no ro
    mounting), `mount` (lands at `/mnt/321backup/<uuid>` with `nosuid,nodev,noexec`),
    `umount`, and `fsck` after pulling a drive mid-sync (reinsert: the repair job runs
    `e2fsck -p` and re-verifies).
+5b. **SMART through the dock** (0.3.0): `sudo /usr/local/sbin/321backup-helper smart /dev/sdX | head -c 400`
+   prints JSON with `"ata_smart_attributes"` for each bay; press **Read SMART now** on a
+   drive page and compare with `sudo smartctl -a -d sat /dev/sdX`; run **Run short
+   self-test** once (about 2 min) and check *Last self-test*. Start it once more and pull
+   the drive during the test, put it back and press **Read SMART now**: *Last self-test*
+   should say it was aborted or interrupted, with no `SMART_SELFTEST_FAILED` error (if
+   it does show a failure, report it: smartctl then marks an interrupted test as failed
+   on this bridge). Then pull an idle (SAFE TO
+   REMOVE) drive and put it back: note whether POR_Recovery_Count (235) rises — if it
+   does on every pull, the INFO `SMART_POWER_LOSS` events are expected and harmless.
+   **Does each bay have its own USB bridge?** `lsusb -t` with all four SSDs in: four
+   separate `uas`/`usb-storage` devices behind a hub = one bridge per bay; one device
+   with several LUNs (`ls /dev/disk/by-path` shows `…-lun-1`, `-lun-2`) = one shared
+   bridge. Automatic SMART reads already wait while any drive in the dock has a job;
+   with a shared bridge, also avoid **Read SMART now** on one drive while another is
+   copying. Then check the time limits once: `time sudo /usr/local/sbin/321backup-helper
+   smart /dev/sdX >/dev/null` should take a second or two.
+5c. **SSH status readout** (0.3.0): `ssh -p 5322 status@headset` from Windows Terminal and
+   from PuTTY (UTF-8, then once as `ascii@headset`). Check the four bays match the
+   physical bays left-to-right/top-to-bottom: the dashboard shows each drive's bay name
+   (`usb 2-1.3` = bay 3 when the bays are ports 1–4 of one hub; otherwise the bay names
+   are sorted — note the mapping), and pulling the drive in bay 1 must not move the
+   others. Check that SAFE TO REMOVE turns into DO NOT REMOVE during a sync, also after
+   pressing `p` (only the log pauses), and that resizing the window redraws. With
+   `ssh -p 5322 -L 8080:localhost:5321 status@headset` open, `curl http://localhost:8080/`
+   on your computer must fail ("channel … open failed" in the ssh window), and
+   `sftp -P 5322 status@headset` must fail. Finally `systemctl show 321backup -p
+   MemoryMax -p MemoryHigh` shows the memory cap, and `journalctl -u 321backup` has no
+   asyncssh lines per connection.
 6. **ext4 space**: after a first full sync, compare the drive page's free space with
    `df -B1 /mnt/321backup/<uuid>` while it is mounted (the reserved-blocks setting and
    `statvfs` on the real filesystem).

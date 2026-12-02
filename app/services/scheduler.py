@@ -7,7 +7,10 @@ Jobs (ids are stable; ``reschedule`` replaces them in place):
   daily_sync       cron DAILY_SYNC_TIME         queue a source check, then a sync job per present drive
   weekly_verify    cron VERIFY_DAY VERIFY_TIME  queue a verify restore (only while VERIFY_ENABLED)
   kuma_heartbeat   every KUMA_HEARTBEAT_MINUTES kuma.heartbeat(app)
-  events_trim      daily 04:10                  events.trim_events(), events.trim_job_logs()
+  events_trim      daily 04:10                  events.trim_events(), events.trim_job_logs(),
+                                                health.trim_snapshots()
+  smart_daily      cron SMART_DAILY_TIME        queue a SMART reading of every drive in the dock
+                                                (only while SMART_ENABLED)
 
 Scheduled functions only *queue* jobs (the single job worker does the disk and
 database work), so they return quickly. Every call runs inside an app context
@@ -39,7 +42,7 @@ _app = None
 _lock = threading.Lock()
 _last_poll: float | None = None      # monotonic time of the last dock poll (watchdog)
 
-JOB_IDS = ("drive_poll", "daily_sync", "weekly_verify", "kuma_heartbeat", "events_trim")
+JOB_IDS = ("drive_poll", "daily_sync", "weekly_verify", "kuma_heartbeat", "events_trim", "smart_daily")
 EVENTS_TRIM_TIME = (4, 10)
 DAILY_MISFIRE_GRACE = 3600
 INTERVAL_MISFIRE_GRACE = 60
@@ -189,6 +192,17 @@ def _events_trim(app) -> None:
     n = trim_job_logs()
     if n:
         logger.info("job logs: removed %d line(s) of jobs that finished long ago", n)
+    from app.services import health
+    n = health.trim_snapshots()
+    if n:
+        logger.info("drive health: thinned out %d old reading(s)", n)
+
+
+def smart_daily(app) -> None:
+    """Queue a SMART reading of every registered drive in the dock (health.py)."""
+    from app.services import health
+    n = health.daily(app)
+    logger.info("drive health: daily reading queued for %d drive(s)", n)
 
 
 # ── Public API ───────────────────────────────────────────────────────────
@@ -300,6 +314,15 @@ def reschedule(app, key: str | None = None) -> None:
                   id="kuma_heartbeat", name="Uptime Kuma heartbeat", replace_existing=True,
                   next_run_time=now + timedelta(seconds=30),
                   misfire_grace_time=max(INTERVAL_MISFIRE_GRACE, hb_min * 60 // 2))
+
+    if app.config.get("SMART_ENABLED", True):
+        sh, sm = _hm(app.config.get("SMART_DAILY_TIME"), "06:15")
+        sched.add_job(_call, CronTrigger(hour=sh, minute=sm, timezone=tz),
+                      args=[app, "smart_daily", smart_daily, app],
+                      id="smart_daily", name="Daily SMART reading", replace_existing=True,
+                      misfire_grace_time=DAILY_MISFIRE_GRACE)
+    elif sched.get_job("smart_daily") is not None:
+        sched.remove_job("smart_daily")
 
     th, tm = EVENTS_TRIM_TIME
     sched.add_job(_call, CronTrigger(hour=th, minute=tm, timezone=tz), args=[app, "events_trim", _events_trim, app],

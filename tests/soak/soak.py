@@ -42,6 +42,17 @@ Hunting a leak: ``--only jobs,dock`` runs only some load parts, ``--diagnose`` r
 tracemalloc in the worker and reports what grew between the two idle points (Python
 objects by line, object counts by type, threads, glibc malloc in use vs. kept), and
 ``--keep`` keeps the work folder (gunicorn.log, the SQLite DB, samples.json).
+
+Status readout over SSH (app/services/terminal.py): ``--ssh-sessions N`` (default 4)
+viewers stay connected (resizing, pressing w/p) and ``--ssh-churn W`` (default 3)
+workers connect and disconnect in every way (q, dropped connection, exec, no PTY, sftp,
+kill -9 of a client process, SIGSTOP then kill, TCP reset, half handshakes), see
+tests/soak/ssh_load.py; ``--ssh-sessions 0`` turns the readout off (TERMINAL_SSH_PORT=0)
+for a baseline. The "smart" load part reads SMART (simulated) every few seconds. At the
+end, with viewers connected (one of them stopped), gunicorn gets SIGTERM: the report
+says how long the stop took, whether viewers got the goodbye line, and whether a new
+gunicorn started straight away gets the SSH port back; then a SIGHUP (gunicorn reload)
+checks the readout survives a worker replacement.
 """
 from __future__ import annotations
 
@@ -293,8 +304,36 @@ def _proc_state(pid: int) -> tuple[str, str]:
         return "?", "?"
 
 
+SSH_PORT = 0          # set by main(): the readout's port, for counting its sockets
+
+
+def _tcp_inodes(port: int) -> tuple[set, set]:
+    """Socket inodes on ``port``: (listening, other) from /proc/net/tcp{,6}."""
+    listen, other = set(), set()
+    if not port:
+        return listen, other
+    for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(name) as fh:
+                next(fh)
+                for line in fh:
+                    f = line.split()
+                    if int(f[1].rsplit(":", 1)[1], 16) == port:
+                        (listen if f[3] == "0A" else other).add(f[9])
+        except (OSError, StopIteration, ValueError, IndexError):
+            pass
+    return listen, other
+
+
 def sample_proc(pid: int) -> dict:
     s: dict = {}
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            raw = fh.read()
+        fields = raw[raw.rindex(")") + 2:].split()
+        s["cpu_s"] = (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
+        pass
     with open(f"/proc/{pid}/status") as fh:
         for line in fh:
             k, _, v = line.partition(":")
@@ -304,6 +343,8 @@ def sample_proc(pid: int) -> dict:
                 s["threads"] = int(v)
     kinds = Counter()
     targets: list[str] = []
+    ssh_listen, ssh_other = _tcp_inodes(SSH_PORT)
+    s["ssh_listen"] = s["ssh_conns"] = 0
     try:
         for fd in os.listdir(f"/proc/{pid}/fd"):
             try:
@@ -313,6 +354,11 @@ def sample_proc(pid: int) -> dict:
             targets.append(target if not target.startswith(("socket:", "pipe:")) else target.split(":")[0])
             if target.startswith("socket:"):
                 kinds["socket"] += 1
+                ino = target[8:-1]
+                if ino in ssh_listen:
+                    s["ssh_listen"] += 1
+                elif ino in ssh_other:
+                    s["ssh_conns"] += 1
             elif target.startswith("pipe:"):
                 kinds["pipe"] += 1
             elif target.startswith("anon_inode:"):
@@ -642,7 +688,68 @@ class Load:
         c.request("PUT", "/api/settings", {"SYSLOG_ENABLED": "true", "SYSLOG_PROTOCOL": "udp"})
         c.close()
 
-    PARTS = ("tabs", "hammer", "dock", "jobs", "nights", "explorer", "settings")
+    # SMART (simulated) ------------------------------------------------------
+    def smart(self):
+        """Read SMART now and then (as the drive page's button does), and the history."""
+        c = Client(self.port)
+        while not self.sleep(self.rng.uniform(4, 9)):
+            ids = list(self.drive_ids.values())
+            if not ids:
+                continue
+            did = self.rng.choice(ids)
+            r = self.rng.random()
+            if r < 0.6:
+                st, _ = c.request("POST", f"/api/drives/{did}/health/read", {})
+                self.counts[f"smart_read_{st}"] += 1
+            elif r < 0.8:
+                st, _ = c.request("POST", "/api/devices/health/read",
+                                  {"device_key": self.rng.choice(DRIVES).lower()})
+                self.counts[f"smart_device_read_{st}"] += 1
+            st, _ = c.request("GET", f"/api/drives/{did}/health?days=30")
+            self.counts[f"smart_history_{st}"] += 1
+        c.close()
+
+    # SSH status readout ------------------------------------------------------
+    def ssh(self):
+        """Viewers that stay (hold) and viewers that come and go (churn), in child processes."""
+        if not self.ssh_port:
+            return
+        script = os.path.join(HERE, "ssh_load.py")
+        long_run = 3600 * 24
+        procs = []
+        if self.ssh_sessions:
+            procs.append(subprocess.Popen([sys.executable, script, "hold", str(self.ssh_port),
+                                           str(self.ssh_sessions), str(long_run)],
+                                          stdout=subprocess.PIPE, text=True))
+        if self.ssh_churn:
+            procs.append(subprocess.Popen([sys.executable, script, "churn", str(self.ssh_port),
+                                           str(self.ssh_churn), str(long_run)]
+                                          + (["long"] if self.ssh_long_stall else []),
+                                          stdout=subprocess.PIPE, text=True))
+        self.stop.wait()
+        for p in procs:
+            p.send_signal(signal.SIGTERM)
+        for p in procs:
+            try:
+                out, _ = p.communicate(timeout=150)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out, _ = p.communicate()
+                self.counts["ssh_load_killed"] += 1
+            for line in (out or "").splitlines():
+                try:
+                    js = json.loads(line)
+                except ValueError:
+                    continue
+                self.ssh_results.append(js)
+                for k, v in js.get("counts", {}).items():
+                    self.counts["ssh_" + k] += v
+
+    PARTS = ("tabs", "hammer", "dock", "jobs", "nights", "explorer", "settings", "smart", "ssh")
+    ssh_port = 0
+    ssh_sessions = 0
+    ssh_churn = 0
+    ssh_long_stall = False
 
     def start(self, fast_threads: int, tabs: int, parts=PARTS):
         if "tabs" in parts:
@@ -651,7 +758,8 @@ class Load:
         if "hammer" in parts:
             for i in range(fast_threads):
                 self.spawn(self.hammer, i % 2 == 1, name=f"hammer{i}")
-        for fn in (self.dock, self.jobs, self.nights, self.explorer, self.settings):
+        self.ssh_results: list[dict] = []
+        for fn in (self.dock, self.jobs, self.nights, self.explorer, self.settings, self.smart, self.ssh):
             if fn.__name__ in parts:
                 self.spawn(fn)
 
@@ -761,6 +869,157 @@ print(json.dumps({"before": before, "after": after, "trimmed_events": n_ev, "tri
         return json.loads(cp.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"error": (cp.stderr or cp.stdout)[-2000:]}
+
+
+# ── SSH readout: shutdown, restart and reload checks ─────────────────────
+
+def ssh_banner(port: int, timeout: float = 3.0) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=timeout) as sk:
+            return sk.recv(64).startswith(b"SSH-")
+    except OSError:
+        return False
+
+
+def _port_bindable(port: int, reuse: bool) -> str:
+    sk = socket.socket()
+    try:
+        if reuse:
+            sk.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sk.bind(("127.0.0.1", port))
+        sk.listen(1)
+        return "free"
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc.strerror}"
+    finally:
+        sk.close()
+
+
+class _Viewers:
+    """Live viewers in a thread of this process: first frame, then read until the end."""
+
+    def __init__(self, port: int, n: int):
+        self.port, self.n = port, n
+        self.ready = threading.Event()
+        self.results: list[dict] = []
+        self.thread = threading.Thread(target=self._run, daemon=True, name="viewers")
+        self.thread.start()
+
+    def _run(self):
+        import asyncio
+        sys.path.insert(0, HERE)
+        import ssh_load
+
+        async def one(i):
+            r = {"first_frame": False, "goodbye": False, "ended_after_s": None, "error": None}
+            self.results.append(r)
+            try:
+                conn = await ssh_load.connect(self.port)
+                proc = await conn.create_process(term_type="xterm", term_size=(120, 34))
+                await ssh_load.read_until(proc.stdout, "Quit")
+                r["first_frame"] = True
+                if sum(x["first_frame"] for x in self.results) == self.n:
+                    self.ready.set()
+                buf = ""
+                t_end = None
+                while True:
+                    chunk = await proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                    buf = (buf + chunk)[-4000:]
+                    if "stopping" in buf and t_end is None:
+                        t_end = time.monotonic()
+                        r["goodbye"] = True
+                r["ended_at"] = time.monotonic()
+                conn.close()
+            except Exception as exc:  # noqa: BLE001
+                r["error"] = f"{type(exc).__name__}: {exc}"
+                r["ended_at"] = time.monotonic()
+                self.ready.set()
+
+        async def main_():
+            await asyncio.gather(*(one(i) for i in range(self.n)))
+
+        asyncio.run(main_())
+
+
+def restart_checks(gun, gun_cmd, env, base, port, ssh_port, report, failures):
+    """SIGTERM gunicorn's master (as systemd does, KillMode=mixed) with viewers connected,
+    one of them stopped (SIGSTOP) and one connection mid-handshake; start it again at
+    once; then SIGHUP (gunicorn reload: the new worker starts before the old one stops)."""
+    out: dict = {}
+    script = os.path.join(HERE, "ssh_load.py")
+    viewers = _Viewers(ssh_port, 3)
+    stalled = subprocess.Popen([sys.executable, script, "one", str(ssh_port)])
+    half = socket.create_connection(("127.0.0.1", ssh_port), timeout=5)
+    viewers.ready.wait(30)
+    time.sleep(3)
+    stalled.send_signal(signal.SIGSTOP)
+    time.sleep(1)
+    t0 = time.monotonic()
+    os.kill(gun.pid, signal.SIGTERM)
+    try:
+        gun.wait(timeout=90)
+    except subprocess.TimeoutExpired:
+        os.killpg(gun.pid, signal.SIGKILL)
+        gun.wait()
+        failures.append("gunicorn did not stop within 90 s of SIGTERM")
+    out["sigterm_exit_s"] = round(time.monotonic() - t0, 2)
+    out["exit_code"] = gun.returncode
+    out["port_after_exit_reuseaddr"] = _port_bindable(ssh_port, True)
+    out["port_after_exit_plain"] = _port_bindable(ssh_port, False)
+    viewers.thread.join(15)
+    out["viewers"] = [{"first_frame": r["first_frame"], "goodbye": r["goodbye"], "error": r["error"],
+                       "ended_after_sigterm_s": round(r["ended_at"] - t0, 2) if r.get("ended_at") else None}
+                      for r in viewers.results]
+    stalled.kill()
+    stalled.send_signal(signal.SIGCONT)
+    stalled.wait()
+    half.close()
+    if out["sigterm_exit_s"] > 15:
+        failures.append(f"gunicorn took {out['sigterm_exit_s']} s to stop after SIGTERM with SSH viewers")
+    if not all(v["goodbye"] for v in out["viewers"]):
+        failures.append(f"not every SSH viewer got the 'stopping' line: {out['viewers']}")
+
+    # Start again straight away: the SSH port must be taken back at once.
+    t1 = time.monotonic()
+    with open(os.path.join(base, "gunicorn-restart.log"), "wb") as fh:
+        gun = subprocess.Popen(gun_cmd, cwd=ROOT, env=env, stdout=fh, stderr=subprocess.STDOUT,
+                               start_new_session=True)
+    c = Client(port)
+    http_ok = wait_for(lambda: c.request("GET", "/api/status", timeout=5)[0] == 200, 60, 0.2)
+    ssh_ok = wait_for(lambda: ssh_banner(ssh_port), 30, 0.2)
+    out["restart"] = {"http_ok": http_ok, "ssh_ok": ssh_ok, "ssh_up_after_s": round(time.monotonic() - t1, 2)}
+    if ssh_ok:
+        v = _Viewers(ssh_port, 1)
+        out["restart"]["frame"] = v.ready.wait(30) and v.results[0]["first_frame"]
+    if not ssh_ok:
+        failures.append("after a restart the SSH readout did not come back")
+
+    # SIGHUP: gunicorn reload starts a new worker before stopping the old one. (Close our
+    # keep-alive HTTP connection first: gthread drops idle keep-alive sockets of a worker
+    # it stops without closing them, a ResourceWarning that has nothing to do with SSH.)
+    c.close()
+    kids = _children(gun.pid)
+    os.kill(gun.pid, signal.SIGHUP)
+    wait_for(lambda: _children(gun.pid) and set(_children(gun.pid)).isdisjoint(kids), 90, 0.5, "the HUP reload")
+    time.sleep(5)
+    st, js = c.request("GET", "/api/events?limit=50")
+    text = json.dumps(js) if js is not None else ""
+    out["hup"] = {"ssh_ok": ssh_banner(ssh_port),
+                  "listen_failed_event": "TERMINAL_LISTEN_FAILED" in text,
+                  "new_worker": _children(gun.pid)}
+    if not out["hup"]["ssh_ok"]:
+        out["hup"]["ssh_ok_after_30s"] = wait_for(lambda: ssh_banner(ssh_port), 30, 1)
+    c.close()
+    os.kill(gun.pid, signal.SIGTERM)
+    try:
+        gun.wait(timeout=90)
+    except subprocess.TimeoutExpired:
+        os.killpg(gun.pid, signal.SIGKILL)
+        gun.wait()
+    report["shutdown"] = out
+    return gun
 
 
 # ── Diagnostics (--diagnose): tracemalloc + object counts inside the worker ──
@@ -898,7 +1157,16 @@ def main(argv=None) -> int:
                     help="MiB, loaded median first vs last window (default 12)")
     ap.add_argument("--max-fd-growth", type=int, default=2, help="idle fds end vs start (default 2)")
     ap.add_argument("--max-thread-growth", type=int, default=2, help="idle threads end vs start (default 2)")
+    ap.add_argument("--ssh-sessions", type=int, default=4,
+                    help="status readout viewers kept connected (default 4; 0 = readout off, "
+                         "TERMINAL_SSH_PORT=0, for a baseline without it)")
+    ap.add_argument("--ssh-churn", type=int, default=3,
+                    help="workers connecting and disconnecting viewers in every way (default 3)")
+    ap.add_argument("--ssh-refresh", type=int, default=1, help="TERMINAL_REFRESH_SECONDS (default 1)")
+    ap.add_argument("--no-restart-check", action="store_true",
+                    help="skip the SIGTERM-with-viewers / restart / SIGHUP checks at the end")
     args = ap.parse_args(argv)
+    global SSH_PORT
     parts = tuple(x.strip() for x in args.only.split(",")) if args.only else Load.PARTS
     unknown = set(parts) - set(Load.PARTS)
     if unknown:
@@ -934,6 +1202,11 @@ def main(argv=None) -> int:
             fh.write(str(uuid.uuid4()) + "\n")
         db_path = os.path.join(state, "321backup.db")
         port = demo.free_port()
+        ssh_port = 0
+        if args.ssh_sessions > 0:
+            while not ssh_port or ssh_port == port:
+                ssh_port = demo.free_port()
+        SSH_PORT = ssh_port
         p = world.paths
         env = {k: v for k, v in os.environ.items() if k not in ("FLASK_DEBUG",)}
         env.update({
@@ -950,6 +1223,11 @@ def main(argv=None) -> int:
             "SYSLOG_ENABLED": "true", "DRIVE_POLL_SECONDS": "2", "INSERT_SETTLE_SECONDS": "3",
             "KUMA_HEARTBEAT_MINUTES": "1", "FULL_READ_VERIFY": "true", "SCRUB_INTERVAL_DAYS": "30",
             "RESTORE_JOBS": "1",
+            # Status readout over SSH (TERMINAL_SSH_PORT=0 = off).
+            "TERMINAL_SSH_PORT": str(ssh_port), "TERMINAL_BIND": "127.0.0.1",
+            "TERMINAL_HOST_KEY": os.path.join(state, "ssh_host_key"),
+            "TERMINAL_MAX_SESSIONS": str(max(8, args.ssh_sessions + args.ssh_churn + 2)),
+            "TERMINAL_REFRESH_SECONDS": str(args.ssh_refresh),
             # Show every ResourceWarning in the worker's log (checked at the end).
             "PYTHONWARNINGS": "always::ResourceWarning", "PYTHONUNBUFFERED": "1",
         })
@@ -968,12 +1246,12 @@ def main(argv=None) -> int:
             with open(conf, "w") as fh:
                 fh.write(conf_text)
             diag_args = ["-c", conf]
+        gun_cmd = [os.path.join(ROOT, "venv", "bin", "gunicorn"), "--workers", "1", "--worker-class", "gthread",
+                   "--threads", str(args.threads), "--timeout", "300", "--graceful-timeout", "60",
+                   "--bind", f"127.0.0.1:{port}", "--access-logfile", "-", *diag_args, "run:app"]
         gun_log = open(os.path.join(base, "gunicorn.log"), "wb")
-        gun = subprocess.Popen(
-            [os.path.join(ROOT, "venv", "bin", "gunicorn"), "--workers", "1", "--worker-class", "gthread",
-             "--threads", str(args.threads), "--timeout", "300", "--graceful-timeout", "60",
-             "--bind", f"127.0.0.1:{port}", "--access-logfile", "-", *diag_args, "run:app"],
-            cwd=ROOT, env=env, stdout=gun_log, stderr=subprocess.STDOUT, start_new_session=True)
+        gun = subprocess.Popen(gun_cmd, cwd=ROOT, env=env, stdout=gun_log, stderr=subprocess.STDOUT,
+                               start_new_session=True)
         gun_log.close()
         c = Client(port)
         if not wait_for(lambda: c.request("GET", "/api/status", timeout=5)[0] == 200, 60, 1, "gunicorn"):
@@ -982,7 +1260,9 @@ def main(argv=None) -> int:
         if len(kids) != 1:
             raise RuntimeError(f"expected one gunicorn worker, found {kids}")
         worker = kids[0]
-        log(f"gunicorn master {gun.pid}, worker {worker}, port {port}")
+        log(f"gunicorn master {gun.pid}, worker {worker}, port {port}, ssh port {ssh_port or 'off'}")
+        if ssh_port and not wait_for(lambda: ssh_banner(ssh_port), 30, 0.5, "the SSH readout"):
+            raise RuntimeError("the SSH readout did not start; see gunicorn.log")
 
         sampler = Sampler(worker, db_path, args.sample)
         sampler.take()
@@ -990,6 +1270,7 @@ def main(argv=None) -> int:
         # Initialize the drives through the API, like a person would.
         load = Load(port, world, rng)
         load.keep_extra = args.keep_extra_nights
+        load.ssh_port, load.ssh_sessions, load.ssh_churn = ssh_port, args.ssh_sessions, args.ssh_churn
         wait_for(lambda: len([d for d in c.request("GET", "/api/devices")[1]["devices"]
                               if d.get("key") in {n.lower() for n in DRIVES}]) == len(DRIVES), 30, 1,
                  "the dock poll")
@@ -1024,6 +1305,8 @@ def main(argv=None) -> int:
         load = Load(port, world, rng)
         load.drive_ids = ids
         load.keep_extra = args.keep_extra_nights
+        load.ssh_port, load.ssh_sessions, load.ssh_churn = ssh_port, args.ssh_sessions, args.ssh_churn
+        load.ssh_long_stall = args.minutes >= 4
         sampler.phase = "load"
         load_t0 = time.monotonic() - sampler.t0
         load.start(args.hammer, args.tabs, parts)
@@ -1033,7 +1316,8 @@ def main(argv=None) -> int:
             s = sampler.samples[-1]
             log(f"rss {s['VmRSS'] / 1024:.1f} MiB  fds {s['fds']} {s['fd_kinds']}  threads {s['threads']}  "
                 f"children {s['children']}  db {s['db_bytes'] / MiB:.2f} MiB  events {s.get('events')}  "
-                f"jobs {s.get('jobs')}  job_logs {s.get('job_logs')}  reqs {Client.stats['2xx']}")
+                f"jobs {s.get('jobs')}  job_logs {s.get('job_logs')}  reqs {Client.stats['2xx']}  "
+                f"ssh conns {s.get('ssh_conns')}  cpu {s.get('cpu_s', 0):.0f} s")
             if gun.poll() is not None or not os.path.exists(f"/proc/{worker}"):
                 failures.append("the gunicorn worker died during the run")
                 break
@@ -1056,7 +1340,27 @@ def main(argv=None) -> int:
                         "kuma_pushes": dict(_KumaHandler.hits),
                         "syslog": {"udp": sink.udp_msgs, "tcp": sink.tcp_msgs, "tcp_connections": sink.tcp_conns,
                                    "tcp_open_now": sink.tcp_open}}
+        report["ssh"] = {"port": ssh_port, "results": load.ssh_results}
+        cpu = [(s["t"], s["cpu_s"]) for s in steady if "cpu_s" in s]
+        report["cpu_s_per_min_under_load"] = slope_per_min(cpu)
         first = sampler.samples[0]
+        if ssh_port:
+            report["ssh"].update({
+                "conns_max_load": max((s.get("ssh_conns", 0) for s in load_samples), default=0),
+                "conns_idle_start": idle_start[-1].get("ssh_conns"), "conns_idle_end": idle_end[-1].get("ssh_conns"),
+                "listening_idle_end": idle_end[-1].get("ssh_listen")})
+            if idle_end[-1].get("ssh_conns"):
+                failures.append(f"{idle_end[-1]['ssh_conns']} SSH connection(s) still open in the worker when idle")
+            if idle_end[-1].get("ssh_listen") != 1:
+                failures.append("the SSH readout is not listening at the end of the run")
+            for res in load.ssh_results:
+                c_ = res.get("counts", {})
+                if res.get("mode") == "hold" and c_.get("hold_silent_period"):
+                    failures.append(f"a live viewer got no screen update for a whole period "
+                                    f"({c_['hold_silent_period']} times)")
+                unexpected = {k: v for k, v in c_.items() if k.startswith("error_")}
+                if unexpected:
+                    failures.append(f"SSH {res.get('mode')} errors: {unexpected}; first: {res.get('errors', [])[:3]}")
         report["process"] = {
             "rss_mib": {"first": first["VmRSS"] / 1024, "idle_start": med(idle_start, "VmRSS") / 1024,
                         "idle_end": med(idle_end, "VmRSS") / 1024, "peak": max(s["VmHWM"] for s in sampler.samples) / 1024},
@@ -1130,15 +1434,21 @@ def main(argv=None) -> int:
                         "job_logs_per_min": (jl[-1] - jl[0]) / dur_min if jl else 0}
 
         # Stop the server (graceful, like systemctl stop) and look at its log.
-        os.killpg(gun.pid, signal.SIGTERM)
-        try:
-            gun.wait(timeout=90)
-        except subprocess.TimeoutExpired:
-            os.killpg(gun.pid, signal.SIGKILL)
-            gun.wait()
-            failures.append("gunicorn did not stop within 90 s of SIGTERM")
-        with open(os.path.join(base, "gunicorn.log"), encoding="utf-8", errors="replace") as fh:
-            text = fh.read()
+        if ssh_port and not args.no_restart_check:
+            gun = restart_checks(gun, gun_cmd, env, base, port, ssh_port, report, failures)
+        else:
+            os.killpg(gun.pid, signal.SIGTERM)
+            try:
+                gun.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                os.killpg(gun.pid, signal.SIGKILL)
+                gun.wait()
+                failures.append("gunicorn did not stop within 90 s of SIGTERM")
+        text = ""
+        for name in sorted(os.listdir(base)):
+            if name.startswith("gunicorn") and name.endswith(".log"):
+                with open(os.path.join(base, name), encoding="utf-8", errors="replace") as fh:
+                    text += fh.read()
         rw = [ln for ln in text.splitlines() if "ResourceWarning" in ln]
         tb = text.count("Traceback (most recent call last)")
         report["log"] = {"resource_warnings": len(rw), "resource_warning_lines": rw[:10], "tracebacks": tb,

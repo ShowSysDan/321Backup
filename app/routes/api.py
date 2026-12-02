@@ -115,7 +115,7 @@ def drive_state(drive: Drive, busy: set[int] | None = None, include_nights: bool
 def devices_snapshot(busy: set[int] | None = None) -> list[dict]:
     """drive_manager.current_devices() with the matching Drive (if any) attached, and
     "identifying" (its bay light is blinking right now)."""
-    from app.services import drive_manager, identify
+    from app.services import drive_manager, health, identify
     busy = busy_ids() if busy is None else busy
     blinking = (identify.status() or {}).get("device_key")
     out = []
@@ -123,8 +123,12 @@ def devices_snapshot(busy: set[int] | None = None) -> list[dict]:
         dev = dict(dev)
         dev["identifying"] = dev.get("key") == blinking
         dev["drive"] = None
+        # SMART summary: the registered drive's newest reading, else a manual read of this disk.
+        dev["smart"] = health.device_summary(dev)
         if dev.get("drive_id"):
             drive = db.session.get(Drive, dev["drive_id"])
+            if drive is not None and dev.get("kind") == "drive":
+                dev["smart"] = drive.smart_dict()
             if drive is not None:
                 dev["drive"] = drive_state(drive, busy)
                 if dev["drive"]["busy"]:
@@ -433,6 +437,70 @@ def forget_drive(drive_id: int):
     return jsonify({"ok": True, "deleted": drive_id})
 
 
+# ── Drive health (SMART) ────────────────────────────────────────────────
+
+@api_bp.route("/drives/<int:drive_id>/health", methods=["GET"])
+def drive_health(drive_id: int):
+    """Newest SMART reading (with attributes), history points, forecast."""
+    from app.services import health
+    drive, e = _get_drive(drive_id)
+    if e:
+        return e
+    days = _int_arg("days", health.KEEP_DAILY_DAYS, 1, 3650)
+    return jsonify(health.history(_app(), drive, days=days))
+
+
+@api_bp.route("/drives/<int:drive_id>/health/read", methods=["POST"])
+def drive_health_read(drive_id: int):
+    """Read SMART now (read-only, about a second). Refused while a job runs on the drive."""
+    from app.services import health
+    from app.services.drives import DriveError
+    drive, e = _get_drive(drive_id)
+    if e:
+        return e
+    try:
+        snap = health.read_drive(_app(), drive.id, "manual")
+    except health.HealthError as exc:
+        return err(str(exc), exc.code)
+    except DriveError as exc:
+        return err(f"could not read SMART of {drive.name}: {exc}", 502)
+    d = health.snapshot_dict(snap)
+    return jsonify({"health": d, "summary": drive.smart_dict(),
+                    "message": f"{drive.name}: SMART {d['verdict']} — {d['summary']}"})
+
+
+@api_bp.route("/drives/<int:drive_id>/health/selftest", methods=["POST"])
+def drive_health_selftest(drive_id: int):
+    """Start the SSD's own short self-test (about 2 minutes, changes no data)."""
+    from app.services import health
+    drive, e = _get_drive(drive_id)
+    if e:
+        return e
+    try:
+        msg = health.start_selftest(_app(), drive.id)
+    except health.HealthError as exc:
+        return err(str(exc), exc.code)
+    return jsonify({"ok": True, "message": msg})
+
+
+@api_bp.route("/devices/health/read", methods=["POST"])
+def device_health_read():
+    """Read SMART of any dock disk ({"device_key"}): blank and foreign ones too (not
+    stored unless it is a registered drive)."""
+    from app.services import health
+    from app.services.drives import DriveError
+    key = _body().get("device_key")
+    if not isinstance(key, str) or not key or len(key) > MAX_DEVICE_KEY:
+        return err("device_key is required")
+    try:
+        res = health.read_device(_app(), key)
+    except health.HealthError as exc:
+        return err(str(exc), exc.code)
+    except DriveError as exc:
+        return err(f"could not read SMART: {exc}", 502)
+    return jsonify({"health": res, "message": f"SMART {res.get('verdict')}: {res.get('summary')}"})
+
+
 # ── Identify / "Which drive do I take?" ─────────────────────────────────
 
 MAX_DEVICE_KEY = 512
@@ -630,6 +698,9 @@ def accept_device():
     old_fs, old_serial = drive.fs_uuid, drive.serial
     drive.fs_uuid, drive.serial = dev.fs_uuid, dev.serial or drive.serial
     drive.unsafe_removal_at = None
+    from app.services import health
+    if health._norm_serial(old_serial) != health._norm_serial(drive.serial):
+        health.forget_summary(drive)          # another SSD: its SMART history starts fresh
     db.session.commit()
     event("WARNING", "DRIVE_IDENTITY_ACCEPTED",
           f"{dev.dev_path} accepted as {drive.name} by {request.remote_addr} (filesystem {old_fs} → {dev.fs_uuid}, "

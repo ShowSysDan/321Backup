@@ -224,6 +224,19 @@ window.B321 = (() => {
     return action(btn, 'POST', '/api/identify', { device_key: deviceKey }, `${label || 'The bay'} is blinking`);
   }
 
+  // SMART verdict badge from a {verdict, wear_pct_used, summary} summary (null → nothing).
+  const SMART_BADGE = {
+    ok: ['bg-success', 'SMART OK'], warn: ['bg-warning text-dark', 'SMART WARN'],
+    fail: ['bg-danger', 'SMART FAIL'], unknown: ['bg-secondary', 'SMART not reported'],
+  };
+  function smartBadge(smart, withWear = true) {
+    if (!smart || !smart.verdict) return null;
+    const [cls, label] = SMART_BADGE[smart.verdict] || ['bg-secondary', 'SMART ?'];
+    const wear = withWear && smart.wear_pct_used !== null && smart.wear_pct_used !== undefined
+      ? ` · wear ${smart.wear_pct_used}%` : '';
+    return el('span', { class: `badge ${cls}`, title: smart.summary || '' }, [icon('heart-pulse', 'me-1'), label + wear]);
+  }
+
   function stopIdentify(btn) {
     return action(btn, 'POST', '/api/identify/stop', {}, 'Stopped blinking');
   }
@@ -335,6 +348,6 @@ window.B321 = (() => {
   return {
     toast, api, fmtBytes, fmtDate, fmtAgo, fmtDuration, parseUtc, statusBadge,
     el, icon, clear, setText, localizeTimes, timeEl, action, driveAction, bindDriveButtons,
-    identifyDevice, stopIdentify, renderIdentifyBanner, refreshIdentify, watchIdentify, setHold, poll, copyText, initTooltips,
+    identifyDevice, stopIdentify, smartBadge, renderIdentifyBanner, refreshIdentify, watchIdentify, setHold, poll, copyText, initTooltips,
   };
 })();

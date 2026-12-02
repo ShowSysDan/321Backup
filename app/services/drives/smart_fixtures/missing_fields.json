@@ -1,0 +1,31 @@
+{
+ "json_format_version": [
+  1,
+  0
+ ],
+ "smartctl": {
+  "version": [
+   7,
+   4
+  ],
+  "exit_status": 4,
+  "messages": [
+   {
+    "string": "Read Device Identity failed: scsi error unsupported field in scsi command",
+    "severity": "error"
+   }
+  ]
+ },
+ "device": {
+  "name": "/dev/sdc",
+  "info_name": "/dev/sdc",
+  "type": "scsi",
+  "protocol": "SCSI"
+ },
+ "model_name": "Generic USB SSD",
+ "user_capacity": {
+  "blocks": 976773168,
+  "bytes": 500107862016
+ },
+ "logical_block_size": 512
+}

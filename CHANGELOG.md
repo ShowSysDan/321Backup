@@ -1,5 +1,132 @@
 # Changelog
 
+## 0.3.0 — unreleased (in progress)
+
+### Drive health (SMART)
+- 321Backup now reads each SSD's own health record (SMART) through the dock: when a
+  registered drive is inserted or initialized, after every sync, every day at 06:15
+  (`SMART_DAILY_TIME`), and on demand (**Read SMART now** on the drive page, **Read
+  SMART** on any dock card, blank and foreign SSDs too). Reading is read-only and takes
+  about a second. It never happens while a job is running on that drive or it is
+  mounted: SATA handles it, but the dock's USB bridge could stumble and break the copy,
+  and a reading right after the copy is taken anyway.
+- The drive page has a **Health (SMART)** card: the verdict and its reasons, power-on
+  time, power cycles, life used, data written against the rated endurance, temperature
+  (and highest), reallocated / pending / uncorrectable sectors, link (CRC) errors,
+  unexpected power losses, the last self-test, a **life forecast** ("About 40 years left
+  at the current rate"), history charts (inline SVG) and the full attribute table.
+  Dashboard bay cards and the Drives list show `SMART OK` / `WARN` / `FAIL` with the
+  wear. Values a drive does not report show as *not reported*.
+- Warnings and errors (events to syslog and the feed, the page banner, Uptime Kuma):
+  overall FAILED, a failing attribute or self-test, pending sectors, rising
+  uncorrectable errors and ≥ 95 % wear are errors (Kuma DOWN; a drive whose own check
+  says FAILED is no longer offered by *Which drive do I take?*). Rising reallocated
+  sectors / reserve blocks / program and erase failures / bad blocks, rising CRC errors
+  ("check the dock bay or connector"), a temperature above 60 °C and ≥ 80 % wear are
+  warnings. A rise of the unexpected-power-loss count is reported as an event ("pulled
+  while powered?"): a WARNING that counts against the verdict when it matches a drive
+  removed too early, otherwise INFO.
+- **Run short self-test**: the SSD tests itself for about 2 minutes; non-destructive.
+- New helper verbs `smart <disk>` (`smartctl -x -j -d sat`, once more without `-d` when
+  that fails; 60 s limit; output cut at 4 MiB) and `smart-test <disk> short`. Same disk
+  rules as `identify` (USB disk on the pinned dock, never a system disk); they wait at
+  most 3 s for the helper lock and release it before `smartctl` runs.
+- New settings (Settings → Drive health): `SMART_ENABLED` (on), `SMART_DAILY_TIME`
+  (06:15), `SMART_TEMP_WARN_C` (60), `SMART_WEAR_WARN_PCT` (80), `SMART_RATED_TBW`
+  (0 = by model: Samsung 870 EVO 500GB = 300 TB).
+- New API: `GET /api/drives/<id>/health`, `POST /api/drives/<id>/health/read`,
+  `POST /api/drives/<id>/health/selftest`, `POST /api/devices/health/read`;
+  `/api/devices` and `/api/status` carry a `smart` summary per device; drives carry
+  `smart`.
+- New table `drive_health` (one row per reading: key numbers plus the trimmed report,
+  compressed, about 1 KB) and `drives.smart_*` columns, added automatically on start-up.
+  Every reading is kept for 30 days, then one per drive per day for 2 years, then one
+  per month (trimmed with the event feed at 04:10).
+- New events `SMART_READ`, `SMART_FAILED`, `SMART_ATTR_FAILING`, `SMART_SELFTEST_FAILED`,
+  `SMART_PENDING`, `SMART_UNCORRECTABLE_RISING`, `SMART_WORN_OUT`, `SMART_SPARE_LOW`,
+  `SMART_MEDIA_RISING`, `SMART_REALLOCATED`, `SMART_UNCORRECTABLE`, `SMART_PENDING_ONE`, `SMART_CRC_RISING`,
+  `SMART_POWER_LOSS`, `SMART_HOT`, `SMART_WEAR`, `SMART_OK`, `SMART_SELFTEST`,
+  `SMART_READ_FAILED`.
+- `install.sh` requires `smartctl` (`apt install smartmontools`) and `timeout`. The docs
+  say Debian/Ubuntu: headset runs Debian 13.
+- Development: `DRIVE_BACKEND=sim` drives report the real 870 EVO data by default; a
+  `smart` file picks another fixture (`app/services/drives/smart_fixtures/`), a
+  `smart.json` file any `smartctl -x -j` output, a `smart_error` file a read failure.
+
+### Status readout over SSH
+- New read-only status board for any terminal: `ssh -p 5322 status@headset` (any user
+  name, no password, like the web page). Landscape layout for 120×34 and larger: a top
+  bar with HEALTH (OK / WARN / DOWN, the same as the dashboard and Uptime Kuma), the next
+  copy and verify, a refresh hold and the clock; the dock as four bay boxes (2×2) with
+  **SAFE TO REMOVE** / **DO NOT REMOVE**, what each drive is doing (progress bar while
+  copying), newest night and number of nights, free space, SMART summary, the last error,
+  the Identify blink and **TAKE THIS ONE** on the drive *Which drive do I take?* picks;
+  alerts and the event log (newest first) on the right; keys and the off-site drives at
+  the bottom. Smaller windows get a one-column list; it redraws on resize.
+- Keys: `q` quit, `p` pause the log (the bays and alerts stay live; it resumes by itself
+  after a minute), `w` wrap long log lines. 16 colors only (PuTTY, Windows
+  Terminal, macOS Terminal); plain ASCII boxes for dumb/vt100 terminals, a non-UTF-8
+  locale, the user name `ascii`, or the new setting *Plain ASCII boxes*.
+- Read-only by design: no commands (a command or `ssh -T` prints one plain-text snapshot
+  and exits), no sftp/scp, no port, agent or X11 forwarding. Data is cleaned of control
+  characters before it is drawn. At most 8 viewers; keepalives drop dead clients, no idle
+  timeout.
+- Runs in one thread with its own event loop inside the app (asyncssh); one snapshot per
+  refresh for all viewers, only changed lines are sent. If the port is taken, an ERROR
+  (`TERMINAL_LISTEN_FAILED`) is logged and 321Backup runs on.
+- New settings: `TERMINAL_SSH_PORT` (5322, 0 = off), `TERMINAL_BIND` (0.0.0.0),
+  `TERMINAL_MAX_SESSIONS` (8) in `.env`; `TERMINAL_REFRESH_SECONDS` (2) and
+  `TERMINAL_ASCII` (off) on the Settings page (new group *Status readout*). Host key
+  created once at `data/ssh_host_key` (`TERMINAL_HOST_KEY`).
+- New events `TERMINAL_CONNECT` / `TERMINAL_DISCONNECT` (INFO, client address; in the
+  feed at most once a minute per client), `TERMINAL_LISTEN_FAILED`, `TERMINAL_STOPPED`,
+  `TERMINAL_REFRESH_FAILED` (ERROR), `TERMINAL_LISTENING` (INFO) and
+  `TERMINAL_RESTARTED` (WARNING).
+- New dependency `asyncssh>=2.14,<3` (installed by `install.sh`). `install.sh` prints the
+  ssh command at the end. Limit port 5322 like 5321 if headset is reachable from
+  untrusted networks.
+
+### Review fixes (before release)
+- Readout: a client that advertised a huge SSH window and stopped reading could grow the
+  service's memory without limit (unsent output in the socket buffer was not counted);
+  it is now dropped at 1 MiB. Window changes are coalesced and count as input; the
+  viewer limit is counted when a session is opened (concurrent opens could get past it);
+  at most 2 sessions per connection and 4 connections per address; idle connections
+  without a session are closed after a minute; login timeout 10 s; only
+  `LANG`/`LC_ALL`/`LC_CTYPE` are accepted from the client; asyncssh's per-connection
+  INFO logging is off and client warnings are rate-limited; the terminal type is shown
+  only if it looks like one.
+- Readout: `p` pauses only the log; the bays (SAFE TO REMOVE / DO NOT REMOVE) stay live
+  and the log resumes by itself after a minute (space no longer pauses). The key bar
+  shows `Wrap: off` / `Wrap: on`. Bay numbers come from the hub port / LUN in the bay's
+  USB name, or the remembered bay names, so a bay keeps its number. Erased drives'
+  records are not listed as off-site.
+- Readout reliability: a render error closes only that viewer; the refresh task is
+  restarted if it ends (`TERMINAL_REFRESH_FAILED`); a stopped thread is logged
+  (`TERMINAL_STOPPED`), shown in a yellow banner and restarted by the watchdog
+  (`TERMINAL_RESTARTED`); a taken port (gunicorn reload) is tried again for 2 minutes
+  (`TERMINAL_LISTENING`); shutdown no longer waits 5 s per lingering connection.
+- SMART: wear is read from the attribute by name (on Kingston/Phison and SanDisk/WD
+  drives attribute 233 counts written GiB, not wear). Readings remember the SSD's serial,
+  so a drive pointed at another SSD starts a fresh history. A helper busy with another
+  drive exits 75 and the reading is retried (no failure). Automatic readings also wait
+  while another drive in the dock has a job; a mount waits for a reading in progress;
+  the helper refuses `smart`/`smart-test` on a mounted disk and checks the disk again
+  after starting a self-test; the app waits longer than the helper's own limits and
+  stops it with SIGTERM on a timeout. One pending sector seen once is a warning (MX500
+  quirk), an error when it stays. The forecast does not extrapolate a single 1 % wear
+  step. Problems name the reading they compare with ("since 2026-11-25"). The
+  temperature warning clears 3 °C below the limit. Values beyond 64 bits are "not
+  reported" instead of failing the reading. With `SMART_ENABLED` off, no stale verdicts
+  are shown. The first reading after initialize was skipped (the dock check had not
+  listed the new drive yet); it is now tried again 20 s later, and an insert or after-sync
+  reading of a busy drive (a scrub after the sync) every 30 minutes like the daily one.
+- systemd unit: `MemoryHigh=1G`, `MemoryMax=1536M`.
+- `APP_START` is stored in the event feed again (it reached only syslog).
+
+Upgrade with `git pull && sudo apt install smartmontools && sudo ./install.sh` (it
+installs the new helper and the unit; the sudoers rule is unchanged).
+
 ## 0.2.3 — 2026-12-02
 
 ### Find a drive in the dock: Identify and "Which drive do I take?"

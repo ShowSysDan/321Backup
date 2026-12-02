@@ -32,8 +32,10 @@ helper enforces the disk rules itself (§5.6, §8).
 | Weekly verify restore | Default Sunday **23:00**. Picks the newest night on any present drive, must be ≤ `VERIFY_MAX_AGE_HOURS` (24) old. Restores each db into local PG as `<db>_321verify` (side by side; the live test copy is untouched), compares against the live test copy (`<db>`): exact per-table row counts, table/schema/object counts, db size within tolerance; flags tables present in the dump's TOC but missing/empty after restore. Then drops the `_321verify` dbs (setting to keep). Setting `VERIFY_MODE=replace` instead restores over the test copy (the 02:00 job replaces it anyway). |
 | Recovery restore | UI action. Source: a night on headset or a present drive. Target: local PG only, either **suffix** (`<db>_r<YYYYMMDD>`, or `_2`, `_3`… when that exists; never drops anything) or **replace** (typed confirmation; the live db is renamed aside and dropped only after `pg_restore` succeeded, put back on any failure). An invalid headset night or an unverifiable drive copy needs a second typed confirmation. Optional globals. Optional **hold flag** that pauses the 02:00 refresh (requires the one-line script patch in docs/SCRIPT_PATCH.md). The app never touches the production cluster; pushing back to production is a documented manual step. |
 | Syslog | Settings in UI: enabled, protocol (udp/tcp), facility, tag (`321backup`), format (rfc3164/rfc5424); host and port in `.env`. Test button. Every job log line goes to syslog, through a bounded queue and one sender thread (a dead server never blocks a caller). |
+| Drive health | SMART read through the dock (`smartctl -x -j -d sat`, helper verb `smart`, read-only) on insert, after each sync, daily at `SMART_DAILY_TIME` and on demand; never while a job runs on the drive or it is mounted, and automatic reads also wait while any other drive in the dock has a job (the USB bridge, not SATA, is the risk; the bays may share one). Snapshots in `drive_health`, verdict ok/warn/fail on the Drive row; errors → banner + Kuma DOWN, overall FAILED → excluded from take-suggestion. Linear forecast of wear % and bytes written against rated TBW (§5.14). |
 | Uptime Kuma | Push URL setting. Each job end pushes `status=up|down&msg=..`. A heartbeat every `KUMA_HEARTBEAT_MINUTES` pushes overall health (down if last daily sync failed, a source night is missing/invalid, last verify failed, or no drive got a fresh night within `KUMA_STALE_HOURS`). |
 | Privileges | The service runs as the user who ran `sudo ./install.sh` (or `--user NAME`), from its git checkout. Probe/mount/umount/fsck/mkfs/chown via **`/usr/local/sbin/321backup-helper`** run with sudo (sudoers allows only that binary), strict argument validation, USB disks on the pinned dock only (`/etc/321backup/helper.conf`). Local PG access as the role named after that user (superuser) over the Unix socket (peer auth). |
+| Status readout | Read-only full-screen status board over SSH (0.3.0, §5.15): an embedded asyncssh server on `TERMINAL_SSH_PORT` (5322) in ONE daemon thread with its own event loop, no authentication (like the web UI), only interactive shells with a PTY get the live view; exec/no-PTY → one plain-text snapshot; sftp/scp/forwarding refused. One shared snapshot per refresh, built in an executor with an app context; per-session line diffs. |
 | Dev/test | `DRIVE_BACKEND=sim`: drives are directories under `SIM_DRIVE_ROOT/<name>/` (each with `size_bytes` file for simulated capacity). Everything else runs unchanged. |
 
 ---
@@ -49,13 +51,14 @@ helper enforces the disk rules itself (§5.6, §8).
 ├── install.sh                  # creates user, dirs, sudoers, helper, systemd unit
 ├── deploy/
 │   ├── 321backup.service
-│   ├── 321backup-helper        # privileged helper (bash or python, root-owned 0755)
+│   ├── 321backup-helper        # privileged helper (bash, root-owned 0755): probe, mount, umount,
+│   │                           # fsck, init, identify, smart, smart-test
 │   └── sudoers.321backup
 ├── docs/DESIGN.md, docs/SCRIPT_PATCH.md, docs/OPERATIONS.md
 ├── tests/                      # pytest; sim drives; real PG16 where available
 └── app/
     ├── __init__.py             # create_app: db, settings, syslog, routes, scheduler, job runner
-    ├── __version__.py          # "0.1.0"
+    ├── __version__.py          # "0.3.0"
     ├── models.py
     ├── routes/
     │   ├── _helpers.py         # err(), json helpers
@@ -76,11 +79,16 @@ helper enforces the disk rules itself (§5.6, §8).
     │   │   ├── __init__.py     # get_backend(app) → DriveBackend
     │   │   ├── base.py         # DriveBackend ABC + DeviceInfo dataclass
     │   │   ├── linux.py        # lsblk + sudo helper
-    │   │   └── sim.py          # directory-backed
+    │   │   ├── sim.py          # directory-backed
+    │   │   └── smart_fixtures/ # smartctl -x -j fixtures (sim backend + tests)
     │   ├── drive_manager.py    # poll(), insert detection, mount context manager, initialize
     │   ├── sync.py             # plan + execute copy/prune/verify for one drive
     │   ├── scrub.py            # re-verify nights on a drive
     │   ├── restore.py          # restore night → local PG (verify / suffix / replace), compare
+    │   ├── identify.py, take.py  # bay blink, "Which drive do I take?"
+    │   ├── health.py           # SMART: parse, analyse, store, forecast, schedule
+    │   ├── terminal.py         # SSH status readout: asyncssh server thread, sessions, events
+    │   ├── terminal_view.py    # its snapshot builder + pure render(snapshot, cols, rows, ...)
     │   └── scheduler.py        # APScheduler jobs
     ├── templates/              # base, index (dashboard), drives, drive_detail, nights,
     │                           # night_detail (explorer), jobs, job_detail, restore,
@@ -102,7 +110,8 @@ on /settings, and refused by `PUT /api/settings` (400, WARNING event
 `DRIVE_EXCLUDE`, `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (these two from
 `/etc/321backup/helper.conf` when it sets them), `LOCAL_PG_HOST`, `LOCAL_PG_PORT`,
 `LOCAL_PG_USER`, `HOLD_FLAG_PATH`, `SYSLOG_HOST`, `SYSLOG_PORT`, `KUMA_PUSH_URL`,
-`FULL_READ_VERIFY` (alert while off). Path, URL and list values containing `#` (an inline
+`FULL_READ_VERIFY` (alert while off), `TERMINAL_SSH_PORT`, `TERMINAL_BIND`,
+`TERMINAL_MAX_SESSIONS`. Path, URL and list values containing `#` (an inline
 comment systemd kept) or spaces are refused, the default is used and listed in
 `INVALID_ENV_SETTINGS` (banner). A
 value for one of them still in the DB is ignored (WARNING `SETTINGS_MOVED_TO_ENV`,
@@ -129,6 +138,10 @@ is logged with the client address.
 **Schedule** — `DAILY_SYNC_TIME`=`03:30`; `SYNC_ON_INSERT` bool true; `JOB_STUCK_HOURS`=6;
 `SCRUB_INTERVAL_DAYS`=30.
 
+**Drive health** — `SMART_ENABLED` bool true; `SMART_DAILY_TIME`=`06:15`; `SMART_TEMP_WARN_C`=60
+(30–90); `SMART_WEAR_WARN_PCT`=80 (1–99; ≥ 95 % is always an error); `SMART_RATED_TBW`=0 (TB; 0 =
+`health.RATED_TBW_TB` by model). Not locked: nothing in them can run a program or touch a disk.
+
 **Verify Restore** — `VERIFY_ENABLED` bool true; `VERIFY_DAY` choice mon..sun default `sun`;
 `VERIFY_TIME`=`23:00`; `VERIFY_MAX_AGE_HOURS`=24; `VERIFY_MODE` choice sidebyside|replace;
 `VERIFY_KEEP_DBS` bool false; `VERIFY_SIZE_TOLERANCE_PCT`=10; `RESTORE_JOBS`=2;
@@ -141,6 +154,11 @@ is logged with the client address.
 
 **Uptime Kuma** — `KUMA_PUSH_URL` string sensitive (e.g. `http://kuma:3001/api/push/abc123`);
 `KUMA_HEARTBEAT_MINUTES`=5; `KUMA_STALE_HOURS`=30.
+
+**Status readout** — `TERMINAL_SSH_PORT` int 5322 (0..65535, 0 = off) [.env]; `TERMINAL_BIND`
+IP address `0.0.0.0` [.env] (development without it: 127.0.0.1); `TERMINAL_MAX_SESSIONS`=8 (1..64)
+[.env]; `TERMINAL_REFRESH_SECONDS`=2 (1..60); `TERMINAL_ASCII` bool false. Process setting
+`TERMINAL_HOST_KEY` (config.py, default `data/ssh_host_key`).
 
 Validation in settings_api: int types parse; `*_TIME` match HH:MM; choice in choices;
 `KUMA_PUSH_URL` empty or http(s) URL; `RESERVE_PERCENT` 0..50; paths absolute.
@@ -168,7 +186,17 @@ Drive(id PK, uuid str36 unique   # from /.321backup/drive.json, generated at ini
       repair_nights text(json),  # {night: "write"|"delete"} a job was touching (old form: list = write);
                                  # the repair job re-verifies written ones and finishes deleting the others
       fsck_problem text, last_fsck_at,            # e2fsck -p left errors: drive not used until fixed
-      inserted_at)               # last absent→present transition (poll) or initialize; take.py rotates by it
+      inserted_at,               # last absent→present transition (poll) or initialize; take.py rotates by it
+      smart_checked_at, smart_verdict str8 (ok|warn|fail|unknown), smart_passed bool,
+      smart_wear_pct int, smart_temp_c int, smart_summary text,   # newest SMART reading (5.14)
+      smart_error text, smart_error_at, smart_selftest_at)
+
+DriveHealth(id PK, drive_id FK cascade, serial str128 (normalized; the SSD that answered), taken_at, trigger str16 (insert|after_sync|daily|manual),
+            verdict str8, passed bool, power_on_hours, power_cycles, wear_pct_used, tbw_bytes (host bytes
+            written), temp_c, temp_max_c, reallocated, pending, uncorrectable, crc_errors, unsafe_shutdowns,
+            program_fail, erase_fail, runtime_bad_block, used_reserved,   # NULL = not reported
+            problems text(json analyze()), raw blob (zlib trimmed smartctl JSON, ~1 KB; NULL after 30 days
+            except each drive's newest))   # index (drive_id, taken_at); thinned by health.trim_snapshots()
 
 AppState(key PK, value, updated_at)   # install_id (fallback), last_daily_sync_at
 
@@ -475,7 +503,8 @@ response body (only Kuma's JSON `msg`).
 ### 5.12 `scheduler.py`
 APScheduler BackgroundScheduler jobs: `drive_poll` (interval DRIVE_POLL_SECONDS), `daily_sync`
 (cron DAILY_SYNC_TIME → source check then a sync job per present 321 drive), `weekly_verify`
-(cron VERIFY_DAY VERIFY_TIME), `kuma_heartbeat` (interval), `events_trim` (daily).
+(cron VERIFY_DAY VERIFY_TIME), `kuma_heartbeat` (interval), `events_trim` (daily, also
+`health.trim_snapshots()`), `smart_daily` (cron SMART_DAILY_TIME while SMART_ENABLED → `health.daily()`).
 `reschedule(app, key)` called by settings_service on change. Must run in exactly one process
 (gunicorn --workers 1). Local time for cron = host local time. `daily_sync` records its run
 (AppState `last_daily_sync_at`), reports a failed/missing 02:00 refresh (REFRESH_PROBLEM), skips
@@ -542,6 +571,151 @@ a "leaves nothing to copy tonight" warning is added. Returns
 `{drive: {id, name, bay, device_key, dev_path, newest_night, inserted_at, up_to_date} | null,
 source_newest, present, reason, warnings[], others[{drive_id, name, bay, ok, newest_night, reason}]}`.
 
+### 5.14 `health.py` (0.3.0)
+
+Helper: `smart <disk>` — `check_smart_disk` (valid_disk, block device, TYPE disk,
+`refuse_if_protected`, `check_dock_disk`, refused while a filesystem of the disk is mounted;
+blank/foreign disks allowed) under the helper lock (`flock -w 3`; busy → exit 75, which the
+Linux backend raises as `DriveBusyError`), lock released, then `timeout 60 smartctl -x -j -d sat <disk>`; when that
+cannot open the disk (exit bits 0–1) or prints no SMART data, once more without `-d`. Output
+cut at 4 MiB; the disk identity (dev number, diskseq, serial) must be unchanged afterwards.
+`smart-test <disk> short` — same checks, `smartctl -t short -d sat` (fallback without `-d`);
+only `short`; the disk identity is checked again afterwards. The app's limit
+(`linux.SMART_TIMEOUT` 150 s) is longer than the helper's worst case (3 + 2 × 65 s); on a
+timeout `_run` sends SIGTERM (sudo relays it to the helper), SIGKILL 5 s later. Backends: `smart_report(dev) -> dict`, `smart_selftest(dev, "short") -> str`
+(base raises DriveError; sim returns `smart.json`, the fixture named in `smart`, or
+`samsung_870evo_healthy`, with the device's serial; `smart_error` fails it).
+
+`parse(report) -> dict`: smartctl 7.4 JSON → flat values, None = not reported. Sources in
+order: `smart_status.passed`; hours `power_on_time` > devstat page 1 > attr 9; cycles
+`power_cycle_count` > devstat > attr 12; wear devstat page 7 *Percentage Used Endurance
+Indicator* > 100 − VALUE of the first attribute (177, 231, 233, 202, 169, 173, then any id) whose
+NAME is a known wear indicator (`WEAR_NAMES`: Wear_Leveling_Count, SSD_Life_Left,
+Percent_Lifetime_Remain, Media_Wearout_Indicator, Remaining_Lifetime_Perc, …; 233 is
+Flash_Writes_GiB on Phison and NAND_GB_Written_TLC on WD/SanDisk) (NVMe `percentage_used`); bytes
+written devstat *Logical Sectors Written* × logical block size > attr 241/246 by name (LBAs/
+Sectors × block, GiB, MiB, 32MiB; NVMe data units × 512000); temperature `temperature.current`
+> devstat > attr 190/194 (first number of the raw string), highest from `lifetime_max`, devstat
+*Highest Temperature*, 194 "Min/Max", or Samsung 190 (100 − WORST); reallocated 5; pending 197;
+uncorrectable 187 > 198 (NVMe media_errors); program fail 181 > 171; erase fail 182 > 172;
+runtime bad block 183; used reserve 179; CRC 199; unsafe shutdowns 174 > 192 > 235 (NVMe
+unsafe_shutdowns); self-test status / log; error-log count. Integers beyond ±(2^63 − 1) are
+None (SQLite INTEGER).
+
+`analyze(s, ref, temp_warn_c, wear_warn_pct, wear_error_pct=95, early_removal, prev, since)` → problems
+`{level error|warning|info, code, message, delta}`. `record()` uses as `ref` the newest snapshot
+≥ RECENT_DAYS (7) older (else the oldest) for the stored verdict, and the previous snapshot
+for events (a delta problem, or a state problem whose code — or the rise it replaces — the
+previous snapshot did not have). `SMART_POWER_LOSS` is "info" (event INFO, no verdict)
+unless `Drive.unsafe_removal_at` is set (then warning). Pending: 1 sector not in `prev` →
+warning `SMART_PENDING_ONE` (MX500 quirk), more, or still there → error `SMART_PENDING`.
+Temperature: hot above `temp_warn_c`, and stays hot while `prev` was hot and it is above
+`temp_warn_c − 3`. Rise messages name `since` ("since <date of ref>"). Every query of
+readings goes through `_readings(drive)`: `drive_health.serial` (normalized, set on record)
+equal to the drive's current serial, or NULL; `accept_device` clears the `smart_*` summary
+when the serial changes (`forget_summary`). Verdict: any error → fail, any warning → warn, else ok
+(unknown when nothing usable was reported). A drive whose JSON serial differs from
+`Drive.serial` is not stored (`smart_error`).
+
+Scheduling: `request(app, drive_id, trigger)` → `scheduler.schedule_once(now, auto_read)` (or
+`_pending` when no scheduler runs; `run_pending()` in tests). Callers: `drive_manager._poll`
+(inserted, non-ambiguous drives), `run_initialize`, `jobs._finish` (kind sync), `daily()`.
+`auto_read` skips a drive that is gone/ambiguous; `read_drive` refuses (HealthError 409) a drive
+with a running job or mounted (checked again after claiming the device, so a mount reserved
+in between wins; `drive_manager._mount_new` in turn waits up to 160 s while
+`health.drive_being_read(drive_id)`); automatic reads also refuse while a job runs on another
+drive (`dock_busy_reason`, `HealthError(retry=True)`), and a helper busy exit becomes
+`HealthError(429, retry=True)`: retried every 15 min up to 24 times, without `_note_failure`
+or an event; a drive not yet in the dock check (just initialized) is retried after 20 s.
+Automatic reads of a busy drive (409) retry every 30 min up to 6 times. One read per device
+at a time, manual reads ≥ 5 s apart (429). `read_device(app, key)` reads any non-outside_dock
+dock disk on demand; unregistered disks are only cached in memory (1 h) for `/api/devices`.
+`start_selftest` refuses while a job is queued/running, records `smart_selftest_at`, schedules a
+read 3 min later.
+
+`forecast(history, rated_bytes, now)`: least squares over (days, wear %) and (days, bytes);
+needs ≥ 2 points spanning ≥ 7 days; years left = min of (100 − wear now)/slope and
+(rated − written now)/slope; the wear line counts only after a rise of ≥ 2 % or over ≥ 90
+days (a single integer step is "rough": used, marked "Roughly … a first estimate", only when
+there is no TBW estimate); text "about N years left", "more than 50 years", "not enough
+history yet". Rated TBW: `SMART_RATED_TBW` > `RATED_TBW_TB[model]`.
+
+Retention (`trim_snapshots`, daily 04:10): all for 30 days, one per (drive, day) to 730 days,
+one per (drive, month) after; `raw` cleared after 30 days except each drive's newest.
+
+`alerts.collect`: `smart_verdict` fail → danger (`down`), warn → warning (not down), only while
+SMART_ENABLED; with it off, `Drive.smart_dict()` (used for every badge and the readout) has
+no verdict. `take._check`: `smart_passed is False` → not offered; a chosen drive with verdict
+fail gets a warning.
+
+### 5.15 `terminal.py` and `terminal_view.py` (0.3.0)
+
+`terminal.start(app)` (from `create_app` when `START_BACKGROUND`, after the watchdog) creates a
+`StatusServer` unless `TERMINAL_SSH_PORT` is 0, and registers `stop()` with atexit. The server
+runs `asyncssh.listen()` in one daemon thread (`321b-ssh-status`) with its own event loop;
+`start()` waits until it listens or failed. Failure (port taken, asyncssh missing, unreadable
+host key) → ERROR log + event `TERMINAL_LISTEN_FAILED`, the app runs on; EADDRINUSE (a gunicorn
+reload) is retried in the thread with a growing pause for `LISTEN_RETRY_SECONDS` (120)
+(`TERMINAL_LISTENING` on success). Any BaseException leaving the loop → `TERMINAL_STOPPED`
+(ERROR). `terminal.problem()` (alerts: a warning, not down) is set while the readout should
+run but does not; `terminal.check(app)` (watchdog pass) restarts it at most every
+`RESTART_SECONDS` (300) → `TERMINAL_RESTARTED`. `stop()` closes sessions (goodbye line),
+closes the acceptor and every connection and waits for all of them together (≤ 3 s, then
+abort), cancels tasks, closes the loop and the executor. asyncssh's logger is set to WARNING.
+
+Host key: `TERMINAL_HOST_KEY`; created once (ed25519, `O_EXCL`, 0600, dir 0700), reused; an
+existing key readable by others is set to 0600.
+
+SSH policy: `begin_auth` → False (no auth, any user); `session_requested` → refused beyond 2
+sessions on the connection; else a `StatusSession`, added to `sessions` right there (so
+concurrent opens are counted), or a `BusySession` (one line, exit 1) when
+`TERMINAL_MAX_SESSIONS` are open; connections beyond 2 × max + 4, or beyond 4 from one
+address, are closed; a connection with no open session for 60 s (after login, or after its
+last session closed) is closed. `accept_env` = LANG, LC_ALL, LC_CTYPE. Refused:
+`subsystem_requested` (sftp), `connection_requested` (-L/-D), `server_requested` (-R), unix
+forwarding; `allow_scp=False`, `agent_forwarding=False`, `x11_forwarding=False`,
+`line_editor=False`. Keepalive 30 s × 3 (no idle timeout), login timeout 10 s. A session
+without a PTY, or with a command, gets `plain_text(snapshot)` and exits 0 (the command is
+never run). Input: only q/Q/Ctrl-C/Ctrl-D (quit), p (pause: freeze the log's events only; bays and alerts
+stay live; ends after `PAUSE_SECONDS` 60), w (wrap log lines); more than 4 KiB in one second,
+or over 1 KiB/s for 2 s → disconnect (window-change, signal and break requests count 8 bytes
+each). Window changes are coalesced (one full redraw per 0.1 s). The client's terminal type
+appears in `TERMINAL_CONNECT` only if it matches `^[A-Za-z0-9._+-]{1,32}$`.
+Output: alternate screen, cursor hidden, autowrap off (so the last column of the last row
+never scrolls); restored on exit. A client with over 1 MiB unsent — channel buffer plus the
+connection's transport (socket) buffer — is dropped (`conn.abort()`), checked before every
+render and write. The refresh loop updates each session in its own try/except (a failure
+closes that session only); a done-callback restarts the refresh task if it ends
+(`TERMINAL_REFRESH_FAILED`).
+
+Snapshot: one task refreshes every `TERMINAL_REFRESH_SECONDS` while sessions exist, running
+`terminal_view.build_snapshot(app)` in a one-thread executor inside an app context
+(`db.session.remove()` after). `build_snapshot` uses `api.build_status()` (health, alerts,
+devices with drive state and SMART, current/queued jobs, next runs, hold, identify),
+`take.suggest`, the newest 150 events and the not-present drives; each part fails into
+`errors`. HEALTH: `kuma.health` not ok → down; else any alert → warn; else ok. Bay positions:
+`bay_numbers(names)` when all known names are ports 1–4 of one hub (`usb 2-1.N`) or LUNs 0–3 of
+one bridge (`… lun N`); else the sorted (natural order) names of the bays seen in the dock
+(remembered in `app_state` `dock_bay_names`, at most 8) plus those registered drives were
+last seen in; when that is more than 4 names, only the bays in use; devices beyond 4 are
+"extra". Off-site: drives not present whose `fs_uuid` is set (an erased drive's kept record
+is not listed). Copy night: the newest `copying <night>` job log line of the running sync.
+
+Events: `TERMINAL_CONNECT` / `TERMINAL_DISCONNECT` INFO with `client=<address>`, always to
+syslog, persisted at most once a minute per (client, code).
+
+`render(snapshot, cols, rows, unicode=True, wrap=False, paused=False, color=True) -> list[str]`:
+pure; exactly `rows` lines of exactly `cols` visible cells (size capped at 300×120). Layouts:
+full (≥ 110×30): header bar, 2×2 bay boxes in the left 60 %, alerts box + log box right,
+key bar; compact (≥ 40×10): one line (+ detail line, + error line) per bay, alerts, log; tiny:
+"make the window bigger". A `_Canvas` of (char, sgr) cells guarantees the width (`put()`
+cleans every string itself); SGR only from
+`ALLOWED_SGR` (0, 1, 5, 7, 30–37, 40–47, 90–97, 100–107 and their resets). Every data string
+goes through `clean()` (drops C0/C1/DEL, Cf/Cs/Co/Cn/Mn/Me, maps wide chars to `?`, and with
+ASCII transliterates). ASCII mode (`+ - |`, `#` bars): term dumb/vt52/vt100/vt102/vt220,
+LANG/LC_* without UTF-8, user name `ascii`, or `TERMINAL_ASCII`. Sessions keep the last frame
+and send only changed lines (`CSI row;1H` + line); full redraw on connect and resize.
+
 ## 6. HTTP surface
 
 Pages: `/` dashboard · `/drives` · `/drives/<id>` · `/nights` (coverage matrix night × drive) ·
@@ -572,6 +746,13 @@ GET  /api/identify                    {identify: status|null, last_error}
 POST /api/identify                    {device_key | drive_id, seconds?} blink that bay (read-only); 409 busy
 POST /api/identify/stop               stop the blink
 GET  /api/take-suggestion             "Which drive do I take?" (see 5.13)
+GET  /api/drives/<id>/health?days=    {summary, latest (+attributes, selftest), history[{t, wear, written, temp,
+                                      hours, verdict}] (≤ 400 points), count, forecast, thresholds, reading, present}
+POST /api/drives/<id>/health/read     read SMART now (sync, ~1 s) → {health, summary, message}; 409 not in the
+                                      dock / job running / mounted, 429 busy or < 5 s, 502 read failed
+POST /api/drives/<id>/health/selftest start the short self-test; 409 while a job is queued/running
+POST /api/devices/health/read         {device_key} any dock disk (not stored unless registered); /api/devices and
+                                      /api/status carry "smart" per device
                                       429 while a start is in progress / < 2 s after the last one
                                       /api/status has "identify" and "identify_error"; /api/devices has "identify" and a
                                       per-device "identifying" flag

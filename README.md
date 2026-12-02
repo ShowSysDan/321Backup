@@ -32,6 +32,8 @@ the dashboard shows as **safe to remove** and take it home. No eject step is nee
   older one.
 * Checks every copy several times (see [Verification levels](#verification-levels)),
   and re-reads every drive every 30 days to catch SSDs that go bad on the shelf.
+* Watches each SSD's own health report (SMART): warns when an SSD starts to wear out or
+  fail, and estimates how many years it has left.
 * Reports each step to syslog and the overall health to Uptime Kuma.
 * Restores any night, from headset or from an SSD, into headset's **local** PostgreSQL.
   It never connects to the production server.
@@ -51,6 +53,8 @@ working while the test cluster is broken or being rebuilt.
 * [Preparing SSDs](#preparing-ssds)
 * [Daily operation](#daily-operation)
 * [Finding a drive: Identify and Which drive do I take?](#finding-a-drive-identify-and-which-drive-do-i-take)
+* [Drive health (SMART)](#drive-health-smart)
+* [Status readout over SSH](#status-readout-over-ssh)
 * [Patch the 02:00 refresh script](#patch-the-0200-refresh-script)
 * [Weekly verify restore](#weekly-verify-restore)
 * [Recovery restore](#recovery-restore)
@@ -69,19 +73,20 @@ working while the test cluster is broken or being rebuilt.
 
 ## Requirements
 
-* Ubuntu on headset, with `sudo` rights for your account.
+* Debian/Ubuntu on headset (headset runs Debian 13 "trixie", kernel 6.12, Python 3.13),
+  with `sudo` rights for your account.
 * Python 3.10 or newer with `python3-venv`.
 * `util-linux`, `e2fsprogs` (`mkfs.ext4`, `e2fsck`, `debugfs`), `gdisk` (or `parted`),
-  `udev`. `acl` (`setfacl`) is recommended: `install.sh` uses it to give you read access
+  `udev`, `smartmontools` 7.x (`smartctl`, for [drive health](#drive-health-smart)). `acl` (`setfacl`) is recommended: `install.sh` uses it to give you read access
   to the dumps.
 * PostgreSQL 17 with the local test cluster (client programs in
   `/usr/lib/postgresql/17/bin`), and peer authentication for local socket connections
-  (`local all all peer` in `pg_hba.conf`, the Ubuntu default).
+  (`local all all peer` in `pg_hba.conf`, the Debian/Ubuntu default).
 * The 02:00 `refresh-test-db.sh` writing `/home/pgbackups/` and `/var/log/pg-refresh.log`.
 * The Blackmagic dock on a USB port, and one or more SSDs for it.
 
 ```bash
-sudo apt install python3 python3-venv sudo util-linux e2fsprogs gdisk udev acl git
+sudo apt install python3 python3-venv sudo util-linux e2fsprogs gdisk udev smartmontools acl git
 ```
 
 ---
@@ -358,6 +363,197 @@ dd may start past the end, read nothing, and the light stays off).
 
 ---
 
+## Drive health (SMART)
+
+Every SSD keeps its own health record (SMART): how long it has been powered on, how much
+has been written to it, how worn its flash is, how hot it got, and counts of errors it
+had to deal with. 321Backup reads that record through the dock and tells you, in plain
+words, when an SSD should be watched or replaced — before it loses a backup.
+
+**When it is read.** Reading only asks the SSD for its record (about a second); nothing
+is written and nothing is mounted.
+
+| When | Which disks |
+|---|---|
+| A drive is put in the dock (or initialized) | Registered 321Backup drives, once their identity is confirmed. Never blank or foreign SSDs automatically. |
+| After each sync | The drive that was synced, once the copy has finished. |
+| Every day at 06:15 (`SMART_DAILY_TIME`) | Every registered drive in the dock. |
+| **Read SMART now** (drive page) / **Read SMART** (dock card) | Any SSD in the dock, blank and foreign ones too (only registered drives are stored). |
+
+SMART is **never read while a job is running on that drive** (a copy, verify, repair…)
+or while it is mounted. SATA SSDs answer such reads fine during a copy, but the dock's
+USB bridge is the weak link: some bridges reset when these commands arrive under heavy
+load, and a reset would break the copy. A reading in the middle of a copy is worth
+nothing anyway, because one is taken right after it. An automatic reading that finds
+the drive busy tries again every 30 minutes, up to 6 times (a just-initialized drive is read as
+soon as the dock check lists it, within seconds). Automatic readings also wait while a job is
+running on **another** drive in the dock (the bays may share one USB bridge) and try
+again every 15 minutes; so does a reading that finds the helper busy with another
+drive (a filesystem check, an initialize). A copy that starts while a reading is under
+way waits for it to finish (about a second) before it mounts the drive. **Read SMART
+now** is only refused while that drive itself is busy.
+
+**What you see.**
+
+* Each drive card on the dashboard has a **Health** line: `SMART OK`, `SMART WARN` or
+  `SMART FAIL`, with the wear (`· wear 3%`). The Drives list shows the same badge.
+* Each drive's page has a **Health (SMART)** card: the verdict and what is wrong, key
+  numbers (power-on time, power cycles, life used, data written against the rated
+  endurance, temperature, reallocated/pending/uncorrectable sectors, link errors,
+  unexpected power losses, the last self-test), a **life forecast**, small history
+  charts (life used, data written, temperature) and the full attribute table. Anything
+  the SSD does not report is shown as *not reported* — that is not an error.
+* Warnings and errors appear in the banner on every page, in the event feed and in
+  syslog. A SMART **error** turns Uptime Kuma DOWN.
+* **Run short self-test** asks the SSD to test itself for about 2 minutes. It only reads
+  its own flash, never changes any data, and backups can continue; the result is read
+  automatically afterwards. Pulling the drive meanwhile only cancels the test.
+
+**What the verdicts mean** (details and what to do: [docs/OPERATIONS.md](docs/OPERATIONS.md#drive-health-smart)):
+
+| Verdict | Cause |
+|---|---|
+| `SMART FAIL` | The SSD's own check says FAILED, an attribute is past its failure threshold, the last self-test failed, sectors are pending (more than one, or one that is still there at the next reading), uncorrectable errors rose, or 95 % of its life is used. **Replace this drive.** A drive whose own check says FAILED is no longer offered by *Which drive do I take?*. |
+| `SMART WARN` | Reallocated sectors, reserve blocks, program/erase failures or bad blocks rose in the last 7 days (or any reallocated/uncorrectable count at all), link (CRC) errors rose — **the dock bay or connector, not the SSD** —, the temperature is above 60 °C (it stays a warning until the SSD is 3 °C below that), 80 % of its life is used, a single pending sector appeared (some drives, e.g. the Crucial MX500, report one briefly during background work), or it lost power unexpectedly while it was in use (see *removed too early*). |
+| `SMART OK` | Nothing to report. |
+
+**Life forecast.** Once there are readings at least 7 days apart, 321Backup fits a
+straight line through *life used* and through *data written* and says when each will
+reach 100 % / the rated endurance: "About 40 years left at the current rate (writes
+12.3 GB/day of 300.0 TB rated)". The Samsung 870 EVO 500GB is rated for 300 TB written
+(TBW); other models are looked up in a small table, or set `SMART_RATED_TBW`. Before that
+it says "Not enough history yet". Life used is a whole percent, so a single 1 % step in
+the first weeks is not extrapolated (it would say "about 3 years"); the data-written
+estimate is used until life used has risen by 2 % or over 90 days.
+
+If a drive is pointed at another SSD (a restored clone accepted on the dashboard), its
+health history starts again: the old SSD's readings are kept but no longer counted.
+
+**Settings** (Settings → Drive health): `SMART_ENABLED` (on), `SMART_DAILY_TIME`
+(06:15), `SMART_TEMP_WARN_C` (60), `SMART_WEAR_WARN_PCT` (80), `SMART_RATED_TBW`
+(0 = by model).
+
+**By hand.** The same read-only report on headset:
+
+```bash
+sudo smartctl -x -d sat /dev/sdX                          # readable
+sudo /usr/local/sbin/321backup-helper smart /dev/sdX      # the JSON 321Backup reads
+sudo /usr/local/sbin/321backup-helper smart-test /dev/sdX short
+```
+
+The helper only accepts whole USB disks on the pinned dock, never a system disk and never
+a disk with a mounted filesystem; it waits at most 3 seconds for other drive operations
+(then exits with code 75, "busy, try again"), gives `smartctl` 60 seconds, and accepts
+only the short self-test.
+
+**API.** `GET /api/drives/<id>/health` (newest reading with attributes, history,
+forecast), `POST /api/drives/<id>/health/read`, `POST /api/drives/<id>/health/selftest`,
+`POST /api/devices/health/read` (`{"device_key": ...}`, any dock disk); `/api/devices`
+and `/api/status` carry a `smart` summary per device.
+
+---
+
+## Status readout over SSH
+
+A read-only status board for any terminal: leave it open on a spare screen next to the
+dock, or check headset from a laptop without a browser.
+
+![The status readout at 120×34](docs/img/terminal-120x34.png)
+
+```bash
+ssh -p 5322 status@headset
+```
+
+Any user name works and there is no password (like the web page). The first time, ssh
+asks you to accept headset's host key; the key is created once (`data/ssh_host_key`) and
+kept, so you are not asked again after a restart or upgrade. To compare the
+fingerprint ssh shows: `ssh-keygen -lf ~/321Backup/data/ssh_host_key` on headset (the
+service log also prints it at every start).
+
+**What it shows** (landscape, designed for 120×34 and larger; it redraws when you resize
+the window):
+
+* **Top bar:** `321Backup <version> · <host>`, overall **HEALTH** (`OK` green, `WARN`
+  yellow, `DOWN` red — the same as the dashboard banner and Uptime Kuma), the next
+  scheduled copy and verify restore, `REFRESH HOLD` while the 02:00 refresh is held,
+  and the clock.
+* **Left (about 60 %):** the dock as four bay boxes, 2×2. A bay's number comes from its
+  USB name when the dock's bays are ports 1–4 of one hub (`usb 2-1.3` is bay 3) or LUNs
+  0–3 of one bridge; otherwise the bay names seen in this dock are remembered and sorted.
+  Either way an empty bay keeps its place. Check once that the numbers match the physical
+  bays ([docs/HARDENING.md](docs/HARDENING.md), step 5c). Each box: the drive name (or *empty*, *blank
+  SSD — not initialized*, *foreign disk — ignored*, *IDENTITY CONFLICT* in red), a big
+  **SAFE TO REMOVE** (green) or **DO NOT REMOVE** (red; the box border turns red while it
+  is busy), what it is doing (idle, copying a night with a progress bar, verifying,
+  scrubbing, fsck, waiting), its newest night and number of nights, free space, the
+  SMART summary (`SMART OK` / `WARN` / `FAIL`, wear, temperature), the last error for
+  that drive in red, a blinking marker while **Identify** blinks its light, and **TAKE
+  THIS ONE** on the drive *Which drive do I take?* picks. More than four disks are
+  listed under the grid.
+* **Right (about 40 %):** the **Alerts** (the banners of the web page, red or yellow) and
+  below it the **Log**: the event feed, newest at the top.
+* **Bottom:** the keys, and the off-site drives with their newest night and its age
+  (`Offsite: Grey-3 (newest 11-23, 9 days)`).
+
+Smaller windows get a compact one-column list (below about 110×30); below 40×10 it asks
+for a bigger window. It refreshes every 2 seconds (`TERMINAL_REFRESH_SECONDS`) and only
+sends the lines that changed, so it is fine over a slow link and can stay open all day.
+
+![The status readout at 160×45](docs/img/terminal-160x45.png)
+
+**Keys:** `q` quit · `p` pause the **log** to read it (`LOG PAUSED` in the top bar; the
+bays, their SAFE TO REMOVE / DO NOT REMOVE badges and the alerts stay live, and the log
+resumes by itself after a minute) · `w` wrap long log lines (the key bar shows
+`Wrap: off` / `Wrap: on`) · Ctrl-C / Ctrl-D quit. Everything else you type is ignored.
+
+**Terminal tips.**
+
+* **Windows Terminal / PowerShell:** `ssh -p 5322 status@headset` works as is.
+* **PuTTY:** Host `headset`, Port `5322`, Connection type SSH; under Connection → Data
+  enter any auto-login user name (e.g. `status`). Window → Translation must be **UTF-8**
+  (the default) for the line-drawing boxes; otherwise log in as **`ascii`**, which draws
+  with `+ - |` instead. Window → Columns/Rows 120×34 or more.
+* **macOS Terminal / Linux:** works as is. A `dumb` or `vt100` terminal type, or a
+  non-UTF-8 `LANG` sent by the client, gets plain ASCII automatically; Settings → Status
+  readout → *Plain ASCII boxes* forces it for everyone.
+* Only the 16 standard colors are used, so it looks the same in every terminal.
+* `ssh -p 5322 status@headset anything` (or `ssh -T`) prints one plain-text snapshot and
+  exits: handy for a quick look from a script. The command itself is never run.
+
+**Security.** No password, but it can only be looked at:
+
+* It is a status board, not a shell: commands are never run, and file transfer (sftp,
+  scp), port forwarding (`-L`, `-R`, `-D`), agent and X11 forwarding are refused.
+* Names, messages and alerts are cleaned of control characters before they are drawn,
+  so data cannot send escape sequences to your terminal.
+* At most 8 viewers at once (`TERMINAL_MAX_SESSIONS`; the next one gets a one-line
+  "too many viewers" message), at most 4 connections from one address and 2 sessions
+  per connection. The login must finish within 10 seconds, and a connection with no
+  open session is closed after a minute. Dead connections are dropped by keepalives; a
+  viewer that stops reading (more than 1 MiB waiting for it) or floods input (keys or
+  window resizes) is disconnected. There is no idle timeout for a viewer that is
+  watching. Each connection is logged (`TERMINAL_CONNECT` / `TERMINAL_DISCONNECT`,
+  INFO, in the feed at most once a minute per client); the SSH library's own per-
+  connection log lines are turned off, so a client cannot fill the journal.
+* It shows what the dashboard shows (drive names, serial numbers, events) to anyone who
+  can reach the port. **Keep it on the trusted VLAN**, like port 5321: limit it with the
+  firewall (`sudo ufw allow from <trusted subnet> to any port 5322 proto tcp`), bind it to
+  one address (`TERMINAL_BIND`), or turn it off with **`TERMINAL_SSH_PORT=0`** in `.env`.
+* It is its own small SSH server inside 321Backup (asyncssh) on its own port; it has
+  nothing to do with headset's sshd or your account.
+
+**Settings:** `TERMINAL_SSH_PORT` [.env] (5322, 0 = off), `TERMINAL_BIND` [.env]
+(0.0.0.0), `TERMINAL_MAX_SESSIONS` [.env] (8), `TERMINAL_REFRESH_SECONDS` (2),
+`TERMINAL_ASCII` (off). If the port is taken, 321Backup logs an ERROR
+(`TERMINAL_LISTEN_FAILED`), keeps trying for 2 minutes (after a gunicorn reload,
+`kill -HUP`, the old worker frees it within seconds; `TERMINAL_LISTENING` when it gets it) and
+runs on without the readout meanwhile. While the readout should run but does not, a
+yellow banner says so (Uptime Kuma stays up) and the watchdog tries to start it again
+every 5 minutes (`TERMINAL_RESTARTED`); if its thread ever stops, `TERMINAL_STOPPED`
+(ERROR) is logged.
+
+---
+
 ## Patch the 02:00 refresh script
 
 `install.sh` installs the full modified script,
@@ -513,6 +709,17 @@ appear in the dashboard's event feed. There is no e-mail.
 | `DRIVE_EJECTED` / `DRIVE_FORGOTTEN` / `DRIVE_UPDATED` | INFO/WARNING/INFO | Actions on a drive's page. |
 | `DRIVE_IDENTIFY` | INFO | A bay's light was made to blink (Identify or Which drive do I take?), with the client address. At most one is stored per minute; every one goes to syslog. |
 | `DRIVE_IDENTIFY_FAILED` | WARNING | A blink ended early because the helper failed (for example the SSD could not be read); also shown on the dashboard for 10 minutes. |
+| `SMART_READ` | INFO | A drive's SMART was read (syslog only, not stored in the feed). |
+| `SMART_FAILED` / `SMART_ATTR_FAILING` / `SMART_SELFTEST_FAILED` / `SMART_WORN_OUT` / `SMART_PENDING` / `SMART_UNCORRECTABLE_RISING` / `SMART_SPARE_LOW` | ERROR | An SSD is failing or worn out: replace it ([Drive health](#drive-health-smart)). |
+| `SMART_MEDIA_RISING` / `SMART_REALLOCATED` / `SMART_UNCORRECTABLE` / `SMART_ATTR_FAILED_PAST` | WARNING | The SSD's flash shows wear errors; watch it. |
+| `SMART_PENDING_ONE` | WARNING | One pending sector appeared; an error if it is still there at the next reading. |
+| `SMART_CRC_RISING` | WARNING | Link errors between the SSD and the dock: check the bay and the connector. |
+| `SMART_POWER_LOSS` | INFO / WARNING | The SSD lost power unexpectedly (pulled while powered?). WARNING when it matches a drive *removed too early*; otherwise INFO (an idle SSD pulled from the dock may count one). |
+| `SMART_HOT` / `SMART_WEAR` | WARNING | Above `SMART_TEMP_WARN_C` / `SMART_WEAR_WARN_PCT`. |
+| `SMART_OK` / `SMART_SELFTEST` / `SMART_READ_FAILED` | INFO/INFO/WARNING | Healthy again / a short self-test was started / SMART could not be read (stored at most once a day per drive unless the reason changes). |
+| `TERMINAL_CONNECT` / `TERMINAL_DISCONNECT` | INFO | A viewer connected to / left the status readout (in the feed at most once a minute per client). |
+| `TERMINAL_LISTEN_FAILED` / `TERMINAL_STOPPED` / `TERMINAL_REFRESH_FAILED` | ERROR | The status readout over SSH could not start (port taken, host key), its thread stopped, or its refresh stopped (restarted at once). The web app is not affected. |
+| `TERMINAL_LISTENING` / `TERMINAL_RESTARTED` | INFO / WARNING | The readout got its port after all / the watchdog started it again. |
 | `JOB_QUEUED` | INFO | A job was queued. |
 | `JOB_OK` / `JOB_SKIPPED` / `JOB_WARNING` / `JOB_CANCELLED` / `JOB_FAILED` | INFO/INFO/WARNING/WARNING/ERROR | A job ended. Its log lines go out as `JOB_SYNC`, `JOB_SCRUB`, `JOB_VERIFY`, … |
 | `JOB_INTERRUPTED` | ERROR | A job was running when 321Backup stopped; marked failed at start-up. |
@@ -543,7 +750,8 @@ scrub, verify and restore job. It reports **DOWN** (with the reasons in the mess
 when, among others: the newest night on headset is invalid or its refresh failed;
 today's 02:00 refresh failed, did not run or did not finish; the daily sync was missed;
 a drive's last sync or scrub failed; a drive was removed unsafely and not yet repaired;
-a filesystem needs a manual repair; a duplicate or conflicting drive is docked; a job
+a filesystem needs a manual repair; an SSD's SMART shows an error (replace it); a
+duplicate or conflicting drive is docked; a job
 has run longer than `JOB_STUCK_HOURS`; the job runner or scheduler stopped; the hold
 has been set for more than 20 h; the last verify restore failed; a drive holds a
 corrupt copy; or no SSD received a night for `KUMA_STALE_HOURS` (30 h), which usually
@@ -685,6 +893,10 @@ the original. To go back to the original anyway:
   sudo ufw deny 5321/tcp
   ```
 
+* The **status readout over SSH** (port 5322) has no password either, but is read-only:
+  no commands, no file transfer, no forwarding. It shows what the dashboard shows, so
+  limit port 5322 the same way, or set `TERMINAL_SSH_PORT=0`
+  ([details](#status-readout-over-ssh)).
 * Requests must use a known host name (`TRUSTED_HOSTS`), and state-changing requests
   must be same-origin JSON, which blocks DNS-rebinding and cross-site attacks from a
   browser. Request bodies are limited to 64 KiB.
@@ -723,14 +935,17 @@ stored in the app database. Defaults in brackets.
 |---|---|
 | Source | `SOURCE_ROOT` [.env] (/home/pgbackups) · `REFRESH_LOG` [.env] (/var/log/pg-refresh.log) · `REQUIRE_REFRESH_DONE` (on: copy only nights logged `=== refresh done` with no `ERROR:`) · `PG_BIN_DIR` [.env] (/usr/lib/postgresql/17/bin) |
 | Drives | `DRIVE_BACKEND` [.env] (linux) · `SIM_DRIVE_ROOT` [.env] · `MOUNT_ROOT` [.env] (/mnt/321backup, fixed for linux) · `DRIVE_TRANSPORTS` [.env] (usb only) · `DRIVE_EXCLUDE` [.env] · `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (dock pin, in helper.conf) · `DRIVE_POLL_SECONDS` (10) · `INSERT_SETTLE_SECONDS` (30) · `RESERVE_PERCENT` (10) · `IDENTIFY_SECONDS` (30, 1–300) · `IDENTIFY_ON_MS` (500, 100–5000) · `IDENTIFY_OFF_MS` (3000, 100–5000) · `FULL_READ_VERIFY` [.env] (on; a banner shows while it is off) |
+| Drive health | `SMART_ENABLED` (on) · `SMART_DAILY_TIME` (06:15) · `SMART_TEMP_WARN_C` (60, 30–90) · `SMART_WEAR_WARN_PCT` (80, 1–99; 95 % is always an error) · `SMART_RATED_TBW` (0 = by model; 870 EVO 500GB: 300) |
 | Schedule | `DAILY_SYNC_TIME` (03:30) · `SYNC_ON_INSERT` (on) · `JOB_STUCK_HOURS` (6) · `SCRUB_INTERVAL_DAYS` (30) |
 | Verify Restore | `VERIFY_ENABLED` (on) · `VERIFY_DAY` (sun) · `VERIFY_TIME` (23:00) · `VERIFY_MAX_AGE_HOURS` (24) · `VERIFY_MODE` (sidebyside) · `VERIFY_KEEP_DBS` (off) · `VERIFY_SIZE_TOLERANCE_PCT` (10) · `RESTORE_JOBS` (2) · `LOCAL_PG_HOST` [.env] (empty = Unix socket) · `LOCAL_PG_PORT` [.env] (5432) · `LOCAL_PG_USER` [.env] (set to your user by install.sh; empty = the service user's name) · `HOLD_FLAG_PATH` [.env] (/var/lib/321backup/hold-refresh) |
 | Syslog | `SYSLOG_ENABLED` (on) · `SYSLOG_HOST` [.env] (10.201.2.102) · `SYSLOG_PORT` [.env] (514) · `SYSLOG_PROTOCOL` (udp) · `SYSLOG_FACILITY` (local0) · `SYSLOG_TAG` (321backup) · `SYSLOG_FORMAT` (rfc5424) |
 | Uptime Kuma | `KUMA_PUSH_URL` [.env] (empty = off) · `KUMA_HEARTBEAT_MINUTES` (5) · `KUMA_STALE_HOURS` (30) |
+| Status readout | `TERMINAL_SSH_PORT` [.env] (5322, 0 = off) · `TERMINAL_BIND` [.env] (0.0.0.0) · `TERMINAL_MAX_SESSIONS` [.env] (8) · `TERMINAL_REFRESH_SECONDS` (2) · `TERMINAL_ASCII` (off) |
 
 Process settings in `.env` only: `SECRET_KEY`, `DATABASE_URL` (default
 `data/321backup.db` in the app folder), `TRUSTED_HOSTS`, `ALLOW_SIM_BACKEND`,
-`HELPER_CONF`, `INSTALL_ID_FILE`. Times are headset's local time.
+`HELPER_CONF`, `INSTALL_ID_FILE`, `TERMINAL_HOST_KEY` (default `data/ssh_host_key`).
+Times are headset's local time.
 
 ---
 
@@ -769,6 +984,7 @@ Process settings in `.env` only: `SECRET_KEY`, `DATABASE_URL` (default
      scheduler: dock poll 10 s · daily sync 03:30 · verify Sun 23:00 · Kuma 5 min · watchdog 1 min
      job runner: one job at a time (sync, scrub, repair, fsck, verify, restore, initialize)
      SQLite ~/321Backup/data/321backup.db (settings, drives, nights, jobs, events)
+     status readout: asyncssh server on :5322 in its own thread/event loop (read-only view)
    sudo -n /usr/local/sbin/321backup-helper probe|mount|umount|fsck|init|identify   (only root command)
  Dock: one USB disk per SSD ─► ext4 "321B-<name>", marker /.321backup/drive.json,
        nights in /321backup/nights/YYYY-MM-DD/ {files, SHA256SUMS, manifest.json}
@@ -776,7 +992,8 @@ Process settings in `.env` only: `SECRET_KEY`, `DATABASE_URL` (default
 
 Code: `app/services/` holds the logic (`source.py`, `sync.py`, `scrub.py`, `repair.py`,
 `restore.py`, `drive_manager.py`, `drives/linux.py`, `drives/sim.py`, `kuma.py`,
-`alerts.py`, `watchdog.py`, `scheduler.py`, `jobs.py`, `identify.py`, `take.py`),
+`alerts.py`, `watchdog.py`, `scheduler.py`, `jobs.py`, `identify.py`, `take.py`,
+`health.py`, `terminal.py` and `terminal_view.py` for the SSH status readout),
 `app/routes/` the pages and API.
 [docs/DESIGN.md](docs/DESIGN.md) is the design contract.
 
@@ -806,8 +1023,15 @@ venv/bin/python tests/make_demo_data.py --pg-bin /usr/lib/postgresql/16/bin --st
 With `DRIVE_BACKEND=sim`, every folder in `SIM_DRIVE_ROOT` is one SSD in the dock. A
 `size_bytes` file sets its capacity. Deleting a folder, or renaming it to start with
 `.`, "pulls" that SSD; creating one "inserts" it. A folder with an `fstype` file (for
-example `ntfs`) acts as a foreign disk. The development database is
-`devdata/321backup_dev.db`. `run.py` listens on 127.0.0.1 unless `FLASK_HOST` is set,
+example `ntfs`) acts as a foreign disk. SMART: a simulated SSD reports the real 870 EVO
+fixture by default; a `smart` file naming a fixture in
+`app/services/drives/smart_fixtures/` (`samsung_870evo_degrading`,
+`samsung_870evo_failed`, `crucial_mx500`, `kingston_a400`, `nvme`, `missing_fields`, …)
+or a `smart.json` file (any `smartctl -x -j` output) changes that, and a `smart_error`
+file makes reading fail with its text. The development database is
+`devdata/321backup_dev.db`. The development server also starts the SSH status readout,
+on 127.0.0.1:5322 unless `TERMINAL_BIND` is set (`ssh -p 5322 status@localhost`;
+`TERMINAL_SSH_PORT=0` turns it off). `run.py` listens on 127.0.0.1 unless `FLASK_HOST` is set,
 and the debugger is on only with `FLASK_DEBUG=1`.
 
 Further reading: [docs/OPERATIONS.md](docs/OPERATIONS.md),

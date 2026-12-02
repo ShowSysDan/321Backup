@@ -32,7 +32,9 @@ next heartbeat takes back). health() is DOWN when:
     insert sync counts too) and it has not synced fine since;
   * anything in alerts.collect() marked ``down``: a drive removed too early and not
     yet repaired, a filesystem e2fsck could not fix, two copies of a drive in the
-    dock, an identity conflict, a job running longer than JOB_STUCK_HOURS, a dead
+    dock, an identity conflict, a SMART error (overall FAILED, a failing attribute or
+    self-test, pending sectors, rising uncorrectable errors, wear >= 95 %: health.py),
+    a job running longer than JOB_STUCK_HOURS, a dead
     job runner or scheduler, today's 02:00 refresh failed or missing, an overdue
     daily sync, or a refresh hold older than 20 h.
 """

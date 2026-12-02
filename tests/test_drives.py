@@ -118,6 +118,8 @@ def test_insert_sync_uses_scheduler_with_settle_delay(app, initialized_drive, mo
     drive_manager.poll(app)
     os.rename(os.path.join(root, ".gone"), os.path.join(root, "blue-1"))
     drive_manager.poll(app)
+    # (the SMART reading on insert is queued through the scheduler too: not counted here)
+    calls = [c for c in calls if c[1] is drive_manager._insert_sync]
     assert len(calls) == 1
     run_at, fn, args = calls[0]
     assert run_at.tzinfo is not None and args[1] == d.id

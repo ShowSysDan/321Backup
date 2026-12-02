@@ -214,6 +214,13 @@ def check_once(app) -> list[str]:
             found.extend(_stuck_jobs(app))
     except Exception:
         logger.exception("watchdog: stuck-job check failed")
+    try:
+        from app.services import terminal
+        msg = terminal.check(app)          # the SSH status readout: restarted when it should run but does not
+        if msg:
+            found.append(msg)
+    except Exception:
+        logger.exception("watchdog: status readout check failed")
     return found
 
 
