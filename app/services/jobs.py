@@ -330,6 +330,11 @@ def run_job_now(app, job_id: int) -> str:
         logger.exception("job %s could not be started", job_id)
         _finish(job_id, "failed", f"could not start: {type(exc).__name__}: {exc}")
         return "failed"
+    try:
+        from app.services import identify
+        identify.stop_for_job(job)       # a blinking bay never competes with a job
+    except Exception:
+        logger.exception("job %s: could not stop identify", job_id)
     ctx = JobContext(app, job_id)
     summary, status = "interrupted", "failed"
     try:

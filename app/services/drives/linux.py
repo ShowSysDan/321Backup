@@ -21,6 +21,7 @@ itself (USB transport, dock pin from /etc/321backup/helper.conf, identity):
     sudo -n /usr/local/sbin/321backup-helper umount /mnt/321backup/<fs_uuid>
     sudo -n /usr/local/sbin/321backup-helper fsck   <fsdev>                 e2fsck -p, unmounted only
     sudo -n /usr/local/sbin/321backup-helper init   <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign]
+    sudo -n /usr/local/sbin/321backup-helper identify <disk> <seconds> <on_ms> <off_ms>   read-only light blink
 
 <disk> is a /dev/disk/by-id link when the disk has one, so the name the operator
 confirmed and the node the helper erases stay bound together.
@@ -343,6 +344,32 @@ class LinuxBackend(DriveBackend):
             raise DriveError(f"{dev.dev_path} is mounted; unmount it first")
         logger.warning("initializing %s (serial %s) as %s", dev.dev_path, dev.serial, fs_label_for(name))
         self._helper(*argv, timeout=900)
+
+    # ── identify (blink the bay light by reading) ─────────────────────────
+
+    @staticmethod
+    def identify_argv(dev: DeviceInfo, seconds: int, on_ms: int, off_ms: int) -> list[str]:
+        """Helper arguments for identify (pure; unit-tested). The helper re-checks all of
+        them, and that the disk is a USB disk on the pinned dock."""
+        if not _DISK_RE.match(dev.dev_path or ""):
+            raise DriveError(f"refusing to identify unexpected device {dev.dev_path!r}")
+        for what, v, lo, hi in (("seconds", seconds, 1, 300), ("on_ms", on_ms, 100, 5000),
+                                ("off_ms", off_ms, 100, 5000)):
+            if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+                raise DriveError(f"identify {what} must be {lo}-{hi}, not {v!r}")
+        return ["identify", dev.dev_path, str(seconds), str(on_ms), str(off_ms)]
+
+    def identify_process(self, dev: DeviceInfo, seconds: int, on_ms: int, off_ms: int):
+        argv = ["sudo", "-n", self.helper, *self.identify_argv(dev, seconds, on_ms, off_ms)]
+        try:
+            # Own session: sudo only relays SIGTERM from a process outside the command's
+            # process group, and stop() must reach the helper so it kills its dd.
+            # stdout: the helper prints "blinking" once its checks passed (see identify._wait_ready).
+            return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, text=True, close_fds=True,
+                                    start_new_session=True)
+        except OSError as exc:
+            raise DriveError(f"cannot start the helper: {exc}") from exc
 
     # ── marker probe / fsck ───────────────────────────────────────────────
 

@@ -87,6 +87,10 @@ class Drive(db.Model):
     # Last e2fsck result that needs a person: set when e2fsck could not fix everything.
     fsck_problem = db.Column(db.Text)
     last_fsck_at = db.Column(db.DateTime)
+    # When the drive last went from absent to present (set by the dock poll). "Which drive
+    # do I take?" prefers the up-to-date drive that has been in the dock the longest, so
+    # drives rotate and the one that just came back stays to receive tonight's copy.
+    inserted_at = db.Column(db.DateTime)
 
     nights = db.relationship(
         "DriveNight", back_populates="drive", cascade="all, delete-orphan",
@@ -129,6 +133,7 @@ class Drive(db.Model):
             "repair_nights": self.repair_night_list,
             "fsck_problem": self.fsck_problem or None,
             "last_fsck_at": _iso(self.last_fsck_at),
+            "inserted_at": _iso(self.inserted_at),
             "night_count": len([n for n in self.nights if n.status == "ok"]),
             "newest_night": _date(max((n.night for n in self.nights if n.status == "ok"), default=None)),
             "oldest_night": _date(min((n.night for n in self.nights if n.status == "ok"), default=None)),

@@ -138,6 +138,13 @@ class DriveBackend(ABC):
         (reboot advised), >= 4 = errors left that need a person. Raises DriveError when
         e2fsck could not run at all (device busy, mounted, gone, not a 321B filesystem)."""
 
+    def identify_process(self, dev: DeviceInfo, seconds: int, on_ms: int, off_ms: int):
+        """Start blinking the dock light of ``dev`` by READING from it (never writing):
+        on_ms of continuous reads, off_ms without I/O, for ``seconds``. Returns the
+        running subprocess.Popen (the caller stops and reaps it), or None when the
+        backend has nothing to run (sim: the state is only recorded)."""
+        return None
+
     def statvfs(self, mount_path: str) -> tuple[int, int]:
         """(fs_total_bytes, fs_free_bytes) for the filesystem mounted at mount_path.
         Free is what an unprivileged writer can use (f_bavail)."""

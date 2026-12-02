@@ -206,6 +206,8 @@ window.B321 = (() => {
       scrub: ['POST', `/api/drives/${driveId}/scrub`, `File verification of ${name} queued`],
       eject: ['POST', `/api/drives/${driveId}/eject`, `${name} is safe to remove`],
       fsck: ['POST', `/api/drives/${driveId}/fsck`, `Filesystem check of ${name} queued`],
+      identify: ['POST', '/api/identify', `${name} is blinking`, { drive_id: Number(driveId) }],
+      'identify-stop': ['POST', '/api/identify/stop', 'Stopped blinking'],
     };
     const m = map[what];
     if (!m) return Promise.resolve(null);
@@ -214,10 +216,61 @@ window.B321 = (() => {
       + 'automatically. It can take several minutes; do not remove the drive until it has finished.')) {
       return Promise.resolve(null);
     }
-    return action(btn, m[0], m[1], {}, m[2]);
+    return action(btn, m[0], m[1], m[3] || {}, m[2]);
   }
 
-  // Delegated handler: any <button data-drive-action="sync|scrub|eject" data-drive-id data-drive-name>
+  // Identify (blink a bay's light): by device key, for devices without a drive record.
+  function identifyDevice(btn, deviceKey, label) {
+    return action(btn, 'POST', '/api/identify', { device_key: deviceKey }, `${label || 'The bay'} is blinking`);
+  }
+
+  function stopIdentify(btn) {
+    return action(btn, 'POST', '/api/identify/stop', {}, 'Stopped blinking');
+  }
+
+  // The identify banner (_identify_banner.html): what is blinking, with Stop, or why the
+  // last blink ended early. The dashboard feeds it from /api/status; other pages call
+  // watchIdentify(), which polls /api/identify.
+  function renderIdentifyBanner(idf, error) {
+    const banner = document.getElementById('identify-banner');
+    if (!banner) return;
+    const showErr = !idf && !!error;
+    banner.classList.toggle('d-none', !idf && !showErr);
+    banner.classList.toggle('alert-info', !showErr);
+    banner.classList.toggle('alert-warning', showErr);
+    document.getElementById('identify-text')?.classList.toggle('d-none', !idf);
+    document.getElementById('btn-identify-stop')?.classList.toggle('d-none', !idf);
+    const errNode = document.getElementById('identify-error');
+    if (errNode) {
+      errNode.classList.toggle('d-none', !showErr);
+      errNode.textContent = showErr ? error : '';
+    }
+    if (idf) {
+      setText('identify-label', idf.label || idf.dev_path || '');
+      setText('identify-left', idf.starting ? 'starting…' : `${idf.seconds_left ?? 0} s`);
+    }
+  }
+
+  async function refreshIdentify() {
+    try {
+      const r = await api('GET', '/api/identify');
+      renderIdentifyBanner(r.identify, r.last_error);
+      return r.identify;
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function watchIdentify() {
+    if (!document.getElementById('identify-banner')) return;
+    document.getElementById('btn-identify-stop')?.addEventListener('click',
+      (ev) => stopIdentify(ev.currentTarget).then(refreshIdentify));
+    refreshIdentify();
+    poll(refreshIdentify, 2000);
+  }
+
+  // Delegated handler: any <button data-drive-action="sync|scrub|eject|fsck|identify|identify-stop"
+  // data-drive-id data-drive-name>
   function bindDriveButtons(root, after) {
     (root || document).addEventListener('click', async (ev) => {
       const btn = ev.target.closest('[data-drive-action]');
@@ -282,6 +335,6 @@ window.B321 = (() => {
   return {
     toast, api, fmtBytes, fmtDate, fmtAgo, fmtDuration, parseUtc, statusBadge,
     el, icon, clear, setText, localizeTimes, timeEl, action, driveAction, bindDriveButtons,
-    setHold, poll, copyText, initTooltips,
+    identifyDevice, stopIdentify, renderIdentifyBanner, refreshIdentify, watchIdentify, setHold, poll, copyText, initTooltips,
   };
 })();

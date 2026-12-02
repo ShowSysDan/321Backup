@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.2.3 — 2026-12-02
+
+### Find a drive in the dock: Identify and "Which drive do I take?"
+- **Identify** makes one bay's activity light blink slowly so you can see which SSD it
+  is: about 1 s of continuous reading (light on), 1 s without reading (light off), for
+  30 s. The dock has no way to set its lights directly; reading the SSD lights its bay.
+  It only reads (`dd if=/dev/sdX of=/dev/null iflag=direct` from random places), never
+  writes. Buttons on every dock card (blank and foreign SSDs too, to find the blank one
+  before initializing it), on the Drives page and on each drive's page, plus a
+  *Blinking … Stop blinking* bar on the dashboard. One bay blinks at a time.
+- It never gets in a backup's way: a drive that is copying, waiting for a job or mounted
+  is refused ("Blue-1 is copying right now — its light is already busy"), and a blink
+  stops by itself when a job starts on, mounts or is queued for that drive, when the
+  SSD is pulled, and when 321Backup stops.
+- **Which drive do I take?** (dashboard) names the drive to take off-site and its bay,
+  and starts the blink. It picks a healthy drive that is safe to remove, prefers one
+  holding headset's newest night, and among those the one that has been in the dock the
+  longest, so drives take turns. If a drive with the newest night is only busy for now
+  (copying, verifying, just plugged in), it says to wait for it instead. Otherwise it
+  says why for each drive in the dock; taking the last drive that can receive tonight's
+  copy is allowed with a warning.
+- New settings (Settings → Drives): `IDENTIFY_SECONDS` (30), `IDENTIFY_ON_MS` (500),
+  `IDENTIFY_OFF_MS` (3000). Try values by hand with
+  `sudo /usr/local/sbin/321backup-helper identify /dev/sdX 20 1000 1000`.
+- New helper verb `identify <disk> <seconds> <on_ms> <off_ms>` (read-only, USB disks on
+  the pinned dock only, never a system disk). It validates under the helper lock, then
+  releases it, so mounts and unmounts of other drives never wait for a light (it waits
+  at most 3 s for that lock itself). Before every "on" phase it checks that the SSD is
+  still the same disk and that nothing on it is mounted. It is timed by the uptime
+  clock and kills a stuck `dd` (`timeout -k 2`). SIGTERM stops it at once and leaves no
+  `dd` running.
+- New API: `POST /api/identify` (`device_key` or `drive_id`, optional `seconds`),
+  `POST /api/identify/stop`, `GET /api/identify`, `GET /api/take-suggestion`;
+  `/api/status` and `/api/devices` report the running identify, and `/api/status` why
+  the last one ended early. A start is refused (429) while another is starting or
+  within 2 s of the last. New events `DRIVE_IDENTIFY` (INFO, with the client address,
+  stored at most once a minute) and `DRIVE_IDENTIFY_FAILED` (WARNING).
+- New column `drives.inserted_at` (added automatically on start-up): when the drive last
+  came into the dock.
+
+Upgrade with `git pull && sudo ./install.sh` (it installs the new helper; the sudoers
+rule is unchanged).
+
 ## 0.2.2 — 2026-12-02
 
 ### The 02:00 refresh script ships with 321Backup

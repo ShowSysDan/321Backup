@@ -113,12 +113,15 @@ def drive_state(drive: Drive, busy: set[int] | None = None, include_nights: bool
 
 
 def devices_snapshot(busy: set[int] | None = None) -> list[dict]:
-    """drive_manager.current_devices() with the matching Drive (if any) attached."""
-    from app.services import drive_manager
+    """drive_manager.current_devices() with the matching Drive (if any) attached, and
+    "identifying" (its bay light is blinking right now)."""
+    from app.services import drive_manager, identify
     busy = busy_ids() if busy is None else busy
+    blinking = (identify.status() or {}).get("device_key")
     out = []
     for dev in drive_manager.current_devices():
         dev = dict(dev)
+        dev["identifying"] = dev.get("key") == blinking
         dev["drive"] = None
         if dev.get("drive_id"):
             drive = db.session.get(Drive, dev["drive_id"])
@@ -204,6 +207,14 @@ def build_status() -> dict:
         from app.services.alerts import current_alerts
         return current_alerts(app)
 
+    def identify():
+        from app.services import identify as ident
+        return ident.status()
+
+    def identify_error():
+        from app.services import identify as ident
+        return ident.last_error()
+
     return {
         "now": _iso(datetime.utcnow()),
         "version": app.config.get("APP_VERSION"),
@@ -218,6 +229,8 @@ def build_status() -> dict:
         "next_runs": _section(errors, "next_runs", next_runs, {}),
         "events": _section(errors, "events", events, []),
         "alerts": _section(errors, "alerts", alerts, []),
+        "identify": _section(errors, "identify", identify),
+        "identify_error": _section(errors, "identify_error", identify_error),
         "errors": errors,
     }
 
@@ -285,8 +298,9 @@ def status():
 
 @api_bp.route("/devices", methods=["GET"])
 def devices():
+    from app.services import identify
     try:
-        return jsonify({"devices": devices_snapshot()})
+        return jsonify({"devices": devices_snapshot(), "identify": identify.status()})
     except Exception as exc:
         logger.exception("devices snapshot failed")
         return err(f"cannot read the dock: {exc}", 500)
@@ -417,6 +431,72 @@ def forget_drive(drive_id: int):
     event("WARNING", "DRIVE_FORGOTTEN", f"{name} and its night records were removed from the catalog",
           drive=name)
     return jsonify({"ok": True, "deleted": drive_id})
+
+
+# ── Identify / "Which drive do I take?" ─────────────────────────────────
+
+MAX_DEVICE_KEY = 512
+
+
+@api_bp.route("/identify", methods=["GET"])
+def identify_status():
+    from app.services import identify
+    return jsonify({"identify": identify.status(), "last_error": identify.last_error()})
+
+
+@api_bp.route("/identify", methods=["POST"])
+def identify_start():
+    """Blink a bay's light (read-only): {"device_key": ...} or {"drive_id": ...}, optional
+    "seconds" (1-300, default IDENTIFY_SECONDS). Stops any other identify first."""
+    from app.services import drive_manager, identify
+    body = _body()
+    seconds = body.get("seconds")
+    if seconds in (None, ""):
+        seconds = None
+    elif isinstance(seconds, bool) or not isinstance(seconds, int):
+        return err(f"seconds must be a whole number from {identify.SECONDS_MIN} to {identify.SECONDS_MAX}")
+    if body.get("drive_id") not in (None, ""):
+        drive_id = _as_id(body.get("drive_id"))
+        if drive_id is None:
+            return err("invalid drive_id")
+        drive, e = _get_drive(drive_id)
+        if e:
+            return e
+        if not drive.present:
+            return err(f"{drive.name} is not in the dock", 409)
+        dev = next((d for d in drive_manager.current_devices() if d.get("drive_id") == drive.id), None)
+        if dev is None:
+            return err(f"{drive.name} is not in the last dock check; try again in a few seconds", 409)
+        key = dev["key"]
+    else:
+        key = body.get("device_key")
+        if not isinstance(key, str) or not key or len(key) > MAX_DEVICE_KEY:
+            return err("device_key or drive_id is required")
+    try:
+        st = identify.start_identify(_app(), key, seconds=seconds, client=request.remote_addr)
+    except identify.IdentifyError as exc:
+        return err(str(exc), exc.code)
+    return jsonify({"identify": st, "message": f"{st['label']} is blinking for {st['seconds']} s"})
+
+
+@api_bp.route("/identify/stop", methods=["POST"])
+def identify_stop():
+    from app.services import identify
+    stopped = identify.stop_identify(f"stopped from the web page by {request.remote_addr}")
+    return jsonify({"ok": True, "stopped": stopped, "identify": None,
+                    "message": f"{stopped['label']} stopped blinking" if stopped else "Nothing was blinking"})
+
+
+@api_bp.route("/take-suggestion", methods=["GET"])
+def take_suggestion():
+    """Which drive to take off-site now, and why; or why no drive qualifies."""
+    from app.services import take
+    try:
+        return jsonify(take.suggest(_app()))
+    except Exception as exc:
+        db.session.rollback()
+        logger.exception("take suggestion failed")
+        return err(f"cannot work out which drive to take: {exc}", 500)
 
 
 # ── Devices: initialize ──────────────────────────────────────────────────

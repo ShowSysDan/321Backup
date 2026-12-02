@@ -3,6 +3,7 @@
 {% block title %}Drives — 321Backup{% endblock %}
 
 {% block content %}
+{% include "_identify_banner.html" %}
 <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
   <h2 class="mb-0 me-auto"><i class="bi bi-device-ssd me-2 text-secondary"></i>Drives</h2>
   <span class="badge bg-success">{{ drives | selectattr('present') | list | length }} in dock</span>
@@ -53,6 +54,9 @@
                       data-drive-name="{{ d.name }}" title="Sync now" {% if d.busy %}disabled{% endif %}><i class="bi bi-arrow-repeat"></i></button>
               <button class="btn btn-xs btn-outline-info" data-drive-action="scrub" data-drive-id="{{ d.id }}"
                       data-drive-name="{{ d.name }}" title="Verify files" {% if d.busy %}disabled{% endif %}><i class="bi bi-shield-check"></i></button>
+              <button class="btn btn-xs btn-outline-light" data-drive-action="identify" data-drive-id="{{ d.id }}"
+                      data-drive-name="{{ d.name }}" title="Identify: blink this drive's bay light (reads only)"
+                      {% if d.busy %}disabled{% endif %}><i class="bi bi-lightbulb"></i></button>
               <button class="btn btn-xs btn-outline-secondary" data-drive-action="eject" data-drive-id="{{ d.id }}"
                       data-drive-name="{{ d.name }}" title="Eject" {% if d.busy %}disabled{% endif %}><i class="bi bi-eject"></i></button>
               {% else %}

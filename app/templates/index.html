@@ -30,6 +30,18 @@
 
 <div id="status-errors" class="alert alert-danger py-2 small mb-3 d-none"></div>
 
+{% include "_identify_banner.html" %}
+
+<!-- Which drive do I take? -->
+<div class="card tile mb-3">
+  <div class="card-header d-flex flex-wrap align-items-center gap-2">
+    <i class="bi bi-bag-check text-success"></i><strong>Going home?</strong>
+    <small class="text-secondary d-none d-md-inline">Pick the drive to take off-site and make its light blink</small>
+    <button class="btn btn-success btn-sm ms-auto" id="btn-take"><i class="bi bi-question-circle me-1"></i>Which drive do I take?</button>
+  </div>
+  <div class="card-body d-none" id="take-result"></div>
+</div>
+
 <!-- Dock -->
 <div class="card tile mb-3">
   <div class="card-header d-flex align-items-center gap-2">

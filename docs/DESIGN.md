@@ -123,7 +123,8 @@ is logged with the client address.
 `DRIVE_EXCLUDE`=`` (comma list of serials or /dev names never touched);
 `DRIVE_ALLOWED_MODELS`=`` / `DRIVE_ALLOWED_PATHS`=`` (dock pin; empty = any USB disk);
 `DRIVE_POLL_SECONDS`=10; `INSERT_SETTLE_SECONDS`=30;
-`RESERVE_PERCENT`=10; `FULL_READ_VERIFY` bool true [.env] (copies and scrubs; the source check always full-reads).
+`RESERVE_PERCENT`=10; `IDENTIFY_SECONDS`=30 (1..300); `IDENTIFY_ON_MS`=500 and `IDENTIFY_OFF_MS`=3000
+(100..5000) (§5.13); `FULL_READ_VERIFY` bool true [.env] (copies and scrubs; the source check always full-reads).
 
 **Schedule** — `DAILY_SYNC_TIME`=`03:30`; `SYNC_ON_INSERT` bool true; `JOB_STUCK_HOURS`=6;
 `SCRUB_INTERVAL_DAYS`=30.
@@ -166,7 +167,8 @@ Drive(id PK, uuid str36 unique   # from /.321backup/drive.json, generated at ini
       unsafe_removal_at, unsafe_removal_detail,   # left the dock while not safe to remove (§8.2)
       repair_nights text(json),  # {night: "write"|"delete"} a job was touching (old form: list = write);
                                  # the repair job re-verifies written ones and finishes deleting the others
-      fsck_problem text, last_fsck_at)            # e2fsck -p left errors: drive not used until fixed
+      fsck_problem text, last_fsck_at,            # e2fsck -p left errors: drive not used until fixed
+      inserted_at)               # last absent→present transition (poll) or initialize; take.py rotates by it
 
 AppState(key PK, value, updated_at)   # install_id (fallback), last_daily_sync_at
 
@@ -482,6 +484,64 @@ because a job for it is still running. `problem()` / `restart()` serve the watch
 
 ---
 
+### 5.13 `identify.py` and `take.py` (0.2.3)
+
+The dock has no enclosure/SES interface, so bay lights cannot be set; reading a disk
+lights its bay. `identify.start_identify(app, device_key, seconds=None, client=None)`
+runs `backend.identify_process(dev, seconds, on_ms, off_ms)`: linux →
+`sudo -n 321backup-helper identify <disk> <seconds> <on_ms> <off_ms>` via `Popen`
+(`start_new_session=True`, so sudo relays SIGTERM; stdout piped for the helper's
+"blinking" line, stderr piped, read on reap); sim → None, the state is only recorded.
+One identify at a time (a new one stops the old). The state is published as
+`starting` BEFORE the helper starts, so `stop_*` during the helper's checks stops it;
+start then waits (≤ 6 s) for "blinking" or exit (a process without a stdout pipe gets
+1.5 s), re-runs the busy check, and only then clears `starting`. 429 while a start is
+in progress or within `MIN_START_INTERVAL` (2 s) of the last one. Expiry uses
+`time.monotonic()`. The state is a module global: gunicorn runs `--workers 1`.
+Refused (`IdentifyError`, 409) when the device is `outside_dock`, or its drive has a
+running/queued job, is mounted (`drive_manager.is_mounted`), or an initialize job
+targets the device. Stopped by `stop_for_drive` in `drive_manager.mounted()` (any
+holder), `stop_for_job` in `jobs.run_job_now` (job.drive_id, or initialize's
+device_key), `check_poll` in every dock poll (device gone, its drive in the busy
+set, or a queued/running initialize job for the device) and `atexit` (`shutdown`). Stopping SIGTERMs sudo and waits ≤ 3 s, then SIGKILLs
+sudo (the helper then ends by itself within `seconds`). A finished helper is reaped by
+`status()` / the poll; no thread is started. INFO `DRIVE_IDENTIFY` with `client`
+(persisted at most once a minute). A helper that exits non-zero after "blinking" sets
+`last_error()` (10 min; `/api/status` `identify_error`) and logs WARNING
+`DRIVE_IDENTIFY_FAILED`.
+
+Helper verb `identify` (read-only): validates `valid_disk`, integer bounds
+(1..300 s, 100..5000 ms), block device of TYPE disk, `refuse_if_protected`,
+`check_dock_disk`, size from `/sys/block/<disk>/size` — under the helper flock, which
+identify waits for at most 3 s (else "another drive operation … try again in a
+minute") — records the disk identity (`stat %t:%T`, `/sys/block/<disk>/diskseq`, lsblk
+SERIAL), prints `blinking`, releases the lock (`flock -u 9; exec 9>&-`) and loops at
+most ceil(seconds·1000 / (on+off)) cycles, timed by `/proc/uptime` (monotonic). Before
+each ON phase: still a block device, same identity, `mounts_on_disk` empty — else it
+stops (exit 0). ON = `timeout -k 2 <rest of phase, ≤ on_ms>
+dd if=<disk> of=/dev/null bs=1M iflag=direct skip=<random MiB> count=<≤4096> status=none`
+until the phase ends; OFF = `sleep off_ms`. Every child runs in the background and the
+loop `wait`s for it, so a trapped TERM/INT/HUP interrupts the wait, kills the child and
+ends the loop (no stray dd); an EXIT trap kills any child left. A disk that vanishes
+ends the loop; three read failures in a row fail it.
+
+`take.suggest(app)` (GET /api/take-suggestion): over present Drive rows, a drive
+qualifies when no job runs on it, its dock device kind is `drive`, no job is queued for
+it, it is not busy/mounted, `needs_repair` is false, no `fsck_problem`, no
+`prune_hold`, `last_sync_status != failed`, it holds an ok night and its newest night
+row is ok, and it was not inserted less than `INSERT_SETTLE_SECONDS` + 15 s ago while
+`SYNC_ON_INSERT` (or a repair) is due. Sort key: (not up to date, `inserted_at` or
+epoch, name), where up to date = newest ok night ≥ newest valid present SourceNight.
+"Longest in the dock" is only claimed when the winner's `inserted_at` is set and
+differs from the runner-up's. If the winner is stale but a present drive excluded only
+for a temporary reason (job running/queued, mounted, not polled yet, just inserted)
+holds the newest night, `wait_for` names it and the reason says to wait (the UI does
+not auto-blink). Otherwise a stale winner gets a warning. When no other present drive
+can receive tonight's copy (kind `drive`, no `fsck_problem`, last sync not failed),
+a "leaves nothing to copy tonight" warning is added. Returns
+`{drive: {id, name, bay, device_key, dev_path, newest_night, inserted_at, up_to_date} | null,
+source_newest, present, reason, warnings[], others[{drive_id, name, bay, ok, newest_night, reason}]}`.
+
 ## 6. HTTP surface
 
 Pages: `/` dashboard · `/drives` · `/drives/<id>` · `/nights` (coverage matrix night × drive) ·
@@ -508,6 +568,13 @@ POST /api/devices/initialize          {device_key, name, confirm, force?, confir
 POST /api/devices/adopt               {device_key, name, confirm} register an 'adoptable' device (name typed twice)
 POST /api/devices/accept              {device_key, confirm=<drive name>} resolve an identity conflict
                                       (refused while the recorded drive itself is in the dock)
+GET  /api/identify                    {identify: status|null, last_error}
+POST /api/identify                    {device_key | drive_id, seconds?} blink that bay (read-only); 409 busy
+POST /api/identify/stop               stop the blink
+GET  /api/take-suggestion             "Which drive do I take?" (see 5.13)
+                                      429 while a start is in progress / < 2 s after the last one
+                                      /api/status has "identify" and "identify_error"; /api/devices has "identify" and a
+                                      per-device "identifying" flag
 GET  /api/nights                      source nights + per-drive presence
 POST /api/source/check                → job
 GET  /api/jobs?limit=&kind=, /api/jobs/<id>?after_log_id=   job + incremental log

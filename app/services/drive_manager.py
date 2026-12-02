@@ -472,6 +472,9 @@ def mounted(app, drive, *, holder: str = "job", cancel_cb=None,
     """
     if holder not in HOLDERS:
         raise ValueError(f"invalid mount holder {holder!r}")
+    # A blinking light (identify) never competes with real work on the drive.
+    from app.services import identify
+    identify.stop_for_drive(drive.id, f"{drive.name} is being mounted ({holder})")
     backend = get_backend(app)
     drive_id = drive.id
     deadline = time.monotonic() + max(0.0, float(wait_seconds))
@@ -1070,6 +1073,7 @@ def _poll(app) -> None:
                 busy = busy or active.id in busy_ids or active.id in mounted_ids
                 if not active.present:
                     inserted.append(active)
+                    active.inserted_at = now     # "Which drive do I take?" rotates by this
                 elif startup and active.id not in busy_ids:
                     inserted.append(active)
                     found_at_start.add(active.id)
@@ -1139,6 +1143,11 @@ def _poll(app) -> None:
 
     if removed:
         forget_unmounted_stale(app, present_keys)
+    try:
+        from app.services import identify
+        identify.check_poll(present_keys, set(busy_ids) | mounted_ids)
+    except Exception:
+        logger.exception("identify check failed")
     for drive, unsafe in removed:
         if unsafe:
             event("ERROR", "DRIVE_REMOVED_UNSAFELY",
@@ -1354,7 +1363,8 @@ def run_initialize(ctx, device_key: str, name: str, notes: str = "", force: bool
         new = _wait_for_321(backend, device_key, fs_label_for(name), ctx)
         drive = Drive(uuid=str(uuidlib.uuid4()), name=name, fs_uuid=new.fs_uuid, serial=new.serial,
                       model=new.model, first_seen=datetime.utcnow(), last_seen=datetime.utcnow(),
-                      present=True, device_path=new.dev_path, bay=new.bay, notes=notes or "")
+                      present=True, device_path=new.dev_path, bay=new.bay, notes=notes or "",
+                      inserted_at=datetime.utcnow())
         path = backend.mount(new)
         try:
             write_marker(path, drive)

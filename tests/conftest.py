@@ -56,6 +56,10 @@ def _reset_module_state() -> None:
             break
     jobs._cancel_flags.clear()
     jobs._current_job_id = None
+    from app.services import identify
+    identify.shutdown()
+    identify._last_error = None
+    identify._last_start = identify._last_event = -1e9
 
 
 # ── PostgreSQL ───────────────────────────────────────────────────────────

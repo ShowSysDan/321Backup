@@ -24,8 +24,15 @@ Jobs run **one at a time**. A job queued behind a long copy waits; it is not stu
 
 ## Swapping drives (grab-and-go)
 
-1. Look at the dashboard dock panel. A drive whose badge says **safe to remove** is
-   not mounted and no job is using or waiting for it. Pull it at any time.
+1. Press **Which drive do I take?** on the dashboard. It shows the drive's name and bay
+   in large letters and makes that bay's light blink slowly (a ~1 s flash about every 4 s, for
+   30 s). Pull the SSD whose light flashes slowly, once every few seconds (a drive that is
+   copying flickers fast instead). **Stop blinking** ends it early. If it says to wait
+   for another drive, that drive holds the newest night and will be free soon: ask
+   again when it is done. (See
+   [Finding a drive](#finding-a-drive) for how it chooses.) Any drive whose badge says
+   **safe to remove** may be pulled at any time: it is not mounted and no job is using
+   or waiting for it.
 2. If a drive is **busy** (sync, scrub or restore running), wait, or cancel the job
    on its job page. The drive is unmounted as soon as the job stops. **Eject** on
    the drive's row unmounts a drive that was left mounted, for example by hand.
@@ -67,6 +74,57 @@ is only listed:
 
 Retiring a drive: unplug it, then use **Forget** on its page. This removes only its
 records; the SSD itself is untouched.
+
+## Finding a drive
+
+The dock cannot switch its bay lights on or off for us, but a bay's activity light
+comes on while its SSD is being read. **Identify** (light-bulb button on each dock card,
+on the Drives page and on a drive's page, also on blank and foreign SSDs) uses that: the
+privileged helper reads from the SSD continuously for `IDENTIFY_ON_MS` (500 ms; the dock
+keeps its light on for about 1 s at minimum), then pauses for `IDENTIFY_OFF_MS` (3000 ms, light off), for `IDENTIFY_SECONDS`
+(30 s). It reads with `dd if=/dev/sdX of=/dev/null iflag=direct` from random places on
+the SSD and never writes anything.
+
+* One bay blinks at a time; a new Identify stops the previous one.
+* A drive that is copying, waiting for a job or mounted is not blinked (*Blue-1 is
+  copying right now — its light is already busy*). A blink stops by itself when a job
+  starts on or mounts that drive, when a job is queued for it, when the SSD is pulled,
+  and when 321Backup stops. It never holds up a mount or an unmount of another drive.
+* Before every "on" phase the helper checks that the SSD is still the same disk
+  (device number, kernel disk sequence number, serial) and that nothing on it is
+  mounted; otherwise it stops by itself, even if 321Backup lost track of it.
+* It times the blink with the system's uptime clock, so a clock change cannot make it
+  run longer than `IDENTIFY_SECONDS`.
+* If another drive operation holds the helper lock (mount, filesystem check,
+  initialize), Identify gives up after 3 s with *try again in a minute*.
+* A second Identify within 2 s is refused (*try again in a few seconds*), so the page
+  cannot be flooded.
+* Each blink is logged as `DRIVE_IDENTIFY` with the address of the browser that asked
+  (at most one stored event a minute; syslog gets all). A blink that ends early is
+  logged as `DRIVE_IDENTIFY_FAILED` and shown in the yellow bar on the dashboard.
+
+**Which drive do I take?** picks among the registered drives in the dock that are safe
+to remove and healthy (no job on or queued for it, not mounted, no repair or filesystem
+problem pending, last sync not failed, pruning not paused, newest copy good). It
+prefers a drive holding headset's newest valid night, and among those the one that has
+been in the dock the longest, so the drives take turns and a drive that just came back
+stays for tonight's copy. A drive plugged in less than `INSERT_SETTLE_SECONDS` + 15 s
+ago is skipped, because its insert copy is about to start. If a drive holding the
+newest night is only busy (copying, verifying, mounted, just plugged in), it says to
+wait for that drive and does not blink anything. With no up-to-date drive it offers the
+best older one with a warning; with none at all it lists why for each drive. Taking the
+last drive that could receive tonight's copy is allowed, with a warning.
+
+**Tuning the blink** (Settings → Drives). Try values by hand first, with the SSD in the
+dock and no job using it (`lsblk -o NAME,SERIAL,LABEL,SIZE` to find `sdX`):
+
+```bash
+sudo /usr/local/sbin/321backup-helper identify /dev/sdX 20 500 3000    # 20 s, 500 ms on, 3000 ms off
+```
+
+Ctrl-C stops it. If the light flickers off during the "on" part, raise
+`IDENTIFY_ON_MS`; if the blink is hard to spot, shorten both. The limits are 100–5000 ms
+and 1–300 s; the helper refuses anything else.
 
 ## Drive removed too early
 
@@ -247,6 +305,9 @@ reason(s). The most common ones, and what clears them:
 | Banner *invalid settings in .env* | A `.env` value with a comment on the same line (systemd keeps it as part of the value) | Put the comment on its own line, restart. |
 | Banner *full-read verify is off* | `FULL_READ_VERIFY=false` in `.env` | Remove it (or set `true`) unless you are testing, restart. |
 | Every night **unknown** after a log rotation | logrotate re-created `/var/log/pg-refresh.log` without the ACL | Re-run `sudo ./install.sh`; it prints the line to add to the logrotate rule (`create 0644 root root` or a `postrotate` `setfacl`). |
+| **Identify** says the drive is busy | A job is using or waiting for that drive, or it is mounted | Wait for the job; the light is already flickering with the copy. |
+| **Identify** says *try again in a minute* | Another drive operation (mount, filesystem check, initialize) holds the helper lock | Wait for it to finish and press Identify again. |
+| **Identify** shows no blinking light | The helper refused the disk (not USB, not on the pinned dock: the error is shown at once), the blink ended early (yellow bar on the dashboard), or the on/off times do not suit the dock's light | Try `sudo /usr/local/sbin/321backup-helper identify /dev/sdX 20 1500 1000` by hand and raise `IDENTIFY_ON_MS`. |
 | Jobs stuck in **queued** after a restart | Not possible: jobs left over from a previous run are marked failed at start-up (`JOB_INTERRUPTED`) | Drives in the dock are repaired and synced automatically; start other jobs again. |
 | `HOLD_LEFT_SET` / `HOLD_STILL_SET` at start-up | The 02:00 refresh hold is still set (a restore that set it was interrupted) | Finish the recovery, then **Release hold** on the dashboard. It is never released automatically. |
 

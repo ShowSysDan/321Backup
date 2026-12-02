@@ -17,6 +17,19 @@
 #                                                       that called sudo). The disk must still
 #                                                       report exactly that serial and size. Without
 #                                                       erase-foreign the disk must be really empty.
+#   321backup-helper identify <disk> <seconds> <on_ms> <off_ms>
+#                                                       READ-ONLY "find this bay": blink the dock's activity
+#                                                       light of <disk> (/dev/sdX, whole disk) for <seconds>
+#                                                       (1-300): on_ms (100-5000) of continuous O_DIRECT reads
+#                                                       (dd if=<disk> of=/dev/null), then off_ms (100-5000) of
+#                                                       no I/O, repeated. Never writes. Any USB disk on the
+#                                                       pinned dock (blank and foreign ones too). The checks
+#                                                       run under the helper lock (waiting at most 3 s for it,
+#                                                       else it fails at once); then it prints "blinking" on
+#                                                       stdout, releases the lock and blinks without it. Before
+#                                                       every ON phase it re-checks the disk and stops when the
+#                                                       disk was replaced or something on it is mounted.
+#                                                       SIGTERM/SIGINT/SIGHUP stop it at once.
 #
 # Every argument is validated here; the caller is not trusted (the web app has no
 # login). Rules enforced for every verb that touches a device:
@@ -40,10 +53,12 @@ readonly LOCK_FILE=/run/321backup-helper.lock
 readonly MOUNT_OPTS=noatime,nodev,nosuid,noexec
 readonly CONF=/etc/321backup/helper.conf
 readonly MARKER_MAX=65536
+readonly SYS_BLOCK=/sys/block
+readonly IDENTIFY_BS_MIB=1             # dd bs=1M, the block size tested on the dock
 
 log()  { logger -t "$TAG" -- "$*" 2>/dev/null || true; }
 die()  { log "REFUSED/FAILED: $*"; echo "321backup-helper: $*" >&2; exit 1; }
-usage() { die "usage: $0 probe <fsdev> | mount <fsdev> <mountdir> | umount <mountdir> | fsck <fsdev> | init <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign]"; }
+usage() { die "usage: $0 probe <fsdev> | mount <fsdev> <mountdir> | umount <mountdir> | fsck <fsdev> | init <disk> <name> <owner> <serial|-> <size_bytes> [erase-foreign] | identify <disk> <seconds> <on_ms> <off_ms>"; }
 
 # ── validation helpers ───────────────────────────────────────────────────
 
@@ -59,6 +74,9 @@ caller_user() {
     [[ -n "$u" && "$u" != root ]] && valid_owner "$u" && echo "$u"
     return 0
 }
+is_block()   { [[ -b "$1" ]]; }
+# Integer in [lo, hi], plain decimal digits only (no sign, no leading zero, no spaces).
+int_in()     { [[ "$1" =~ ^[1-9][0-9]{0,5}$ ]] && (( $1 >= $2 && $1 <= $3 )); }
 valid_mountdir() {
     [[ "$1" =~ ^/mnt/321backup/[A-Za-z0-9][A-Za-z0-9-]{0,127}$ ]]
 }
@@ -438,6 +456,131 @@ do_init() {
     log "init: $disk ready as $label (root owned by $owner)"
 }
 
+# ── identify: blink a bay's activity light by reading (never writing) ────
+
+# Monotonic milliseconds (/proc/uptime, 10 ms steps): a clock step (NTP, RTC) cannot stretch a blink.
+now_ms() { local up _; read -r up _ < /proc/uptime; up=${up/./}; echo $(( 10#$up * 10 )); }
+ms_arg() { printf '%d.%03d' $(( $1 / 1000 )) $(( $1 % 1000 )); }   # 1500 -> 1.500 (for timeout/sleep)
+
+# Identity of whole disk $1 (/dev/sdX) named $2 (sdX): device number, kernel diskseq (5.15+:
+# new for every disk that appears, even under a reused name) and serial.
+disk_identity() {
+    local num seq serial
+    num=$(stat -Lc %t:%T -- "$1" 2>/dev/null || true)
+    seq=$(cat "$SYS_BLOCK/$2/diskseq" 2>/dev/null || true)
+    serial=$(trim "$(lsblk -dno SERIAL "$1" 2>/dev/null || true)")
+    echo "$num/$seq/$serial"
+}
+
+# Validation part: runs under the helper lock. Prints the disk size in MiB.
+check_identify() {
+    local disk=$1 secs=$2 on_ms=$3 off_ms=$4 dname type sectors
+    valid_disk "$disk" || die "invalid disk '$disk' (whole disk /dev/sdX or /dev/nvmeXnY expected)"
+    int_in "$secs" 1 300 || die "invalid seconds '$secs' (1-300)"
+    int_in "$on_ms" 100 5000 || die "invalid on_ms '$on_ms' (100-5000)"
+    int_in "$off_ms" 100 5000 || die "invalid off_ms '$off_ms' (100-5000)"
+    is_block "$disk" || die "$disk is not a block device"
+    type=$(trim "$(lsblk -ndo TYPE "$disk" 2>/dev/null || true)")
+    [[ "$type" == disk ]] || die "$disk is not a disk (${type:-unknown})"
+    dname=$(basename "$disk")
+    refuse_if_protected "$dname"
+    check_dock_disk "$dname"
+    sectors=$(cat "$SYS_BLOCK/$dname/size" 2>/dev/null || true)
+    [[ "$sectors" =~ ^[0-9]{1,20}$ ]] || die "cannot read the size of $disk"
+    (( sectors >= 2048 * 64 )) || die "$disk is too small to identify (${sectors} sectors)"
+    echo $(( sectors / 2048 ))
+}
+
+# Blink part: runs WITHOUT the helper lock (mount/umount must not wait 30 s for a light),
+# so before every ON phase it checks again that the disk is the one validated (same
+# identity) and that nothing on it is mounted; otherwise it stops. It also stops after
+# the number of on/off cycles that fit in <seconds>, whatever the clock does.
+# ON phase: dd reads from a random offset until the phase time is up (timeout ends it);
+# OFF phase: sleep. Each dd/sleep runs in the background and the loop waits for it, so a
+# trapped SIGTERM/SIGINT/SIGHUP interrupts the wait at once, kills the child and ends the
+# loop: nothing is left running. sudo relays SIGTERM to this script when the caller runs
+# it in its own session (the app starts it with start_new_session=True).
+IDENTIFY_STOP=0
+IDENTIFY_CHILD=""
+identify_stop() {
+    IDENTIFY_STOP=1
+    if [[ -n "$IDENTIFY_CHILD" ]]; then kill -TERM "$IDENTIFY_CHILD" 2>/dev/null || true; fi
+}
+identify_cleanup() {
+    if [[ -n "$IDENTIFY_CHILD" ]]; then
+        kill -TERM "$IDENTIFY_CHILD" 2>/dev/null || true
+        wait "$IDENTIFY_CHILD" 2>/dev/null || true
+        IDENTIFY_CHILD=""
+    fi
+}
+run_child() {   # run "$@" in the background and wait for it; returns its exit code
+    local rc=0
+    "$@" &
+    IDENTIFY_CHILD=$!
+    # A signal that came just before $! was known could not kill the child: do it now.
+    if (( IDENTIFY_STOP )); then kill -TERM "$IDENTIFY_CHILD" 2>/dev/null || true; fi
+    wait "$IDENTIFY_CHILD" || rc=$?
+    # Only a trapped signal (which sets IDENTIFY_STOP) interrupts wait before the child
+    # is reaped: then make sure it ends and reap it. Otherwise it is reaped already, so
+    # its pid is never signalled again.
+    if (( IDENTIFY_STOP )); then
+        kill -TERM "$IDENTIFY_CHILD" 2>/dev/null || true
+        wait "$IDENTIFY_CHILD" 2>/dev/null || true
+    fi
+    IDENTIFY_CHILD=""""
+    return "$rc"
+}
+
+do_identify_blink() {
+    local disk=$1 secs=$2 on_ms=$3 off_ms=$4 size_mib=$5 ident=$6 dname end now phase_end span max_skip skip rc
+    local fails=0 cycles=0 max_cycles
+    trap identify_stop TERM INT HUP
+    trap identify_cleanup EXIT
+    dname=$(basename "$disk")
+    log "identify: blinking $disk for ${secs}s (on ${on_ms} ms, off ${off_ms} ms), read-only"
+    end=$(( $(now_ms) + secs * 1000 ))
+    max_cycles=$(( (secs * 1000 + on_ms + off_ms - 1) / (on_ms + off_ms) ))
+    # Read at most 4 GiB per dd: plenty for one ON phase at USB speed.
+    span=$(( size_mib < 4096 ? size_mib / 2 : 4096 ))
+    max_skip=$(( size_mib - span ))
+    while (( ! IDENTIFY_STOP )); do
+        now=$(now_ms)
+        (( now < end && cycles < max_cycles )) || break
+        cycles=$(( cycles + 1 ))
+        is_block "$disk" || { log "identify: $disk is gone; stopped"; return 0; }
+        [[ "$(disk_identity "$disk" "$dname")" == "$ident" ]] \
+            || { log "identify: $disk is now another disk; stopped"; return 0; }
+        [[ -z "$(mounts_on_disk "$dname")" ]] \
+            || { log "identify: something on $disk was mounted; stopped"; return 0; }
+        # ON: continuous reads until the phase is over.
+        phase_end=$(( now + on_ms < end ? now + on_ms : end ))
+        while (( ! IDENTIFY_STOP )); do
+            now=$(now_ms)
+            (( now < phase_end )) || break
+            skip=$(( ((RANDOM << 15) | RANDOM) % (max_skip + 1) ))
+            rc=0
+            # -k: a dd that ignores SIGTERM is killed 2 s later.
+            run_child timeout -k 2 -s TERM "$(ms_arg $(( phase_end - now < on_ms ? phase_end - now : on_ms )))" \
+                dd if="$disk" of=/dev/null bs="${IDENTIFY_BS_MIB}M" iflag=direct \
+                   skip="$skip" count="$span" status=none 2>/dev/null || rc=$?
+            if (( rc != 0 && rc != 124 && ! IDENTIFY_STOP )); then
+                is_block "$disk" || { log "identify: $disk is gone; stopped"; return 0; }
+                fails=$(( fails + 1 ))
+                (( fails < 3 )) || die "identify: cannot read $disk (dd exit $rc)"
+                break
+            fi
+            fails=0
+        done
+        (( IDENTIFY_STOP )) && break
+        now=$(now_ms)
+        (( now < end )) || break
+        # OFF: no I/O.
+        run_child sleep "$(ms_arg $(( off_ms < end - now ? off_ms : end - now )))" || true
+    done
+    if (( IDENTIFY_STOP )); then log "identify: $disk stopped by a signal"; else log "identify: $disk done"; fi
+    return 0
+}
+
 # ── main ─────────────────────────────────────────────────────────────────
 
 if [[ "${1:-}" == check-pin ]]; then
@@ -457,7 +600,12 @@ verb=$1; shift
 read_conf
 
 exec 9>"$LOCK_FILE"
-flock -w 120 9 || die "another 321backup-helper is running"
+if [[ "$verb" == identify ]]; then
+    # A light must not wait minutes behind an initialize or fsck: fail fast instead.
+    flock -w 3 9 || die "another drive operation (mount, check or initialize) is running; try again in a minute"
+else
+    flock -w 120 9 || die "another 321backup-helper is running"
+fi
 
 case "$verb" in
     probe)  [[ $# -eq 1 ]] || usage; do_probe "$1" ;;
@@ -465,5 +613,16 @@ case "$verb" in
     umount) [[ $# -eq 1 ]] || usage; do_umount "$1" ;;
     fsck)   [[ $# -eq 1 ]] || usage; do_fsck "$1" ;;
     init)   [[ $# -eq 5 || $# -eq 6 ]] || usage; do_init "$@" ;;
+    identify)
+        [[ $# -eq 4 ]] || usage
+        size_mib=$(check_identify "$@")
+        ident=$(disk_identity "$1" "$(basename "$1")")
+        # Validated under the lock; release it before blinking so mount/umount/probe of
+        # the other drives never wait for a light. "blinking" tells the app the checks passed.
+        flock -u 9
+        exec 9>&-
+        echo blinking
+        do_identify_blink "$@" "$size_mib" "$ident"
+        ;;
     *)      usage ;;
 esac

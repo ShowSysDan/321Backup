@@ -50,6 +50,7 @@ working while the test cluster is broken or being rebuilt.
 * [First-time setup](#first-time-setup)
 * [Preparing SSDs](#preparing-ssds)
 * [Daily operation](#daily-operation)
+* [Finding a drive: Identify and Which drive do I take?](#finding-a-drive-identify-and-which-drive-do-i-take)
 * [Patch the 02:00 refresh script](#patch-the-0200-refresh-script)
 * [Weekly verify restore](#weekly-verify-restore)
 * [Recovery restore](#recovery-restore)
@@ -119,7 +120,8 @@ What it does, step by step:
    mode 0600, owned by you.
 5. Installs the privileged helper `deploy/321backup-helper` as
    `/usr/local/sbin/321backup-helper` (root:root 0755). It does the few things that need
-   root: read a drive's marker, mount, unmount, check (`e2fsck -p`) and initialize. It
+   root: read a drive's marker, mount, unmount, check (`e2fsck -p`), initialize, and
+   blink a bay's light by reading from its SSD (identify, read-only). It
    validates every argument and only touches USB disks. It also creates
    `/etc/321backup/helper.conf` (the dock pin, empty at first) and
    `/etc/321backup/install-id` (written into every drive this installation initializes).
@@ -270,9 +272,11 @@ it. You can pull it at any time. A drive marked **busy** is being synced, checke
 restored from: wait, or cancel the job on its page. **Eject** unmounts a drive that was
 left mounted.
 
-**Grab-and-go.** At the end of the day pull a drive that is *safe to remove* and take it
-off-site. Bring back the drive that was away and plug it in: 30 s later it is synced
-with every night it missed that headset still has.
+**Grab-and-go.** At the end of the day press **Which drive do I take?** on the dashboard:
+it names the drive and its bay and makes that bay's light blink slowly, about once a
+second (a drive that is copying flickers fast instead). Pull that SSD and take it off-site. Bring back the drive that was away and plug it in: 30 s later it is
+synced with every night it missed that headset still has. See
+[Finding a drive](#finding-a-drive-identify-and-which-drive-do-i-take).
 
 Pulling a drive that is in use is reported loudly (red banner on every page, ERROR
 `DRIVE_REMOVED_UNSAFELY` in syslog, Kuma DOWN). Put it back and it is checked and
@@ -282,6 +286,75 @@ Jobs run **one at a time**. A job queued behind a long copy is waiting, not stuc
 
 More detail (status meanings, Kuma messages, manual repairs):
 [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
+---
+
+## Finding a drive: Identify and Which drive do I take?
+
+The dock has four identical bays, and the dock gives the computer no way to switch its
+lights on or off. But a bay's activity light comes on whenever its SSD is read. So to
+show you a bay, 321Backup **reads** from that SSD in a slow rhythm: about 1 second of
+continuous reading (light on), then 1 second with no reading (light off), for 30 seconds.
+It only ever reads; nothing on the SSD is written or changed.
+
+**Identify.** Every drive card on the dashboard, every drive on the **Drives** page and
+each drive's own page has an **Identify** button (light bulb). So do the blank and
+foreign SSDs in the dock panel, so you can find the blank SSD before you initialize it.
+While a bay blinks, the dashboard, the Drives page and the drive's page show a blue
+*Blinking* bar with **Stop blinking**, and the bay's card shows *blinking*. If a blink
+ends early (for example the SSD could not be read), the bar turns yellow and says why.
+
+* Only one bay blinks at a time: pressing Identify on another drive stops the first.
+* It never gets in the way of a backup. A drive that is copying, waiting for a job, or
+  mounted is not blinked ("Blue-1 is copying right now — its light is already busy").
+  A blink stops by itself when a job starts on or mounts that drive, when the drive is
+  pulled out, and when 321Backup stops. The helper also checks before every "on" phase
+  that the SSD is still the same one and that nothing on it is mounted.
+* If another drive operation (a mount, a filesystem check, an initialize) is running,
+  Identify answers "try again in a minute" instead of waiting.
+* Pressing Identify again within 2 seconds is answered "try again in a few seconds".
+
+**Which drive do I take?** The button at the top of the dashboard picks the drive to take
+off-site now, shows its name and bay in large letters, and starts the slow blink on that
+bay. Take that SSD; nothing needs to be ejected. It picks among the registered drives in
+the dock that are safe to remove right now and healthy (no job on them, not mounted, no
+repair or filesystem problem pending, last sync not failed, pruning not paused, newest
+copy good):
+
+1. a drive that holds headset's newest valid night (up to date) comes first;
+2. among those, the drive that has been in the dock the **longest**, so drives take
+   turns and the one that just came back stays to receive tonight's copy.
+
+If a drive that holds the newest night is only busy for now (copying, being verified,
+mounted, or plugged in less than a minute ago so its copy is about to start), it says to
+**wait for that drive** and does not start a blink; the best other drive is shown with a
+**Blink … anyway** button in case you cannot wait. If no drive is up to date, it offers
+the best older one with a warning (press **Sync now** first if you can wait). If no
+drive qualifies it says why for each one, for example *Blue-1: copying now* or *Red-2:
+newest night 2026-11-30 is older than headset's 2026-12-01 — a copy is queued*. If no
+other drive in the dock could take tonight's copy (it is the only one, or the others
+need a repair), it warns that taking it leaves nothing to copy tonight.
+
+**Tuning the blink.** Settings → Drives: `IDENTIFY_SECONDS` (30), `IDENTIFY_ON_MS`
+(500) and `IDENTIFY_OFF_MS` (3000). If the light does not stay lit during the "on"
+part, make it longer; if the blink is too slow to spot, make both shorter. To try values
+by hand at headset (replace `sdX` with the disk, `lsblk -o NAME,SERIAL,LABEL` shows it):
+
+```bash
+# what 321Backup runs: 20 s, 500 ms on, 3000 ms off (read-only)
+sudo /usr/local/sbin/321backup-helper identify /dev/sdX 20 500 3000
+
+# the same rhythm with plain tools: 0.5 s of reading, 3 s pause, 6 times
+for i in $(seq 1 6); do
+  sudo timeout 0.5 dd if=/dev/sdX of=/dev/null bs=1M count=4096 skip=$((RANDOM)) iflag=direct status=none
+  sleep 3
+done
+```
+
+Press Ctrl-C to stop either one. The reads bypass the page cache (`iflag=direct`) and
+start at a random place in the first 32 GiB of the SSD, so they really reach the disk
+and light the bay (keep `skip=$((RANDOM))` for SSDs of 40 GB or more; on a smaller one
+dd may start past the end, read nothing, and the light stays off).
 
 ---
 
@@ -438,6 +511,8 @@ appear in the dashboard's event feed. There is no e-mail.
 | `DRIVE_OUTSIDE_DOCK` | WARNING | A disk does not match the dock pin; ignored. |
 | `DRIVE_UNMOUNTED_AT_START` / `DRIVE_UNMOUNT_FAILED` | WARNING/ERROR | A drive left mounted was unmounted at start-up / could not be unmounted. |
 | `DRIVE_EJECTED` / `DRIVE_FORGOTTEN` / `DRIVE_UPDATED` | INFO/WARNING/INFO | Actions on a drive's page. |
+| `DRIVE_IDENTIFY` | INFO | A bay's light was made to blink (Identify or Which drive do I take?), with the client address. At most one is stored per minute; every one goes to syslog. |
+| `DRIVE_IDENTIFY_FAILED` | WARNING | A blink ended early because the helper failed (for example the SSD could not be read); also shown on the dashboard for 10 minutes. |
 | `JOB_QUEUED` | INFO | A job was queued. |
 | `JOB_OK` / `JOB_SKIPPED` / `JOB_WARNING` / `JOB_CANCELLED` / `JOB_FAILED` | INFO/INFO/WARNING/WARNING/ERROR | A job ended. Its log lines go out as `JOB_SYNC`, `JOB_SCRUB`, `JOB_VERIFY`, … |
 | `JOB_INTERRUPTED` | ERROR | A job was running when 321Backup stopped; marked failed at start-up. |
@@ -601,8 +676,9 @@ the original. To go back to the original anyway:
 ## Security notes
 
 * **There is no login, on purpose.** Anyone who can reach port 5321 can start syncs,
-  restores (into the local test cluster), set the hold, and initialize blank or foreign
-  USB disks in the dock. Keep headset on a trusted VLAN and limit the port, for example:
+  restores (into the local test cluster), set the hold, initialize blank or foreign
+  USB disks in the dock, and make a bay's light blink (read-only, at most 300 s, never
+  on a drive in use). Keep headset on a trusted VLAN and limit the port, for example:
 
   ```bash
   sudo ufw allow from <trusted subnet> to any port 5321 proto tcp
@@ -646,7 +722,7 @@ stored in the app database. Defaults in brackets.
 | Group | Settings |
 |---|---|
 | Source | `SOURCE_ROOT` [.env] (/home/pgbackups) · `REFRESH_LOG` [.env] (/var/log/pg-refresh.log) · `REQUIRE_REFRESH_DONE` (on: copy only nights logged `=== refresh done` with no `ERROR:`) · `PG_BIN_DIR` [.env] (/usr/lib/postgresql/17/bin) |
-| Drives | `DRIVE_BACKEND` [.env] (linux) · `SIM_DRIVE_ROOT` [.env] · `MOUNT_ROOT` [.env] (/mnt/321backup, fixed for linux) · `DRIVE_TRANSPORTS` [.env] (usb only) · `DRIVE_EXCLUDE` [.env] · `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (dock pin, in helper.conf) · `DRIVE_POLL_SECONDS` (10) · `INSERT_SETTLE_SECONDS` (30) · `RESERVE_PERCENT` (10) · `FULL_READ_VERIFY` [.env] (on; a banner shows while it is off) |
+| Drives | `DRIVE_BACKEND` [.env] (linux) · `SIM_DRIVE_ROOT` [.env] · `MOUNT_ROOT` [.env] (/mnt/321backup, fixed for linux) · `DRIVE_TRANSPORTS` [.env] (usb only) · `DRIVE_EXCLUDE` [.env] · `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (dock pin, in helper.conf) · `DRIVE_POLL_SECONDS` (10) · `INSERT_SETTLE_SECONDS` (30) · `RESERVE_PERCENT` (10) · `IDENTIFY_SECONDS` (30, 1–300) · `IDENTIFY_ON_MS` (500, 100–5000) · `IDENTIFY_OFF_MS` (3000, 100–5000) · `FULL_READ_VERIFY` [.env] (on; a banner shows while it is off) |
 | Schedule | `DAILY_SYNC_TIME` (03:30) · `SYNC_ON_INSERT` (on) · `JOB_STUCK_HOURS` (6) · `SCRUB_INTERVAL_DAYS` (30) |
 | Verify Restore | `VERIFY_ENABLED` (on) · `VERIFY_DAY` (sun) · `VERIFY_TIME` (23:00) · `VERIFY_MAX_AGE_HOURS` (24) · `VERIFY_MODE` (sidebyside) · `VERIFY_KEEP_DBS` (off) · `VERIFY_SIZE_TOLERANCE_PCT` (10) · `RESTORE_JOBS` (2) · `LOCAL_PG_HOST` [.env] (empty = Unix socket) · `LOCAL_PG_PORT` [.env] (5432) · `LOCAL_PG_USER` [.env] (set to your user by install.sh; empty = the service user's name) · `HOLD_FLAG_PATH` [.env] (/var/lib/321backup/hold-refresh) |
 | Syslog | `SYSLOG_ENABLED` (on) · `SYSLOG_HOST` [.env] (10.201.2.102) · `SYSLOG_PORT` [.env] (514) · `SYSLOG_PROTOCOL` (udp) · `SYSLOG_FACILITY` (local0) · `SYSLOG_TAG` (321backup) · `SYSLOG_FORMAT` (rfc5424) |
@@ -693,14 +769,15 @@ Process settings in `.env` only: `SECRET_KEY`, `DATABASE_URL` (default
      scheduler: dock poll 10 s · daily sync 03:30 · verify Sun 23:00 · Kuma 5 min · watchdog 1 min
      job runner: one job at a time (sync, scrub, repair, fsck, verify, restore, initialize)
      SQLite ~/321Backup/data/321backup.db (settings, drives, nights, jobs, events)
-   sudo -n /usr/local/sbin/321backup-helper probe|mount|umount|fsck|init   (only root command)
+   sudo -n /usr/local/sbin/321backup-helper probe|mount|umount|fsck|init|identify   (only root command)
  Dock: one USB disk per SSD ─► ext4 "321B-<name>", marker /.321backup/drive.json,
        nights in /321backup/nights/YYYY-MM-DD/ {files, SHA256SUMS, manifest.json}
 ```
 
 Code: `app/services/` holds the logic (`source.py`, `sync.py`, `scrub.py`, `repair.py`,
 `restore.py`, `drive_manager.py`, `drives/linux.py`, `drives/sim.py`, `kuma.py`,
-`alerts.py`, `watchdog.py`, `scheduler.py`, `jobs.py`), `app/routes/` the pages and API.
+`alerts.py`, `watchdog.py`, `scheduler.py`, `jobs.py`, `identify.py`, `take.py`),
+`app/routes/` the pages and API.
 [docs/DESIGN.md](docs/DESIGN.md) is the design contract.
 
 ---

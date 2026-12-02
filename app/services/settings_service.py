@@ -77,6 +77,17 @@ SETTINGS_SCHEMA: list[dict] = [
     dict(key="RESERVE_PERCENT", type="int", default="10", min=0, max=50, group="Drives",
          label="Free-space reserve (%)",
          description="Always leave this much of each SSD free. The oldest nights are purged to make room."),
+    dict(key="IDENTIFY_SECONDS", type="int", default="30", min=1, max=300, group="Drives",
+         label="Identify: blink for (s)",
+         description="How long Identify (and 'Which drive do I take?') blinks a bay's light."),
+    dict(key="IDENTIFY_ON_MS", type="int", default="500", min=100, max=5000, group="Drives",
+         label="Identify: light on (ms)",
+         description="Each blink reads the SSD continuously for this long, which keeps its bay light lit. "
+                     "The dock holds its light for about 1 s at minimum, so a shorter time still shows "
+                     "as a ~1 s flash; it only means less reading. Read-only: nothing is ever written."),
+    dict(key="IDENTIFY_OFF_MS", type="int", default="3000", min=100, max=5000, group="Drives",
+         label="Identify: light off (ms)",
+         description="Pause without any reading between two blinks, so the light goes dark."),
     dict(key="FULL_READ_VERIFY", locked=True, type="bool", default="true", group="Drives",
          label="Full-read verify",
          description="After copying (and when scrubbing), decompress every dump end to end with pg_restore -f /dev/null. "

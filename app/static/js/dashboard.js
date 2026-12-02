@@ -87,9 +87,22 @@
     return el('div', { class: 'card-header d-flex align-items-center gap-2' }, [
       icon('device-ssd'),
       el('span', { class: 'fw-semibold text-nowrap', text: dev && dev.bay ? `Bay ${dev.bay}` : `Slot ${idx + 1}` }),
+      dev && dev.identifying ? el('span', { class: 'badge bg-info text-dark' }, [icon('lightbulb-fill', 'me-1'), 'blinking']) : null,
       dev ? el('span', { class: 'ms-auto font-monospace small text-secondary text-truncate min-w-0',
         title: dev.dev_path || '', text: dev.dev_path || '' }) : null,
     ]);
+  }
+
+  // Identify: blink this bay's light (read-only), or stop it while it blinks.
+  function identifyButton(dev, label, busy) {
+    if (dev.identifying) {
+      return el('button', { class: 'btn btn-sm btn-info', title: 'Stop blinking this bay',
+        onclick: (ev) => B.stopIdentify(ev.currentTarget).then(refresh) }, [icon('stop-circle', 'me-1'), 'Stop']);
+    }
+    return el('button', { class: 'btn btn-sm btn-outline-light', disabled: !!busy,
+      title: 'Blink this bay\'s light so you can find the SSD (reads only, never writes)',
+      onclick: (ev) => B.identifyDevice(ev.currentTarget, dev.key, label).then(refresh) },
+    [icon('lightbulb', 'me-1'), 'Identify']);
   }
 
   // ── Dock cards ──────────────────────────────────────────────────────────
@@ -120,6 +133,7 @@
         disabled: busy, title: 'Copy every new night to this drive now' }, [icon('arrow-repeat', 'me-1'), 'Sync now']),
       el('button', { class: 'btn btn-sm btn-outline-info', dataset: { driveAction: 'scrub', driveId: d.id, driveName: d.name },
         disabled: busy, title: 'Re-hash and re-read every night on this drive' }, [icon('shield-check', 'me-1'), 'Verify files']),
+      identifyButton(dev, d.name, busy),
       el('button', { class: 'btn btn-sm btn-outline-secondary ms-auto', dataset: { driveAction: 'eject', driveId: d.id, driveName: d.name },
         disabled: busy, title: 'Make sure the drive is unmounted' }, [icon('eject', 'me-1'), 'Eject']),
     ]));
@@ -158,6 +172,9 @@
     if (!NO_INIT.has(kind)) {
       buttons.push(el('button', { class: 'btn btn-sm btn-outline-danger', disabled: !!dev.busy,
         onclick: () => openInit(dev) }, [icon('eraser', 'me-1'), 'Initialize…']));
+    }
+    if (kind !== 'outside_dock') {
+      buttons.push(identifyButton(dev, KIND_LABELS[kind] || dev.dev_path, dev.busy || dev.mounted));
     }
     body.appendChild(el('div', { class: 'd-flex flex-wrap gap-1 mt-2' }, buttons));
     card.appendChild(body);
@@ -390,8 +407,126 @@
     show(box, entries.length > 0);
   }
 
+  // ── Identify banner / "Which drive do I take?" ──────────────────────────
+  // take: the drive the card told the person to take, and the card's status line, so
+  // render() can keep the text true when the blink ends or the drive is no longer ready.
+  let take = null;
+
+  function blinkText(i) {
+    return `Its light blinks slowly for ${i.seconds} s: about ${(i.on_ms / 1000).toFixed(1)} s on, `
+      + `${(i.off_ms / 1000).toFixed(1)} s off (a drive that is copying flickers fast instead). `
+      + 'Take that SSD; nothing needs to be ejected.';
+  }
+
+  function setTakeStatus(text, warn) {
+    if (!take) return;
+    take.status.textContent = text;
+    take.status.className = warn ? 'small text-warning mb-2' : 'small text-secondary mb-2';
+  }
+
+  async function blinkTake(btn) {
+    if (!take) return;
+    setTakeStatus('Starting the blink…');
+    try {
+      const res = btn
+        ? await B.action(btn, 'POST', '/api/identify', { drive_id: take.id }, `${take.name} is blinking`)
+        : await B.api('POST', '/api/identify', { drive_id: take.id });
+      if (res && res.identify) {
+        take.blinked = true;
+        setTakeStatus(blinkText(res.identify));
+      } else {
+        setTakeStatus('Not blinking. Press Blink again to find it.', true);
+      }
+    } catch (e) {
+      setTakeStatus(`Could not blink it: ${e.message}`, true);
+    }
+    refresh();
+  }
+
+  // Called on every status refresh while the take card shows a drive.
+  function updateTake(st) {
+    if (!take || !take.blinked) return;
+    const dev = (st.devices || []).find((d) => d.drive && d.drive.id === take.id);
+    if (!dev) {
+      setTakeStatus(`${take.name} is no longer in the dock. Press "Which drive do I take?" again `
+        + 'if you were not the one who took it.', true);
+      take.blinked = false;
+      return;
+    }
+    if (dev.drive.busy || dev.busy || dev.mounted) {
+      setTakeStatus(`${take.name} is busy now (a job started on it) — do not take it yet. `
+        + 'Press "Which drive do I take?" again.', true);
+      take.blinked = false;
+      return;
+    }
+    const idf = st.identify;
+    if (!idf || idf.drive_id !== take.id) {
+      setTakeStatus(`${take.name} (bay ${take.bay || '?'}) is not blinking any more. Press Blink again to find it.`);
+      take.blinked = false;
+    }
+  }
+
+  async function whichDrive(btn) {
+    const box = clear(document.getElementById('take-result'));
+    take = null;
+    show(box, true);
+    box.appendChild(el('div', { class: 'text-secondary small', text: 'Checking the drives…' }));
+    btn.disabled = true;
+    let r;
+    try {
+      r = await B.api('GET', '/api/take-suggestion');
+    } catch (e) {
+      clear(box).appendChild(el('div', { class: 'text-danger', text: e.message }));
+      return;
+    } finally {
+      btn.disabled = false;
+    }
+    clear(box);
+    if (r.drive) {
+      const d = r.drive;
+      const waitFirst = !!r.wait_for;
+      if (waitFirst) {
+        box.appendChild(el('div', { class: 'fs-5 fw-semibold mb-2', text: r.reason }));
+      }
+      box.appendChild(el('div', { class: 'd-flex flex-wrap align-items-baseline gap-3 mb-2' }, [
+        waitFirst ? el('div', { class: 'text-secondary', text: 'If you cannot wait:' }) : null,
+        el('div', { class: `${waitFirst ? 'fs-3' : 'display-6'} fw-bold text-warning`, text: d.name }),
+        el('div', { class: 'fs-4', text: d.bay ? `Bay ${d.bay}` : (d.dev_path || '') }),
+        el('div', { class: 'text-secondary', text: d.newest_night ? `newest night ${d.newest_night}` : '' }),
+      ]));
+      if (!waitFirst) box.appendChild(el('div', { class: 'mb-2', text: r.reason }));
+      (r.warnings || []).forEach((w) => box.appendChild(el('div', { class: 'alert alert-warning py-2 small mb-2' }, [
+        icon('exclamation-triangle-fill', 'me-1'), w])));
+      const status = el('div', { class: 'small text-secondary mb-2' });
+      box.appendChild(status);
+      take = { id: d.id, name: d.name, bay: d.bay, status, blinked: false };
+      box.appendChild(el('div', { class: 'd-flex flex-wrap gap-2' }, [
+        el('button', { class: 'btn btn-info', onclick: (ev) => B.stopIdentify(ev.currentTarget).then(refresh) },
+          [icon('stop-circle', 'me-1'), 'Stop blinking']),
+        el('button', { class: 'btn btn-outline-light', onclick: (ev) => blinkTake(ev.currentTarget) },
+          [icon('lightbulb', 'me-1'), waitFirst ? `Blink ${d.name} anyway` : 'Blink again']),
+      ]));
+      if (waitFirst) {
+        setTakeStatus(`Not blinking: ${r.wait_for.name} is the better drive to take once it is free.`);
+      } else {
+        await blinkTake(null);
+      }
+    } else {
+      box.appendChild(el('div', { class: 'fs-5 fw-semibold mb-2', text: r.reason }));
+    }
+    if (r.others && r.others.length) {
+      const ul = el('ul', { class: 'small mb-0 mt-2 ps-3' });
+      r.others.forEach((o) => ul.appendChild(el('li', { class: o.ok ? 'text-secondary' : '', text: o.reason })));
+      box.appendChild(el('div', { class: 'small text-secondary mt-2', text: r.drive ? 'The other drives:' : 'Why:' }));
+      box.appendChild(ul);
+    }
+    refresh();
+  }
+
   function render(st) {
     if (!st) return;
+    B.renderIdentifyBanner(st.identify, st.identify_error);
+    updateTake(st);
     renderHealth(st.health);
     renderAlerts(st.alerts);
     renderHold(st.hold);
@@ -490,6 +625,9 @@
     refresh();
   });
   document.getElementById('btn-refresh')?.addEventListener('click', refresh);
+  document.getElementById('btn-take')?.addEventListener('click', (ev) => whichDrive(ev.currentTarget));
+  document.getElementById('btn-identify-stop')?.addEventListener('click',
+    (ev) => B.stopIdentify(ev.currentTarget).then(refresh));
   B.bindDriveButtons(document.getElementById('dock'), refresh);
 
   let initial = null;

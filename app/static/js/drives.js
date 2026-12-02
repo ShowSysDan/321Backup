@@ -9,7 +9,12 @@
   const modal = modalEl ? new bootstrap.Modal(modalEl) : null;
 
   // Sync / verify files / eject buttons; reload so badges reflect the new state.
-  B.bindDriveButtons(document, () => setTimeout(() => location.reload(), 800));
+  // Identify / Stop blinking only update the banner; the others reload the page.
+  B.bindDriveButtons(document, (res) => {
+    if (res && 'identify' in res) B.refreshIdentify();
+    else setTimeout(() => location.reload(), 800);
+  });
+  B.watchIdentify();
 
   document.querySelectorAll('.btn-edit').forEach((btn) => {
     btn.addEventListener('click', () => {

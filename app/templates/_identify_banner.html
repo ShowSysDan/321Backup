@@ -1,0 +1,8 @@
+<!-- Identify banner: shown while a bay's light is blinking, or when the last blink ended early -->
+<div id="identify-banner" class="alert alert-info py-2 mb-3 d-flex flex-wrap align-items-center gap-2 d-none" role="status">
+  <i class="bi bi-lightbulb-fill fs-5"></i>
+  <div class="me-auto min-w-0" id="identify-text">Blinking slowly (about once a second): <strong id="identify-label"></strong>
+    <span class="small text-secondary-emphasis">· <span id="identify-left"></span> left</span></div>
+  <div class="me-auto min-w-0 text-break d-none" id="identify-error"></div>
+  <button class="btn btn-sm btn-light" id="btn-identify-stop"><i class="bi bi-stop-circle me-1"></i>Stop blinking</button>
+</div>

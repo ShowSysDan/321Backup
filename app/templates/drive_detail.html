@@ -10,6 +10,8 @@
   </ol>
 </nav>
 
+{% include "_identify_banner.html" %}
+
 <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
   <h2 class="mb-0 me-2"><i class="bi bi-device-ssd me-2 text-warning"></i>{{ drive.name }}</h2>
   {% if drive.present %}
@@ -27,6 +29,9 @@
             {% if drive.busy %}disabled{% endif %}><i class="bi bi-arrow-repeat me-1"></i>Sync now</button>
     <button class="btn btn-sm btn-outline-info" data-drive-action="scrub" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
             {% if drive.busy %}disabled{% endif %}><i class="bi bi-shield-check me-1"></i>Verify files</button>
+    <button class="btn btn-sm btn-outline-light" data-drive-action="identify" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
+            title="Blink this drive's bay light so you can find it in the dock (reads only)"
+            {% if drive.busy %}disabled{% endif %}><i class="bi bi-lightbulb me-1"></i>Identify</button>
     <button class="btn btn-sm btn-outline-secondary" data-drive-action="eject" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
             {% if drive.busy %}disabled{% endif %}><i class="bi bi-eject me-1"></i>Eject</button>
     <button class="btn btn-sm btn-outline-danger" data-drive-action="fsck" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
