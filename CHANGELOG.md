@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.2 — 2026-12-02
+
+### The 02:00 refresh script ships with 321Backup
+- `deploy/refresh-test-db.sh` is the full refresh script with the `SHA256SUMS` and
+  hold-flag additions. During a hold it still dumps and prunes; only the test-database
+  rebuild is skipped. A same-day re-run removes the old `SHA256SUMS` first.
+- `install.sh` installs it as `/usr/local/bin/refresh-test-db.sh` (root:root 0755) with
+  `HOLD=` taken from `HOLD_FLAG_PATH`. It shows the diff and asks first (`--yes`), keeps
+  the previous script as `refresh-test-db.sh.pre-321backup`, never replaces it while it
+  runs, and checks `/etc/cron.d/pg-refresh`. `--skip-refresh-script` opts out.
+
 ## 0.2.1 — 2026-12-02
 
 Fixes from the final red-team review (data loss and operations). Upgrade with

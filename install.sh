@@ -9,7 +9,8 @@
 #   sudo ./install.sh --force                      install even while a job runs, or with
 #                                                  uncommitted changes to install.sh / deploy/
 #   sudo ./install.sh --yes                        do not ask before installing a changed
-#                                                  helper or sudoers rule (non-interactive)
+#                                                  helper, sudoers rule or refresh script
+#   sudo ./install.sh --skip-refresh-script        leave /usr/local/bin/refresh-test-db.sh alone
 #
 # 321Backup runs from this folder (the git checkout in your home, e.g. /home/you/321Backup)
 # as the user who ran `sudo` (no separate system user). Running it again is the upgrade:
@@ -29,6 +30,9 @@
 #   7. creates the PostgreSQL role named after the run user (SUPERUSER, peer auth) if missing
 #   8. checks the run user can read SOURCE_ROOT and REFRESH_LOG, and grants it with ACLs if not;
 #      warns when a logrotate rule would re-create the log without that ACL
+#   8b. installs deploy/refresh-test-db.sh (the 02:00 refresh with the 321Backup SHA256SUMS
+#      and hold-flag additions) as /usr/local/bin/refresh-test-db.sh: shows the diff against
+#      the installed script, asks, keeps a dated backup, never while the refresh is running
 #   9. writes /etc/systemd/system/321backup.service from deploy/321backup.service, enables
 #      and (re)starts it, and prints the address of the web page
 set -euo pipefail
@@ -42,6 +46,8 @@ readonly ETC_DIR=/etc/321backup
 readonly HELPER_DST=/usr/local/sbin/321backup-helper
 readonly SUDOERS_DST=/etc/sudoers.d/321backup
 readonly UNIT_DST=/etc/systemd/system/321backup.service
+readonly REFRESH_DST=/usr/local/bin/refresh-test-db.sh
+readonly REFRESH_CRON=/etc/cron.d/pg-refresh
 readonly OLD_DB=/var/lib/321backup/321backup.db     # default app database before 0.2.0
 
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -50,6 +56,7 @@ START=1
 UNINSTALL=0
 FORCE=0
 ASSUME_YES=0
+SKIP_REFRESH=0
 RUN_USER=${SUDO_USER:-}
 
 if [[ -t 1 ]]; then
@@ -65,7 +72,7 @@ warn() { echo "  ${C_WARN}WARN${C_OFF} $*"; WARNINGS+=("$*"); }
 die()  { echo "  ${C_ERR}FAIL${C_OFF} $*" >&2; exit 1; }
 
 usage() {
-    sed -n '4,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '4,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -75,6 +82,7 @@ while (($#)); do
         --uninstall) UNINSTALL=1 ;;
         --force)     FORCE=1 ;;
         --yes|-y)    ASSUME_YES=1 ;;
+        --skip-refresh-script) SKIP_REFRESH=1 ;;
         --user)      [[ $# -ge 2 ]] || usage 1; RUN_USER=$2; shift ;;
         --user=*)    RUN_USER=${1#--user=} ;;
         -h|--help)   usage 0 ;;
@@ -120,7 +128,10 @@ if ((UNINSTALL)); then
     info "  so drives initialized here are recognized again)"
     info "the PostgreSQL role, the read ACLs on the dump folder and refresh log,"
     info "  and every backup on the SSDs"
-    info "To undo the refresh-script patch, see $APP_DIR/docs/SCRIPT_PATCH.md"
+    info "$REFRESH_DST (the 02:00 refresh with the 321Backup additions). It works the same"
+    info "  without 321Backup (no hold file = normal refresh). To go back to the original:"
+    orig=$(find "$(dirname "$REFRESH_DST")" -maxdepth 1 -name "$(basename "$REFRESH_DST").pre-321backup*" 2>/dev/null | sort | head -n 1)
+    info "  sudo cp -a ${orig:-<backup>} $REFRESH_DST   (see $APP_DIR/docs/SCRIPT_PATCH.md)"
     if ((${#WARNINGS[@]})); then
         echo; echo "${C_WARN}${#WARNINGS[@]} warning(s):${C_OFF}"
         for w in "${WARNINGS[@]}"; do echo "  - $w"; done
@@ -198,7 +209,7 @@ fi
 # b) install.sh and deploy/ are installed as ROOT (helper, sudoers rule, unit), but they
 # live in a folder the service user (and so the login-less web app) can write. Refuse
 # copies others can write, and anything that differs from the git checkout.
-root_files=("$APP_DIR/install.sh" "$APP_DIR/deploy/321backup-helper" "$APP_DIR/deploy/sudoers.321backup" "$APP_DIR/deploy/321backup.service")
+root_files=("$APP_DIR/install.sh" "$APP_DIR/deploy/321backup-helper" "$APP_DIR/deploy/sudoers.321backup" "$APP_DIR/deploy/321backup.service" "$APP_DIR/deploy/refresh-test-db.sh")
 for f in "${root_files[@]}" "$APP_DIR/deploy" "$APP_DIR"; do
     [[ -e "$f" ]] || die "$f is missing"
     [[ ! -L "$f" ]] || die "$f is a symbolic link; refusing to install it as root"
@@ -499,6 +510,91 @@ if [[ -e "$log" ]]; then
     fi
 fi
 
+# ── 8b. the 02:00 refresh script ────────────────────────────────────────
+step "02:00 refresh script ($REFRESH_DST)"
+# deploy/refresh-test-db.sh is the documented 2026-09-28 script plus the two 321Backup
+# additions (docs/SCRIPT_PATCH.md): SHA256SUMS right after the dumps, and the hold flag
+# that skips only the drop/restore of the test databases. It runs as root-owned code under
+# cron (as postgres), so it is diffed against what is installed and confirmed first;
+# any local edits in the installed copy show up in that diff.
+# True while the refresh script itself is executing: a process whose argv[0] is the
+# script, or a shell (bash/sh) running it as its script argument. (A plain
+# "pgrep -f refresh-test-db.sh" would also match an editor or tail on the file.)
+refresh_running() {
+    local f a0="" a1="" a2=""
+    for f in /proc/[0-9]*/cmdline; do
+        { IFS= read -r -d '' a0 && IFS= read -r -d '' a1; IFS= read -r -d '' a2; } < "$f" 2>/dev/null || a1=${a1:-}
+        [[ "$a0" == "$REFRESH_DST" ]] && return 0
+        case "${a0##*/}" in
+            bash|sh|dash)
+                [[ "$a1" == "$REFRESH_DST" ]] && return 0
+                [[ "$a1" == -c && "${a2:-}" == "$REFRESH_DST"* ]] && return 0 ;;
+        esac
+        a0=; a1=; a2=
+    done
+    return 1
+}
+install_refresh() {
+    local new hold
+    new=$(mktemp)
+    # HOLD= in the script must be the path the app writes (HOLD_FLAG_PATH in .env).
+    hold=$(env_get HOLD_FLAG_PATH); hold=${hold:-$STATE_DIR/hold-refresh}
+    [[ "$hold" =~ ^/[A-Za-z0-9._/-]+$ ]] || { rm -f "$new"; warn "HOLD_FLAG_PATH '$hold' is not a plain path; refresh script not installed"; return; }
+    sed "s|^HOLD=/var/lib/321backup/hold-refresh |HOLD=$hold |" "$APP_DIR/deploy/refresh-test-db.sh" > "$new"
+    grep -q "^HOLD=$hold " "$new" || { rm -f "$new"; die "deploy/refresh-test-db.sh: could not set HOLD=$hold"; }
+    bash -n "$new" || { rm -f "$new"; die "deploy/refresh-test-db.sh has a syntax error"; }
+    if [[ -f "$REFRESH_DST" ]] && cmp -s "$REFRESH_DST" "$new"; then
+        rm -f "$new"; ok "$REFRESH_DST is already the 321Backup version (HOLD=$hold)"; return
+    fi
+    # Never swap it while tonight's refresh is running.
+    if refresh_running; then
+        rm -f "$new"
+        if ((FORCE)); then
+            warn "the refresh is running right now; $REFRESH_DST NOT replaced (run install.sh again when it is done)"
+            return
+        fi
+        die "refresh-test-db.sh is running right now (the 02:00 refresh). Wait for '=== refresh done' in $log, then run install.sh again."
+    fi
+    if [[ -f "$REFRESH_DST" ]]; then
+        if ! grep -q 'pg_dump' "$REFRESH_DST"; then
+            warn "$REFRESH_DST does not look like the refresh script (no pg_dump in it); left alone. Install deploy/refresh-test-db.sh by hand if wanted."
+            rm -f "$new"; return
+        fi
+        confirm_change "$REFRESH_DST" "$new" "02:00 refresh script ($REFRESH_DST)"
+        local backup
+        backup="$REFRESH_DST.pre-321backup"
+        [[ -e "$backup" ]] && backup="$REFRESH_DST.pre-321backup-$(date +%Y%m%d-%H%M%S)"
+        cp -a "$REFRESH_DST" "$backup"
+        ok "kept the previous script as $backup"
+    else
+        info "$REFRESH_DST does not exist yet; installing it"
+    fi
+    install -o root -g root -m 0755 "$new" "$REFRESH_DST"
+    rm -f "$new"
+    ok "$REFRESH_DST installed (root:root 0755, HOLD=$hold)"
+}
+if ((SKIP_REFRESH)); then
+    info "--skip-refresh-script given: $REFRESH_DST left alone"
+    if [[ -f "$REFRESH_DST" ]] && ! grep -q "hold-refresh" "$REFRESH_DST"; then
+        warn "$REFRESH_DST has no 321Backup hold check: 'Hold the 02:00 refresh' will not stop it (docs/SCRIPT_PATCH.md)"
+    fi
+else
+    install_refresh
+fi
+if [[ -f "$REFRESH_CRON" ]]; then
+    if grep -q "$REFRESH_DST" "$REFRESH_CRON"; then
+        ok "$REFRESH_CRON runs it ($(grep -v '^#' "$REFRESH_CRON" | grep "$REFRESH_DST" | awk '{print $2":"$1}' | head -n 1) daily)"
+    else
+        warn "$REFRESH_CRON does not mention $REFRESH_DST; check the 02:00 schedule"
+    fi
+else
+    warn "no $REFRESH_CRON: nothing runs the refresh at 02:00. It should contain: 0 2 * * * postgres $REFRESH_DST >> /var/log/pg-refresh.log 2>&1"
+fi
+# The script runs as postgres and must be able to see the hold flag.
+if id -u postgres >/dev/null 2>&1 && ! runuser -u postgres -- test -x "$STATE_DIR"; then
+    warn "postgres cannot enter $STATE_DIR, so the refresh script cannot see the hold flag (chmod 0755 $STATE_DIR)"
+fi
+
 # ── 9. systemd unit ──────────────────────────────────────────────────────
 step "systemd service"
 sed -e "s|@APP_DIR@|$APP_DIR|g" -e "s|@RUN_USER@|$RUN_USER|g" -e "s|@RUN_GROUP@|$RUN_GROUP|g" \
@@ -542,7 +638,6 @@ step "Done"
 ip=$(hostname -I 2>/dev/null | awk '{print $1}')
 info "Open http://${ip:-$(hostname)}:$PORT/  (also http://$(hostname):$PORT/)"
 info "Then: Settings (syslog, verify schedule), KUMA_PUSH_URL / SYSLOG_HOST in $env_file,"
-info "      the refresh-script patch ($APP_DIR/docs/SCRIPT_PATCH.md),"
 info "      and initialize the SSDs from the dashboard. Details: $APP_DIR/README.md"
 if ((${#WARNINGS[@]})); then
     echo

@@ -137,7 +137,16 @@ What it does, step by step:
    owners or modes. If logrotate or the script re-creates the log file, the ACL can be
    lost: run `sudo ./install.sh` again to re-check, or have the script create the log
    with mode 0644.
-9. Writes `/etc/systemd/system/321backup.service` from `deploy/321backup.service`,
+9. Installs the 02:00 refresh script `deploy/refresh-test-db.sh` as
+   `/usr/local/bin/refresh-test-db.sh` (root:root 0755). It is the documented
+   2026-09-28 script plus the two 321Backup additions (see
+   [Patch the 02:00 refresh script](#patch-the-0200-refresh-script)), with `HOLD=` set
+   to `HOLD_FLAG_PATH` from `.env`. If the installed script is different, the installer
+   shows the diff (any local edits you made show up there) and asks first (`--yes` answers
+   yes), and keeps the old one as `/usr/local/bin/refresh-test-db.sh.pre-321backup`. It
+   refuses while the refresh is running. `--skip-refresh-script` leaves the installed
+   script alone. It also checks that `/etc/cron.d/pg-refresh` runs it.
+10. Writes `/etc/systemd/system/321backup.service` from `deploy/321backup.service`,
    enables it, (re)starts it and prints the address of the web page.
 
 The unit it writes looks like this (for user `alice`):
@@ -278,7 +287,9 @@ More detail (status meanings, Kuma messages, manual repairs):
 
 ## Patch the 02:00 refresh script
 
-Two small, optional additions to `/usr/local/bin/refresh-test-db.sh` are described in
+`install.sh` installs the full modified script,
+[`deploy/refresh-test-db.sh`](deploy/refresh-test-db.sh), after showing you the diff
+(install step 9). It is the original script with two additions, described in
 [docs/SCRIPT_PATCH.md](docs/SCRIPT_PATCH.md):
 
 1. **Hold flag.** If `/var/lib/321backup/hold-refresh` exists, the script still dumps
@@ -525,8 +536,9 @@ safest).
 
 **`install.sh` refuses to run.** It says why: a job is running (wait, or `--force`),
 files in `install.sh` / `deploy/` differ from git or are writable by others (check them
-with `git diff`), or a changed helper or sudoers rule needs your confirmation (`--yes`
-when there is no terminal).
+with `git diff`), a changed helper, sudoers rule or refresh script needs your confirmation (`--yes`
+when there is no terminal), or the 02:00 refresh is running right now (wait for
+`=== refresh done`).
 
 **`sudo: a password is required` or mount errors.** The sudoers rule or the helper is
 missing or for another user: run `sudo ./install.sh` again. Do not add sandboxing
@@ -579,8 +591,10 @@ This stops and disables the service, unmounts any drive still mounted, and remov
 `data/321backup.db`), `/var/lib/321backup`, `/etc/321backup` (keep `install-id` if you
 may reinstall), the PostgreSQL role, the read ACLs and every backup on the SSDs. It warns
 if the refresh hold is still set: delete `/var/lib/321backup/hold-refresh`, or the
-patched refresh script skips every night. Undo the script patch with the backup copy
-described in [docs/SCRIPT_PATCH.md](docs/SCRIPT_PATCH.md).
+patched refresh script skips every night. The 321Backup version of
+`/usr/local/bin/refresh-test-db.sh` stays installed; without a hold file it behaves like
+the original. To go back to the original anyway:
+`sudo cp -a /usr/local/bin/refresh-test-db.sh.pre-321backup /usr/local/bin/refresh-test-db.sh`.
 
 ---
 

@@ -17,8 +17,11 @@ the snippets to match.
 
 
 > **Full modified script:** [`deploy/refresh-test-db.sh`](../deploy/refresh-test-db.sh) is the
-> 2026-09-28 script with both additions already applied. You can install it as a whole
-> instead of editing by hand:
+> 2026-09-28 script with both additions already applied. **`sudo ./install.sh` installs it**
+> (README install step 9): it shows the diff against the installed script, asks, keeps the old one as
+> `refresh-test-db.sh.pre-321backup`, and sets `HOLD=` from `HOLD_FLAG_PATH` in `.env`.
+> Use `--skip-refresh-script` to keep your own script and apply §1 and §2 by hand.
+> To install it by hand instead:
 >
 > ```bash
 > sudo cp -a /usr/local/bin/refresh-test-db.sh /usr/local/bin/refresh-test-db.sh.pre-321backup
