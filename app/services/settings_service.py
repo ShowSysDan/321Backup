@@ -184,6 +184,11 @@ SETTINGS_SCHEMA: list[dict] = [
          label="Most viewers at once", description="Further connections get a one-line 'too many viewers' message."),
     dict(key="TERMINAL_REFRESH_SECONDS", type="int", default="2", min=1, max=60, group="Status readout",
          label="Refresh every (s)", description="How often the SSH status readout is updated while someone watches it."),
+    dict(key="TERMINAL_LOG", type="choice", default="small", choices=["small", "off", "big"],
+         group="Status readout", label="Log on the readout",
+         description="small: the four bay boxes fill the screen, with the alerts and the newest 3 log lines "
+                     "underneath (best for a wall screen). off: bays and alerts only. big: the bays as 2x2 "
+                     "beside a large alerts and log column (needs 110x30). Each viewer can switch with the l key."),
     dict(key="TERMINAL_ASCII", type="bool", default="false", group="Status readout",
          label="Plain ASCII boxes",
          description="Draw the SSH status readout with + - | instead of line-drawing characters for every viewer. "

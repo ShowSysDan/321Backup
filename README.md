@@ -458,7 +458,7 @@ and `/api/status` carry a `smart` summary per device.
 A read-only status board for any terminal: leave it open on a spare screen next to the
 dock, or check headset from a laptop without a browser.
 
-![The status readout at 120×34](docs/img/terminal-120x34.png)
+![The status readout at 120×30, as on a wall screen](docs/img/terminal-wall-120x30.png)
 
 ```bash
 ssh -p 5322 status@headset
@@ -470,14 +470,16 @@ kept, so you are not asked again after a restart or upgrade. To compare the
 fingerprint ssh shows: `ssh-keygen -lf ~/321Backup/data/ssh_host_key` on headset (the
 service log also prints it at every start).
 
-**What it shows** (landscape, designed for 120×34 and larger; it redraws when you resize
-the window):
+**What it shows.** The four bay boxes come first and fill the screen; it redraws when
+you resize the window. The default layout is made for a wide, short wall screen (for
+example the lower third of a portrait 1080p monitor, about 110–135 columns × 28–36 rows):
 
 * **Top bar:** `321Backup <version> · <host>`, overall **HEALTH** (`OK` green, `WARN`
   yellow, `DOWN` red — the same as the dashboard banner and Uptime Kuma), the next
   scheduled copy and verify restore, `REFRESH HOLD` while the 02:00 refresh is held,
   and the clock.
-* **Left (about 60 %):** the dock as four bay boxes, 2×2. A bay's number comes from its
+* **The bays:** four boxes side by side across the whole width (2×2 below 96 columns), the
+  SAFE TO REMOVE / DO NOT REMOVE badges lined up on the same row. A bay's number comes from its
   USB name when the dock's bays are ports 1–4 of one hub (`usb 2-1.3` is bay 3) or LUNs
   0–3 of one bridge; otherwise the bay names seen in this dock are remembered and sorted.
   Either way an empty bay keeps its place. Check once that the numbers match the physical
@@ -490,23 +492,33 @@ the window):
   reserve, with `used … free … rsv 10%` under it), the
   SMART summary (`SMART OK` / `WARN` / `FAIL`, wear, temperature), the last error for
   that drive in red, a blinking marker while **Identify** blinks its light, and **TAKE
-  THIS ONE** on the drive *Which drive do I take?* picks. More than four disks are
-  listed under the grid.
-* **Right (about 40 %):** the **Alerts** (the banners of the web page, red or yellow) and
-  below it the **Log**: the event feed, newest at the top.
+  THIS ONE** on the drive *Which drive do I take?* picks. Long lines wrap inside narrow
+  boxes. More than four disks are listed under the bays (*Also connected*).
+* **Under the bays:** the **alerts** (the banners of the web page, red or yellow; up to 3
+  lines, or *No alerts. Everything is fine.*), then the **log**: the newest 3 events.
 * **Bottom:** the keys, and the off-site drives with their newest night and its age
   (`Offsite: Grey-3 (newest 11-23, 9 days)`).
 
-Smaller windows get a compact one-column list (below about 110×30); below 40×10 it asks
+**Log size** (`l` key, or Settings → Status readout → *Log on the readout*,
+`TERMINAL_LOG`): `small` (the default above), `off` (bays and alerts only), `big` (the
+older layout: bays 2×2 on the left, a large alerts and log column on the right; needs
+110×30, smaller windows keep the bays).
+
+![Log off](docs/img/terminal-wall-120x30-logoff.png)
+
+Windows narrower than 72 columns or shorter than 16 rows get a compact one-line-per-drive
+list; below 40×10 it asks
 for a bigger window. It refreshes every 2 seconds (`TERMINAL_REFRESH_SECONDS`) and only
 sends the lines that changed, so it is fine over a slow link and can stay open all day.
 
 ![The status readout at 160×45](docs/img/terminal-160x45.png)
 
-**Keys:** `q` quit · `p` pause the **log** to read it (`LOG PAUSED` in the top bar; the
+![Log: big, at 120×34](docs/img/terminal-120x34-logbig.png)
+
+**Keys:** `q` quit · `l` log size: small → off → big · `p` pause the **log** to read it (`LOG PAUSED` in the top bar; the
 bays, their SAFE TO REMOVE / DO NOT REMOVE badges and the alerts stay live, and the log
 resumes by itself after a minute) · `w` wrap long log lines (the key bar shows
-`Wrap: off` / `Wrap: on`) · Ctrl-C / Ctrl-D quit. Everything else you type is ignored.
+`Wrap: off` / `Wrap: on`; big log only) · Ctrl-C / Ctrl-D quit. Everything else you type is ignored.
 
 **Terminal tips.**
 
@@ -514,7 +526,7 @@ resumes by itself after a minute) · `w` wrap long log lines (the key bar shows
 * **PuTTY:** Host `headset`, Port `5322`, Connection type SSH; under Connection → Data
   enter any auto-login user name (e.g. `status`). Window → Translation must be **UTF-8**
   (the default) for the line-drawing boxes; otherwise log in as **`ascii`**, which draws
-  with `+ - |` instead. Window → Columns/Rows 120×34 or more.
+  with `+ - |` instead. Window → Columns/Rows 120×30 or more.
 * **macOS Terminal / Linux:** works as is. A `dumb` or `vt100` terminal type, or a
   non-UTF-8 `LANG` sent by the client, gets plain ASCII automatically; Settings → Status
   readout → *Plain ASCII boxes* forces it for everyone.
@@ -546,7 +558,7 @@ resumes by itself after a minute) · `w` wrap long log lines (the key bar shows
 
 **Settings:** `TERMINAL_SSH_PORT` [.env] (5322, 0 = off), `TERMINAL_BIND` [.env]
 (0.0.0.0), `TERMINAL_MAX_SESSIONS` [.env] (8), `TERMINAL_REFRESH_SECONDS` (2),
-`TERMINAL_ASCII` (off). If the port is taken, 321Backup logs an ERROR
+`TERMINAL_LOG` (small), `TERMINAL_ASCII` (off). If the port is taken, 321Backup logs an ERROR
 (`TERMINAL_LISTEN_FAILED`), keeps trying for 2 minutes (after a gunicorn reload,
 `kill -HUP`, the old worker frees it within seconds; `TERMINAL_LISTENING` when it gets it) and
 runs on without the readout meanwhile. While the readout should run but does not, a
@@ -948,7 +960,7 @@ stored in the app database. Defaults in brackets.
 | Verify Restore | `VERIFY_ENABLED` (on) · `VERIFY_DAY` (sun) · `VERIFY_TIME` (23:00) · `VERIFY_MAX_AGE_HOURS` (24) · `VERIFY_MODE` (sidebyside) · `VERIFY_KEEP_DBS` (off) · `VERIFY_SIZE_TOLERANCE_PCT` (10) · `RESTORE_JOBS` (2) · `LOCAL_PG_HOST` [.env] (empty = Unix socket) · `LOCAL_PG_PORT` [.env] (5432) · `LOCAL_PG_USER` [.env] (set to your user by install.sh; empty = the service user's name) · `HOLD_FLAG_PATH` [.env] (/var/lib/321backup/hold-refresh) |
 | Syslog | `SYSLOG_ENABLED` (on) · `SYSLOG_HOST` [.env] (10.201.2.102) · `SYSLOG_PORT` [.env] (514) · `SYSLOG_PROTOCOL` (udp) · `SYSLOG_FACILITY` (local0) · `SYSLOG_TAG` (321backup) · `SYSLOG_FORMAT` (rfc5424) |
 | Uptime Kuma | `KUMA_PUSH_URL` [.env] (empty = off) · `KUMA_HEARTBEAT_MINUTES` (5) · `KUMA_STALE_HOURS` (30) |
-| Status readout | `TERMINAL_SSH_PORT` [.env] (5322, 0 = off) · `TERMINAL_BIND` [.env] (0.0.0.0) · `TERMINAL_MAX_SESSIONS` [.env] (8) · `TERMINAL_REFRESH_SECONDS` (2) · `TERMINAL_ASCII` (off) |
+| Status readout | `TERMINAL_SSH_PORT` [.env] (5322, 0 = off) · `TERMINAL_BIND` [.env] (0.0.0.0) · `TERMINAL_MAX_SESSIONS` [.env] (8) · `TERMINAL_REFRESH_SECONDS` (2) · `TERMINAL_LOG` (small) · `TERMINAL_ASCII` (off) |
 
 Process settings in `.env` only: `SECRET_KEY`, `DATABASE_URL` (default
 `data/321backup.db` in the app folder), `TRUSTED_HOSTS`, `ALLOW_SIM_BACKEND`,

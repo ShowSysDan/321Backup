@@ -33,7 +33,11 @@ from datetime import date, datetime, timezone
 logger = logging.getLogger(__name__)
 
 MIN_COLS, MIN_ROWS = 40, 10              # below this: "make the window bigger"
-COMPACT_COLS, COMPACT_ROWS = 110, 30     # below this (e.g. 100x28): single-column list
+COMPACT_COLS, COMPACT_ROWS = 110, 30     # the big-log layout (log "big") needs at least this
+BAYS_COLS, BAYS_ROWS = 72, 16            # bay boxes need at least this; smaller: one-line list
+ROW_COLS = 96                            # from this width the four bays sit in one row (else 2x2)
+LOG_MODES = ("small", "off", "big")      # the l key cycles through these
+SMALL_LOG_LINES = 3
 MAX_COLS, MAX_ROWS = 300, 120            # larger windows are drawn at this size
 BAYS = 4
 MAX_EVENTS = 150                         # log panel history kept in a snapshot
@@ -695,10 +699,14 @@ def _header(cv: _Canvas, s: dict, g: dict, a: bool, paused: bool, compact: bool)
     _put_segs(cv, 0, cols - rw, rw, right, g)
 
 
-def _keybar(cv: _Canvas, s: dict, g: dict, a: bool, paused: bool, wrap: bool) -> None:
+def _keybar(cv: _Canvas, s: dict, g: dict, a: bool, paused: bool, wrap: bool, log: str = "small") -> None:
     r = cv.rows - 1
-    segs = [("q", C_TITLE), (" Quit ", C_KEY), (" ", ""), ("p", C_TITLE), (" Resume " if paused else " Pause ", C_KEY),
-            (" ", ""), ("w", C_TITLE), (" Wrap: on " if wrap else " Wrap: off ", C_KEY), ("  ", "")]
+    segs = [("q", C_TITLE), (" Quit ", C_KEY), (" ", ""), ("l", C_TITLE), (f" Log: {log} ", C_KEY)]
+    if log != "off":
+        segs += [(" ", ""), ("p", C_TITLE), (" Resume " if paused else " Pause ", C_KEY)]
+    if log == "big":
+        segs += [(" ", ""), ("w", C_TITLE), (" Wrap: on " if wrap else " Wrap: off ", C_KEY)]
+    segs.append(("  ", ""))
     x = _put_segs(cv, r, 0, cv.cols, segs, g)
     off = s.get("offsite") or []
     if off and cv.cols - x > 12:
@@ -772,6 +780,17 @@ def _bay_content(b: dict, iw: int, g: dict, a: bool) -> list[dict]:
     def add(prio, segs, **kw):
         L.append({"prio": prio, "segs": segs, **kw})
 
+    def add_wrapped(prio, text, sgr, label=""):
+        """One line when it fits, else up to two (narrow boxes: four bays in a row); the
+        second line is dropped before other content when the box is short."""
+        if len(label) + len(text) <= iw:
+            add(prio, ([(label, C_GREY)] if label else []) + [(text, sgr)])
+            return
+        parts = _wrap(text, max(4, iw - len(label)), 2)
+        add(prio, ([(label, C_GREY)] if label else []) + [(parts[0], sgr)])
+        for p in parts[1:]:
+            add(max(1, prio - 3), [(" " * len(label), ""), (p, sgr)])
+
     if kind == "empty":
         return [{"prio": 9, "segs": [("empty", C_GREY)], "center": True, "vcenter": True}]
     if kind == "drive":
@@ -779,7 +798,7 @@ def _bay_content(b: dict, iw: int, g: dict, a: bool) -> list[dict]:
             take=bool(b.get("suggested")))
     else:
         text, sgr = KIND_TEXT.get(kind, (clean(kind, a), C_GREY))
-        add(9, [(clean(text, a), sgr)])
+        add_wrapped(9, clean(text, a), sgr)
         if b.get("claims"):
             add(7, [("claims to be " if kind != "adoptable" else "marker name ", C_GREY),
                     (clean(b["claims"], a), C_NAME if kind == "adoptable" else C_RED)])
@@ -792,7 +811,7 @@ def _bay_content(b: dict, iw: int, g: dict, a: bool) -> list[dict]:
     if kind == "drive":
         sk = b.get("state_kind")
         sgr = C_CYAN if sk in ("job", "queued") else ("33" if sk == "mounted" else "")
-        add(8, [("State  ", C_GREY), (clean(b.get("state") or "idle", a), sgr)])
+        add_wrapped(8, clean(b.get("state") or "idle", a), sgr, "State  ")
         if b.get("progress") is not None and sk == "job":
             pct = max(0, min(100, int(b.get("progress") or 0)))
             bw = max(4, iw - 12)
@@ -801,14 +820,29 @@ def _bay_content(b: dict, iw: int, g: dict, a: bool) -> list[dict]:
                     (f" {pct:3d}%", C_CYAN)])
         count = b.get("night_count")
         newest = b.get("newest_night") or g["dash"]
-        add(6, [("Newest ", C_GREY),
-                (f"{newest}" + (f"  ({count} night{'s' if count != 1 else ''})" if count is not None else ""), "")])
+        nights = f"  ({count} night{'s' if count != 1 else ''})" if count is not None else ""
+        if 7 + len(f"{newest}{nights}") > iw and count is not None:
+            nights = f" ({count})"
+        add(6, [("Newest ", C_GREY), (f"{newest}{nights}", "")])
         if b.get("oldest_night") and b.get("oldest_night") != b.get("newest_night"):
             add(5, [("Oldest ", C_GREY), (str(b["oldest_night"]), "")])
         if b.get("capacity_bytes"):
             for prio, segs in _capacity_lines(b, iw, g):
                 add(prio, segs)
-        add(5, _smart_segs(b.get("smart"), g, a))
+        sm = _smart_segs(b.get("smart"), g, a)
+        sep = f" {g['dot']} "
+        if sum(len(t) for t, _ in sm) > iw and len(sm) > 1 and \
+                len(sm[0][0]) + len(sm[1][0]) - len(sep) + 1 <= iw:
+            # a little tight: "SMART OK wear 1% · 30°C"
+            add(5, [sm[0], (" " + sm[1][0][len(sep):], "")])
+        elif sum(len(t) for t, _ in sm) > iw and len(sm) > 1:
+            # narrow box: "SMART OK · wear 1%" and the temperature on the next line
+            bits = [x for x in sm[1][0].split(sep) if x]
+            add(5, [sm[0], (sep + bits[0], "")])
+            if bits[1:]:
+                add(2, [(" " * len(sm[0][0]) + sep + sep.join(bits[1:]), "")])
+        else:
+            add(5, sm)
     else:
         if b.get("smart") and b["smart"].get("verdict"):
             add(4, _smart_segs(b.get("smart"), g, a))
@@ -816,11 +850,11 @@ def _bay_content(b: dict, iw: int, g: dict, a: bool) -> list[dict]:
             add(6, [("State  ", C_GREY), ("mounted (in use)", "33")])
         note = KIND_NOTE.get(kind)
         if note:
-            add(3, [(note, C_GREY)])
+            add_wrapped(3, note, C_GREY)
     if b.get("identifying"):
         left = b.get("identify_left")
-        add(8, [(f"{g['mark']} IDENTIFY: light blinking" + (f", {left} s" if left is not None else ""),
-                 C_BLINK)])
+        add_wrapped(8, f"{g['mark']} IDENTIFY: light blinking" + (f", {left} s" if left is not None else ""),
+                    C_BLINK)
     for i, e in enumerate(b.get("errors") or []):
         for j, part in enumerate(_wrap(clean(e, a), iw, 2)):
             add(6 - i if j == 0 else 1, [(part, C_RED)])
@@ -856,7 +890,10 @@ def bar_cells(sp: dict, width: int) -> tuple[int, int, int]:
 def _capacity_lines(b: dict, iw: int, g: dict) -> list[tuple[int, list]]:
     sp = capacity_split(b)
     if sp is None:
-        return [(4, [("Space  ", C_GREY), (f"not measured yet ({fmt_bytes(b.get('capacity_bytes'))})", "")])]
+        t = f"not measured yet ({fmt_bytes(b.get('capacity_bytes'))})"
+        if 7 + len(t) > iw:
+            t = "not measured yet"
+        return [(4, [("Space  ", C_GREY), (t, "")])]
     pct = max(0, min(100, round(100 * sp["used"] / sp["cap"])))
     bw = max(4, iw - 12)                  # "Space  " + bar + " 100%"
     nu, nf, nr = bar_cells(sp, bw)
@@ -877,6 +914,8 @@ def _capacity_lines(b: dict, iw: int, g: dict) -> list[tuple[int, list]]:
         segs, n = legend(fmt_short, "  ")
         if n > iw:
             segs, n = legend(fmt_short, " ")
+        if n > iw:                        # the reserve is still the yellow end of the bar
+            segs = segs[:4]
     return [(5, bar), (4, segs)]
 
 
@@ -907,12 +946,23 @@ def _draw_bay(cv: _Canvas, r: int, c: int, w: int, h: int, b: dict, g: dict, a: 
     # The badge grows with the box: 1 line, 3 lines (+ a blank line around), or 5.
     grow = 4 if spare >= 8 and ih >= 20 else (2 if spare >= 4 and ih >= 10 else 0)
     big = grow > 0
+    # Tall boxes (a strip of four on a wall screen): the badge goes to the same row in
+    # every box (about a third of the way down) instead of right under the name, so the
+    # four badges line up and the bottom of the box is not left empty.
+    n_badge = 1 + grow + (2 if big else 0)
+    bi = next((i for i, ln in enumerate(lines) if "badge" in ln), None)
+    pad = 0
+    if bi is not None and ih >= 16:
+        pre, post = bi, len(lines) - bi - 1
+        want = max(0, round((ih - n_badge) * 0.3))
+        pad = max(0, min(want - pre, ih - pre - n_badge - post))
     row = r + 1
     if len(lines) == 1 and lines[0].get("vcenter"):
         row = r + 1 + (ih - 1) // 2
     for ln in lines:
         if "badge" in ln:
             text, sgr = ln["badge"]
+            row += pad
             if big:
                 row += 1
             n = 1 + grow
@@ -1009,6 +1059,70 @@ def _full(cv: _Canvas, s: dict, g: dict, a: bool, wrap: bool) -> None:
             cv.put(lr + 1, x0 + 2, _fit("No events yet.", inner, g), C_GREY)
 
 
+def _bays(cv: _Canvas, s: dict, g: dict, a: bool, log_lines: int) -> None:
+    """Bay boxes first: the four bays in one row (2x2 on narrower screens) over the full
+    width, then alerts (up to 3 lines) and a few log lines along the bottom."""
+    cols, rows = cv.cols, cv.rows
+    top, end = 1, rows - 1                      # header above, key bar on the last row
+    bays = (s.get("bays") or [])[:BAYS]
+    while len(bays) < BAYS:
+        bays.append({"kind": "empty", "bay": None, "pos": len(bays) + 1})
+    extra = s.get("extra") or []
+    al = _alert_lines(s, cols - 1, False, a)
+    events = s.get("events") or []
+    one_row = cols >= ROW_COLS
+    min_grid = 10 if one_row else 16           # a bay box keeps name, badge, state, nights, space
+    n_al = max(1, min(len(al), 3))
+    n_ex = 1 if extra else 0
+    n_log = min(log_lines, len(events)) if log_lines else 0
+    while end - top - (n_al + n_ex + (n_log + 1 if n_log else 0)) < min_grid:
+        if n_log:
+            n_log -= 1
+        elif n_ex:
+            n_ex = 0
+        elif n_al > 1:
+            n_al -= 1
+        else:
+            break
+    bottom = n_al + n_ex + (n_log + 1 if n_log else 0)
+    grid_h = end - top - bottom
+    if one_row:
+        w = cols // BAYS
+        for i, b in enumerate(bays):
+            x = i * w
+            _draw_bay(cv, top, x, (cols - x) if i == BAYS - 1 else w, grid_h, b, g, a)
+    else:
+        lw, th = cols // 2, grid_h // 2
+        for i, b in enumerate(bays):
+            x, y = (i % 2) * lw, top + (i // 2) * th
+            _draw_bay(cv, y, x, (cols - lw) if i % 2 else lw, (grid_h - th) if i // 2 else th, b, g, a)
+    r = top + grid_h
+    if n_ex:
+        items = []
+        for b in extra:
+            name = clean(b.get("name") or KIND_TEXT.get(b.get("kind"), (b.get("kind") or "?", ""))[0], a)
+            items.append(f"{b.get('pos') or '?'} {name} ({'safe' if b.get('safe') else 'IN USE'})")
+        cv.put(r, 1, _fit(f"Also connected ({len(extra)}): " + f" {g['dot']} ".join(items), cols - 2, g),
+               C_TITLE)
+        r += 1
+    if al:
+        for i, segs in enumerate(al[:n_al]):
+            if i == n_al - 1 and len(al) > n_al:
+                cv.put(r, 1, _fit(f"+{len(al) - i} more alerts {g['dash']} see the web page", cols - 2, g), C_YELLOW)
+            else:
+                _put_segs(cv, r, 1, cols - 2, segs, g)
+            r += 1
+    else:
+        cv.put(r, 1, _fit("No alerts. Everything is fine.", cols - 2, g), C_GREEN)
+        r += 1
+    if n_log:
+        cv.put(r, 0, (g["h"] * 2 + " Log " + g["h"] * cols)[:cols], C_GREY)
+        r += 1
+        for e in events[:n_log]:
+            _put_segs(cv, r, 1, cols - 2, _event_lines(e, cols - 2, False, a)[0], g)
+            r += 1
+
+
 def _compact_bay_line(cv: _Canvas, r: int, c: int, w: int, b: dict, g: dict, a: bool) -> None:
     kind = b.get("kind")
     pos = b.get("pos")
@@ -1060,7 +1174,7 @@ def _compact_bay_detail(b: dict, g: dict, a: bool) -> list | None:
     return segs
 
 
-def _compact(cv: _Canvas, s: dict, g: dict, a: bool, wrap: bool) -> None:
+def _compact(cv: _Canvas, s: dict, g: dict, a: bool, wrap: bool, log_lines: int | None = None) -> None:
     cols, rows = cv.cols, cv.rows
     avail = rows - 2
     bays = list((s.get("bays") or [])[:BAYS]) + list(s.get("extra") or [])
@@ -1105,6 +1219,8 @@ def _compact(cv: _Canvas, s: dict, g: dict, a: bool, wrap: bool) -> None:
         else:
             cv.put(r, 0, _fit("No alerts.", cols, g), C_GREEN)
             r += 1
+    if log_lines is not None:
+        end = min(end, r + 1 + log_lines) if log_lines else r
     if end - r >= 2:
         cv.put(r, 0, (g["h"] * 2 + " Log (newest first) " + g["h"] * cols)[:cols], C_GREY)
         r += 1
@@ -1118,16 +1234,20 @@ def _compact(cv: _Canvas, s: dict, g: dict, a: bool, wrap: bool) -> None:
                 r += 1
 
 
-def layout_for(cols: int, rows: int) -> str:
+def layout_for(cols: int, rows: int, log: str = "small") -> str:
+    """tiny | compact (one line per bay) | bays (bay boxes first, small log or none) |
+    full (2x2 bays beside a big alerts + log column; only with log "big")."""
     if cols < MIN_COLS or rows < MIN_ROWS:
         return "tiny"
-    if cols < COMPACT_COLS or rows < COMPACT_ROWS:
-        return "compact"
-    return "full"
+    if log == "big" and cols >= COMPACT_COLS and rows >= COMPACT_ROWS:
+        return "full"
+    if cols >= BAYS_COLS and rows >= BAYS_ROWS:
+        return "bays"
+    return "compact"
 
 
 def render(snapshot: dict, cols: int, rows: int, unicode: bool = True, wrap: bool = False,
-           paused: bool = False, color: bool = True) -> list[str]:
+           paused: bool = False, color: bool = True, log: str = "small") -> list[str]:
     """The screen for a cols x rows terminal: exactly ``rows`` lines, each exactly ``cols``
     visible characters (SGR sequences excluded). ``color=False`` gives plain text."""
     cols = max(1, min(int(cols or 80), MAX_COLS))
@@ -1136,7 +1256,8 @@ def render(snapshot: dict, cols: int, rows: int, unicode: bool = True, wrap: boo
     a = not unicode
     cv = _Canvas(cols, rows)
     s = snapshot or {}
-    kind = layout_for(cols, rows)
+    log = log if log in LOG_MODES else "small"
+    kind = layout_for(cols, rows, log)
     if kind == "tiny":
         msgs = ["make the window bigger", f"(at least {MIN_COLS}x{MIN_ROWS})"]
         mid = max(0, rows // 2 - 1)
@@ -1147,13 +1268,16 @@ def render(snapshot: dict, cols: int, rows: int, unicode: bool = True, wrap: boo
     _header(cv, s, g, a, paused, compact=(kind == "compact"))
     if kind == "full":
         _full(cv, s, g, a, wrap)
+    elif kind == "bays":
+        _bays(cv, s, g, a, 0 if log == "off" else SMALL_LOG_LINES)
     else:
-        _compact(cv, s, g, a, wrap)
-    _keybar(cv, s, g, a, paused, wrap)
+        _compact(cv, s, g, a, wrap, None if log == "big" else (0 if log == "off" else SMALL_LOG_LINES))
+    _keybar(cv, s, g, a, paused, wrap, log)
     return cv.lines(color)
 
 
-def plain_text(snapshot: dict, cols: int = 120, rows: int = 34, unicode: bool = True) -> str:
+def plain_text(snapshot: dict, cols: int = 120, rows: int = 34, unicode: bool = True,
+               log: str = "small") -> str:
     """One-shot plain-text snapshot (ssh with a command, or without a terminal)."""
-    lines = render(snapshot, cols, rows, unicode=unicode, wrap=True, color=False)
+    lines = render(snapshot, cols, rows, unicode=unicode, wrap=True, color=False, log=log)
     return "\n".join(ln.rstrip() for ln in lines) + "\n"

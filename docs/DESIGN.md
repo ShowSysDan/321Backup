@@ -704,11 +704,15 @@ is not listed). Copy night: the newest `copying <night>` job log line of the run
 Events: `TERMINAL_CONNECT` / `TERMINAL_DISCONNECT` INFO with `client=<address>`, always to
 syslog, persisted at most once a minute per (client, code).
 
-`render(snapshot, cols, rows, unicode=True, wrap=False, paused=False, color=True) -> list[str]`:
-pure; exactly `rows` lines of exactly `cols` visible cells (size capped at 300×120). Layouts:
-full (≥ 110×30): header bar, 2×2 bay boxes in the left 60 %, alerts box + log box right,
-key bar; compact (≥ 40×10): one line (+ detail line, + error line) per bay, alerts, log; tiny:
-"make the window bigger". A `_Canvas` of (char, sgr) cells guarantees the width (`put()`
+`render(snapshot, cols, rows, unicode=True, wrap=False, paused=False, color=True, log="small")
+-> list[str]`: pure; exactly `rows` lines of exactly `cols` visible cells (size capped at
+300×120). Layouts (`layout_for(cols, rows, log)`): bays (≥ 72×16, the default): header bar,
+the four bay boxes in one row across the full width (2×2 below 96 columns) with the badges
+on one row, then up to 3 alert lines, an "Also connected" line and `SMALL_LOG_LINES` (3)
+log lines (none with log "off"), key bar; full (log "big" and ≥ 110×30): 2×2 bay boxes in
+the left 60 %, alerts box + log box right; compact (≥ 40×10): one line (+ detail line,
++ error line) per bay, alerts, log (3 lines unless "big"); tiny: "make the window bigger".
+The log mode is per viewer (`l` cycles small → off → big), starting from `TERMINAL_LOG`. A `_Canvas` of (char, sgr) cells guarantees the width (`put()`
 cleans every string itself); SGR only from
 `ALLOWED_SGR` (0, 1, 5, 7, 30–37, 40–47, 90–97, 100–107 and their resets). Every data string
 goes through `clean()` (drops C0/C1/DEL, Cf/Cs/Co/Cn/Mn/Me, maps wide chars to `?`, and with

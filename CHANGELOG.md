@@ -86,6 +86,16 @@
   ssh command at the end. Limit port 5322 like 5321 if headset is reachable from
   untrusted networks.
 
+### Readout: bays first, for the wall screen
+- New default layout: the four bay boxes side by side across the full width (2×2 below
+  96 columns), badges on the same row, alerts (up to 3 lines) and the newest 3 log lines
+  underneath. It is used from 72×16 up, so a wide, short screen (lower third of a portrait
+  1080p monitor) shows the boxes instead of the one-line list and a big log.
+- `l` cycles the log: small → off → big (the previous 2×2 + alerts/log column layout).
+  Default per viewer: `TERMINAL_LOG` (Settings → Status readout).
+- Long lines in narrow boxes wrap (state, kind, identify) or shorten (nights, space
+  legend, SMART) instead of being cut off.
+
 ### Readout: more per bay
 - Each bay box now shows the oldest night as well as the newest, and a **Space** bar like
   the dashboard's (used / free for backups / reserve, in cyan / green / yellow) with a

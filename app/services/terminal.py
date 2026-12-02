@@ -369,6 +369,10 @@ class StatusServer:
     def refresh_seconds(self) -> int:
         return _int_cfg(self.app, "TERMINAL_REFRESH_SECONDS", 2, 1, 60)
 
+    def log_mode(self) -> str:
+        mode = str(self.app.config.get("TERMINAL_LOG") or "small").strip().lower()
+        return mode if mode in view.LOG_MODES else "small"
+
     def force_ascii(self) -> bool:
         return bool(self.app.config.get("TERMINAL_ASCII", False))
 
@@ -601,6 +605,7 @@ def _make_classes(asyncssh, owner: StatusServer):
             self.wrap = False
             self.paused = False
             self.paused_at = 0.0
+            self.log_mode = owner.log_mode()
             self.frozen = None              # the log lines kept while paused
             self.prev: list[str] | None = None
             self._resize = None
@@ -715,6 +720,12 @@ def _make_classes(asyncssh, owner: StatusServer):
                 elif ch in ("w", "W"):
                     self.wrap = not self.wrap
                     self.redraw()
+                elif ch in ("l", "L"):
+                    modes = view.LOG_MODES
+                    self.log_mode = modes[(modes.index(self.log_mode) + 1) % len(modes)]
+                    if self.log_mode == "off":
+                        self.set_paused(False)
+                    self.redraw(full=True)
 
         def set_paused(self, on: bool) -> None:
             """Pausing freezes only the log panel (to read it); the bays, their SAFE TO
@@ -818,7 +829,7 @@ def _make_classes(asyncssh, owner: StatusServer):
             if self.paused and self.frozen is not None:
                 snap = dict(snap, events=self.frozen)
             lines = view.render(snap, self.cols, self.rows, unicode=self.unicode, wrap=self.wrap,
-                                paused=self.paused)
+                                paused=self.paused, log=self.log_mode)
             out = []
             if full or self.prev is None or len(self.prev) != len(lines):
                 out.append("\x1b[0m\x1b[2J")

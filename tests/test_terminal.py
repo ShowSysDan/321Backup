@@ -49,8 +49,8 @@ def check_frame(lines, cols, rows):
 
 @pytest.mark.parametrize("cols,rows", [(120, 34), (160, 45), (200, 60), (300, 120)])
 def test_full_layout_landscape(cols, rows):
-    text = check_frame(tv.render(demo_snapshot(), cols, rows), cols, rows)
-    assert tv.layout_for(cols, rows) == "full"
+    text = check_frame(tv.render(demo_snapshot(), cols, rows, log="big"), cols, rows)
+    assert tv.layout_for(cols, rows, "big") == "full"
     head = text.splitlines()[0]
     assert "321Backup 0.3.0" in head and "headset" in head and "HEALTH DOWN" in head and "14:03:07" in head
     assert "Next copy Thu 03:30" in head and "Next verify Sun 23:00" in head
@@ -59,7 +59,7 @@ def test_full_layout_landscape(cols, rows):
               "empty", "Alerts (2)", "Log (newest first)", "NIGHT_COPIED", "IDENTIFY"):
         assert s in text, s
     last = text.splitlines()[-1]
-    assert last.startswith("q Quit  p Pause  w Wrap: off")
+    assert last.startswith("q Quit  l Log: big  p Pause  w Wrap: off")
     assert "Offsite: Grey-3 (newest 11-23, 9 days)" in last
     # 2x2 grid: bays 1 and 2 share a row, bays 3 and 4 share a lower row; alerts on the right.
     lines = text.splitlines()
@@ -72,16 +72,17 @@ def test_full_layout_landscape(cols, rows):
 
 def test_newest_events_first_and_wrap_toggle():
     snap = demo_snapshot()
-    text = check_frame(tv.render(snap, 120, 34), 120, 34)
+    text = check_frame(tv.render(snap, 120, 34, log="big"), 120, 34)
     assert text.index("NIGHT_COPIED") < text.index("SMART_HOT") < text.index("SYNC_FAILED")
     assert "…" in text and "kept until a copy succeeds again" not in text
-    wrapped = check_frame(tv.render(snap, 120, 34, wrap=True), 120, 34)
+    wrapped = check_frame(tv.render(snap, 120, 34, wrap=True, log="big"), 120, 34)
     assert "w Wrap: on" in wrapped and "ProductionDatabase.dump" in wrapped and "SMART_HOT Blue-2:" in wrapped and "temperature is 63" in wrapped
 
 
-def test_compact_layout_100x28():
-    assert tv.layout_for(100, 28) == "compact"
-    text = check_frame(tv.render(demo_snapshot(), 100, 28), 100, 28)
+def test_compact_layout_70x28():
+    assert tv.layout_for(70, 28) == "compact"
+    assert tv.layout_for(100, 15) == "compact"
+    text = check_frame(tv.render(demo_snapshot(), 70, 28, log="big"), 70, 28)
     lines = text.splitlines()
     assert lines[1].startswith("1 Blue-1") and "SAFE TO REMOVE" in lines[1] and "TAKE" in lines[1]
     assert any(ln.startswith("2 Blue-2") and "DO NOT REMOVE" in ln and "45%" in ln for ln in lines)
@@ -222,11 +223,25 @@ def _one(b):
 ])
 def test_bay_states(bay, expect):
     for cols, rows in ((120, 34), (160, 45)):
-        text = check_frame(tv.render(_one(bay), cols, rows), cols, rows)
+        text = check_frame(tv.render(_one(bay), cols, rows, log="big"), cols, rows)
         left = "\n".join(ln[: cols * 3 // 10] for ln in text.splitlines())
         for e in expect:
             assert e in left, (e, left)
     check_frame(tv.render(_one(bay), 80, 24), 80, 24)
+    # Four bays in a row (wall screen, ~26 characters inside a box): long lines wrap
+    # instead of being cut, so every word still shows.
+    for cols, rows in ((108, 28), (120, 30)):
+        text = check_frame(tv.render(_one(bay), cols, rows), cols, rows)
+        box = " ".join(ln[: cols // 4] for ln in text.splitlines()[1:-1])
+        words = " ".join(box.replace("│", " ").split())
+        for e in expect:
+            if e in ("TAKE THIS ONE",):
+                e = "TAKE"
+            if e.startswith("Newest") or e.startswith("Free"):
+                continue
+            e = e.replace("rsv 10%", "")
+            for w in e.split():
+                assert w in words, (w, e, words)
 
 
 def test_bay_border_colors():
@@ -249,15 +264,18 @@ def test_long_names_and_messages_are_truncated():
         for wrap in (False, True):
             text = check_frame(tv.render(snap, cols, rows, wrap=wrap), cols, rows)
             assert "…" in text
-    text = check_frame(tv.render(snap, 120, 34), 120, 34)
+    text = check_frame(tv.render(snap, 120, 34, log="big"), 120, 34)
     assert "more line(s)" in text
+    assert "more alerts" in check_frame(tv.render(snap, 120, 30), 120, 30)
 
 
 def test_extra_devices_listed_below_the_grid():
     snap = demo_snapshot()
     snap["extra"] = [other_bay(5, "foreign"), drive_bay(6, "Blue-6")]
-    text = check_frame(tv.render(snap, 120, 34), 120, 34)
+    text = check_frame(tv.render(snap, 120, 34, log="big"), 120, 34)
     assert "Also connected (2):" in text and "5 foreign disk" in text and "6 Blue-6" in text
+    text = check_frame(tv.render(snap, 120, 30), 120, 30)
+    assert "Also connected (2):" in text and "5 foreign disk" in text and "6 Blue-6 (safe)" in text
     text = check_frame(tv.render(snap, 80, 24), 80, 24)
     assert "6 Blue-6" in text
 
@@ -412,10 +430,14 @@ def test_live_view_over_ssh(app, initialized_drive, sim_drive, ssh_server):
             assert "38;5" not in first and "38;2" not in first
             # Resize: compact list, then "make the window bigger".
             proc.change_terminal_size(80, 24)
-            await _read_until(proc.stdout, "Log (newest first)")
+            await _read_until(proc.stdout, " Log: ")
             proc.change_terminal_size(30, 8)
             await _read_until(proc.stdout, "make the window bigger")
             proc.change_terminal_size(120, 34)
+            await _read_until(proc.stdout, "Log: small")
+            proc.stdin.write("l")                        # small -> off
+            await _read_until(proc.stdout, "Log: off")
+            proc.stdin.write("l")                        # off -> big: the alerts + log column
             await _read_until(proc.stdout, "Alerts")
             proc.stdin.write("w")
             await _read_until(proc.stdout, "Wrap: on")
@@ -444,7 +466,7 @@ def test_only_changed_lines_are_sent(app, ssh_server):
     async def go():
         async with await _connect(srv.port) as conn:
             proc = await conn.create_process(term_type="xterm", term_size=(120, 34))
-            first = await _read_until(proc.stdout, "Log (newest first)")
+            first = await _read_until(proc.stdout, " Log: ")
             await asyncio.sleep(2.5)                   # two refreshes: only the clock line changes
             more = ""
             try:
@@ -466,7 +488,7 @@ def test_connect_events_are_rate_limited(app, ssh_server):
         for _ in range(3):
             async with await _connect(srv.port) as conn:
                 proc = await conn.create_process(term_type="xterm", term_size=(120, 34))
-                await _read_until(proc.stdout, "Log (newest first)")
+                await _read_until(proc.stdout, " Log: ")
                 proc.stdin.write("q")
                 await _read_until(proc.stdout, "Disconnected")
                 await asyncio.wait_for(proc.wait_closed(), 10)
@@ -486,7 +508,7 @@ def test_ascii_user_and_dumb_terminal(app, ssh_server):
         for user, term in (("ascii", "xterm"), ("status", "vt100")):
             async with await _connect(srv.port, username=user) as conn:
                 proc = await conn.create_process(term_type=term, term_size=(120, 34))
-                out = await _read_until(proc.stdout, "Log (newest first)")
+                out = await _read_until(proc.stdout, " Log: ")
                 assert "┌" not in out and "+-" in out
                 proc.stdin.write("q")
                 await _read_until(proc.stdout, "Disconnected")
@@ -522,7 +544,7 @@ def test_sftp_scp_and_forwarding_refused(app, ssh_server):
                 await conn.forward_remote_port("127.0.0.1", 0, "127.0.0.1", 22)   # ssh -R
             # Still usable afterwards: a normal view works on the same connection.
             proc = await conn.create_process(term_type="xterm", term_size=(120, 34))
-            await _read_until(proc.stdout, "Log (newest first)")
+            await _read_until(proc.stdout, " Log: ")
             proc.stdin.write("q")
             await _read_until(proc.stdout, "Disconnected")
 
@@ -538,7 +560,7 @@ def test_max_sessions(app, ssh_server):
             procs = []
             for c in conns[:2]:
                 p = await c.create_process(term_type="xterm", term_size=(120, 34))
-                await _read_until(p.stdout, "Log (newest first)")
+                await _read_until(p.stdout, " Log: ")
                 procs.append(p)
             extra = await conns[2].create_process(term_type="xterm", term_size=(120, 34))
             out = await _read_until(extra.stdout, "too many viewers")
@@ -550,7 +572,7 @@ def test_max_sessions(app, ssh_server):
             await _read_until(procs[0].stdout, "Disconnected")
             await asyncio.wait_for(procs[0].wait_closed(), 10)
             p = await conns[2].create_process(term_type="xterm", term_size=(120, 34))
-            await _read_until(p.stdout, "Log (newest first)")
+            await _read_until(p.stdout, " Log: ")
         finally:
             for c in conns:
                 c.close()
@@ -565,7 +587,7 @@ def test_input_flood_disconnects(app, ssh_server):
     async def go():
         async with await _connect(srv.port) as conn:
             proc = await conn.create_process(term_type="xterm", term_size=(120, 34))
-            await _read_until(proc.stdout, "Log (newest first)")
+            await _read_until(proc.stdout, " Log: ")
             proc.stdin.write("x" * 20000)
             await _read_until(proc.stdout, "Too much input")
             await asyncio.wait_for(proc.wait_closed(), 10)
@@ -764,7 +786,7 @@ def test_a_client_that_stops_reading_is_dropped(app, ssh_server):
     async def go():
         async with await _connect(srv.port) as conn:
             proc = await conn.create_process(term_type="xterm", term_size=(120, 34), window=1 << 30)
-            await _read_until(proc.stdout, "Log (newest first)")
+            await _read_until(proc.stdout, " Log: ")
             sess = _server_session(srv)
             t = sess.conn._transport
             srv.loop.call_soon_threadsafe(setattr, t, "get_write_buffer_size", lambda: 2 << 20)
@@ -781,7 +803,7 @@ def test_window_changes_are_coalesced_and_count_as_input(app, ssh_server):
     async def go():
         async with await _connect(srv.port) as conn:
             proc = await conn.create_process(term_type="xterm", term_size=(120, 34))
-            await _read_until(proc.stdout, "Log (newest first)")
+            await _read_until(proc.stdout, " Log: ")
             for i in range(40):
                 proc.change_terminal_size(100 + i % 2, 30)
             await asyncio.sleep(1.0)
@@ -855,7 +877,7 @@ def test_only_locale_variables_are_accepted_and_term_is_checked(app, ssh_server)
         async with await _connect(srv.port) as conn:
             proc = await conn.create_process(term_type="Blue-1 FAILED, replace now", term_size=(120, 34),
                                              env={"LANG": "C", "EVIL": "x" * 20000})
-            await _read_until(proc.stdout, "Log (newest first)")
+            await _read_until(proc.stdout, " Log: ")
             sess = _server_session(srv)
             env = dict(sess.chan.get_environment())
             assert "EVIL" not in env and env.get("LANG") == "C"
@@ -880,7 +902,7 @@ def test_pause_freezes_only_the_log_and_ends_by_itself(app, ssh_server, sim_driv
     async def go():
         async with await _connect(srv.port) as conn:
             proc = await conn.create_process(term_type="xterm", term_size=(120, 34))
-            await _read_until(proc.stdout, "Log (newest first)")
+            await _read_until(proc.stdout, " Log: ")
             proc.stdin.write(" ")                                  # space no longer pauses
             await asyncio.sleep(0.5)
             proc.stdin.write("p")
@@ -920,7 +942,7 @@ def test_a_render_error_closes_one_viewer_and_the_refresh_goes_on(app, ssh_serve
             bad = await c1.create_process(term_type="xterm", term_size=(99, 30))
             good = await c2.create_process(term_type="xterm", term_size=(120, 34))
             await _read_until(bad.stdout, "Log")
-            await _read_until(good.stdout, "Log (newest first)")
+            await _read_until(good.stdout, " Log: ")
             state["boom"] = True
             await _read_until(bad.stdout, "Display error")
             await asyncio.sleep(2.5)
@@ -1019,7 +1041,7 @@ def test_stop_is_quick_with_a_stalled_connection(app, ssh_server):
     async def go():
         conn = await _connect(srv.port)
         proc = await conn.create_process(term_type="xterm", term_size=(120, 34))
-        await _read_until(proc.stdout, "Log (newest first)")
+        await _read_until(proc.stdout, " Log: ")
         t0 = time.monotonic()
         await asyncio.to_thread(srv.stop)
         assert time.monotonic() - t0 < 4.5
@@ -1063,5 +1085,73 @@ def test_fmt_short():
 
 
 def test_oldest_and_range_in_compact():
-    text = tv.plain_text(_one(drive_bay(1, "Blue-1")), 80, 24)
+    text = tv.plain_text(_one(drive_bay(1, "Blue-1")), 70, 24)
     assert "11-18 to 12-01 (14)" in text and "used 33%" in text
+
+
+# ── bays-first layout (default) ──────────────────────────────────────────
+
+@pytest.mark.parametrize("cols,rows", [(96, 16), (108, 28), (120, 30), (120, 34), (135, 36), (160, 45), (300, 120)])
+def test_bays_layout_four_in_a_row(cols, rows):
+    assert tv.layout_for(cols, rows) == "bays"
+    text = check_frame(tv.render(demo_snapshot(), cols, rows), cols, rows)
+    lines = text.splitlines()
+    r1 = next(i for i, ln in enumerate(lines) if "Bay 1" in ln)
+    assert all(f"Bay {n}" in lines[r1] for n in (2, 3, 4)), "four bays side by side"
+    for want in ("Blue-1", "SAFE TO REMOVE", "DO NOT REMOVE", "State", "Newest", "Space"):
+        assert want in text, want
+    assert "Alerts (" not in text, "no alerts column"
+    assert lines[-1].startswith("q Quit  l Log: small  p Pause")
+    # small log: at most 3 event lines, under a rule
+    log_at = next(i for i, ln in enumerate(lines) if ln.startswith("── Log"))
+    assert log_at > r1 and len(lines) - 1 - (log_at + 1) <= tv.SMALL_LOG_LINES
+    assert "NIGHT_COPIED" in text and "VERIFY_OK" not in text
+
+
+def test_bays_layout_2x2_when_narrow():
+    assert tv.layout_for(80, 24) == "bays"
+    lines = check_frame(tv.render(demo_snapshot(), 80, 24), 80, 24).splitlines()
+    r1 = next(i for i, ln in enumerate(lines) if "Bay 1" in ln)
+    r3 = next(i for i, ln in enumerate(lines) if "Bay 3" in ln)
+    assert "Bay 2" in lines[r1] and "Bay 4" in lines[r3] and r3 > r1
+
+
+def test_log_off_shows_no_log_but_keeps_alerts():
+    text = check_frame(tv.render(demo_snapshot(), 120, 30, log="off"), 120, 30)
+    assert "Log" not in text.replace("l Log: off", "") and "NIGHT_COPIED" not in text
+    assert "temperature is 63" in text and "Grey-3 was removed" in text
+    assert text.splitlines()[-1].startswith("q Quit  l Log: off  ")
+    assert "Pause" not in text.splitlines()[-1]
+
+
+def test_log_big_falls_back_to_bays_on_small_screens():
+    assert tv.layout_for(100, 28, "big") == "bays"
+    assert tv.layout_for(120, 34, "big") == "full"
+    assert tv.layout_for(120, 34, "off") == "bays"
+
+
+def test_bad_log_mode_is_small():
+    assert tv.render(demo_snapshot(), 120, 30, log="nonsense") == tv.render(demo_snapshot(), 120, 30)
+
+
+def test_bays_layout_no_alerts_and_extra_devices():
+    snap = demo_snapshot()
+    snap["alerts"] = []
+    snap["errors"] = {}
+    snap["extra"] = [dict(snap["bays"][2], pos=5), dict(snap["bays"][0], pos=6, name="Blue-9")]
+    text = check_frame(tv.render(snap, 120, 30), 120, 30)
+    assert "No alerts. Everything is fine." in text
+    assert "Also connected (2):" in text and "Blue-9 (safe)" in text
+
+
+def test_bays_layout_many_alerts_capped():
+    snap = demo_snapshot()
+    snap["alerts"] = [{"level": "warning", "message": f"warning {i}"} for i in range(7)]
+    text = check_frame(tv.render(snap, 120, 30), 120, 30)
+    assert "warning 0" in text and "warning 1" in text and "more alerts" in text and "warning 6" not in text
+
+
+@pytest.mark.parametrize("cols,rows", [(72, 16), (96, 16), (200, 18)])
+def test_bays_layout_short_screens_keep_the_boxes(cols, rows):
+    text = check_frame(tv.render(demo_snapshot(), cols, rows), cols, rows)
+    assert "SAFE TO REMOVE" in text and "DO NOT REMOVE" in text and "Blue-1" in text
