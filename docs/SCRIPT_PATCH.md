@@ -15,6 +15,22 @@ The snippets use the script's own `log` function and `$DIR` variable (the night
 folder, `/home/pgbackups/YYYY-MM-DD`). If your copy names them differently, change
 the snippets to match.
 
+
+> **Full modified script:** [`deploy/refresh-test-db.sh`](../deploy/refresh-test-db.sh) is the
+> 2026-09-28 script with both additions already applied. You can install it as a whole
+> instead of editing by hand:
+>
+> ```bash
+> sudo cp -a /usr/local/bin/refresh-test-db.sh /usr/local/bin/refresh-test-db.sh.pre-321backup
+> sudo install -o root -g root -m 0755 ~/321Backup/deploy/refresh-test-db.sh /usr/local/bin/refresh-test-db.sh
+> sudo bash -n /usr/local/bin/refresh-test-db.sh && echo "syntax OK"
+> ```
+>
+> One difference from the snippet in §1: in the full script a hold skips only the
+> drop/restore of the test databases. The 12-day prune and the `=== refresh done` line
+> still run, so `/home/pgbackups` keeps rotating during a long recovery. A re-run on the
+> same day also deletes the old `SHA256SUMS` first.
+
 ---
 
 ## 1. Hold flag: put it after the dumps (and after §2), before the test databases are dropped
