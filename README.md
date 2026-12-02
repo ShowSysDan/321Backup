@@ -766,6 +766,12 @@ means nobody docked one. The full list, with what clears each message, is in
 Start with `journalctl -u 321backup -n 100` and the job's log on the **Jobs** page.
 [docs/OPERATIONS.md](docs/OPERATIONS.md#troubleshooting) has a longer table.
 
+**"helper … usage:" / "helper out of date".** After `git pull`, restarting the service runs the
+new app, but the root helper in `/usr/local/sbin` is only replaced by the installer. A newer app
+then asks the old helper for verbs it does not know (SMART reads show `helper smart failed
+(exit 1): … usage: …`). Fix: `cd ~/321Backup && sudo ./install.sh`. The dashboard shows a
+yellow "helper out of date" banner whenever the installed helper differs from the checkout.
+
 **Drive pulled too early.** The banner says which drive and which night was being
 written. Put the drive back in the dock. A repair job runs before anything else uses
 it: `e2fsck -p` if it was not cleanly unmounted, unfinished `*.partial` copies removed,

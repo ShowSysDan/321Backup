@@ -140,6 +140,14 @@ def collect(app) -> list[Alert]:
     if tp:
         out.append(Alert("warning", "status readout over SSH is off", tp, "/settings", down=False))
 
+    try:
+        from app.services.install_check import helper_problem
+        hp = helper_problem(app.config)
+    except Exception:
+        hp = None
+    if hp:
+        out.append(Alert("warning", "helper out of date: run install.sh", hp, None, down=False))
+
     from app.services.settings_service import ENV_FILE_HINT
     stale = app.config.get("STALE_LOCKED_SETTINGS") or []
     if stale:

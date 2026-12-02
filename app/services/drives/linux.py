@@ -157,8 +157,12 @@ class LinuxBackend(DriveBackend):
             if res.returncode == HELPER_BUSY_EXIT:
                 raise DriveBusyError(f"the helper is busy with another drive operation; try again later "
                                      f"({msg[-1] if msg else 'lock busy'})")
-            raise DriveError(f"helper {args[0]} failed (exit {res.returncode}): "
-                             f"{msg[-1] if msg else 'no output'}")
+            last = msg[-1] if msg else "no output"
+            from app.services.install_check import helper_usage_hint
+            hint = helper_usage_hint(args[0], last) if args else None
+            if hint:
+                raise DriveError(hint)
+            raise DriveError(f"helper {args[0]} failed (exit {res.returncode}): {last}")
         return res.stdout
 
     # ── enumeration ───────────────────────────────────────────────────────

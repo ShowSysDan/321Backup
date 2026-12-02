@@ -86,6 +86,12 @@
   ssh command at the end. Limit port 5322 like 5321 if headset is reachable from
   untrusted networks.
 
+### Helper out of date
+- After `git pull` without `sudo ./install.sh`, SMART reads failed with the old helper's
+  usage line. The error now says the helper is older than the app and to run install.sh,
+  and a yellow "helper out of date" banner appears whenever `/usr/local/sbin/321backup-helper`
+  differs from `deploy/321backup-helper` (real dock backend only; Kuma stays up).
+
 ### Review fixes (before release)
 - Readout: a client that advertised a huge SSH window and stopped reading could grow the
   service's memory without limit (unsent output in the socket buffer was not counted);
