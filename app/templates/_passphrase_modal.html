@@ -1,0 +1,32 @@
+{# Shows a newly generated passphrase once and asks for its last group back. Filled by keys.js. #}
+<div class="modal fade" id="passphrase-modal" tabindex="-1" aria-labelledby="passphrase-title" aria-hidden="true"
+     data-bs-backdrop="static" data-bs-keyboard="false">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="passphrase-title">New passphrase</h5>
+      </div>
+      <div class="modal-body small">
+        <p id="passphrase-intro" class="mb-2"></p>
+        <div class="border rounded p-3 text-center mb-2 bg-body-tertiary">
+          <code class="fs-5 user-select-all" id="passphrase-text"></code>
+        </div>
+        <ul class="mb-3">
+          <li>Write it on paper and keep it somewhere safe, away from the drives. <strong>It is shown only now.</strong></li>
+          <li>Letters and digits only; there is no 0, O, 1 or I. Case and dashes do not matter when you type it.</li>
+          <li>To open a drive on another Linux computer: <code>sudo cryptsetup open /dev/sdX1 backup</code>, then
+            <code>sudo mount /dev/mapper/backup /mnt</code>.</li>
+        </ul>
+        <label class="form-label mb-1" for="passphrase-confirm">To confirm you wrote it down, type its <strong>last
+          group</strong> (4 characters):</label>
+        <input type="text" class="form-control font-monospace text-uppercase" id="passphrase-confirm" maxlength="4"
+               autocomplete="off" spellcheck="false">
+        <div class="text-danger mt-1" id="passphrase-error"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-outline-secondary" id="passphrase-cancel">Cancel</button>
+        <button type="button" class="btn btn-primary" id="passphrase-ok">I wrote it down</button>
+      </div>
+    </div>
+  </div>
+</div>

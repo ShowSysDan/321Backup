@@ -217,6 +217,15 @@ def settings():
                            env_file_hint=ENV_FILE_HINT)
 
 
+@main_bp.route("/keys")
+def keys():
+    from app.services import drive_keys
+    errors: list = []
+    data = _safe(errors, "Keys", lambda: drive_keys.overview(_app()),
+                 {"keystore": {}, "ready": False, "drives": [], "counts": {}, "prev_outstanding": []})
+    return render_template("keys.html", keys=data, page_errors=errors)
+
+
 @main_bp.app_errorhandler(404)
 def not_found(_exc):
     if request.path.startswith("/api/"):

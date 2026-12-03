@@ -18,6 +18,16 @@
 {%- endmacro %}
 
 {# SMART verdict badge (drive.smart from Drive.smart_dict()). #}
+{% macro lock_badge(d) -%}
+{%- if d.crypt_pending -%}
+<span class="badge bg-warning text-dark" title="{{ 'encryption' if d.crypt_pending == 'encrypt' else 'new master key' }} not finished"><i class="bi bi-hourglass-split me-1"></i>{{ 'encrypting' if d.crypt_pending == 'encrypt' else 're-keying' }}</span>
+{%- elif d.crypt_error -%}
+<span class="badge bg-danger" title="{{ d.crypt_error }}"><i class="bi bi-lock-fill me-1"></i>key problem</span>
+{%- elif d.encrypted -%}
+<span class="badge text-bg-dark border" title="encrypted (LUKS2)"><i class="bi bi-lock-fill text-success"></i></span>
+{%- endif -%}
+{%- endmacro %}
+
 {% macro smart_badge(smart) -%}
 {%- set v = (smart or {}).get('verdict') -%}
 {%- if v -%}

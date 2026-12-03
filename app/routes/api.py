@@ -27,7 +27,7 @@ logger = logging.getLogger(__name__)
 api_bp = Blueprint("api", __name__)
 
 JOB_KINDS = ("sync", "scrub", "verify_restore", "restore", "initialize", "source_check", "eject",
-             "repair", "fsck")
+             "repair", "fsck", "keys", "encrypt", "rekey", "erase")
 JOB_STATUSES = ("queued", "running", "ok", "warning", "failed", "cancelled", "skipped")
 _ACTIVE = ("queued", "running")
 MAX_NOTES = 2000

@@ -133,6 +133,10 @@ SETTINGS_SCHEMA: list[dict] = [
     dict(key="SYNC_RETRY_MINUTES", type="int", default="2", min=1, max=240, group="Schedule",
          label="First retry after (min)",
          description="Wait before the first retry; each further retry waits twice as long, up to 60 minutes."),
+    dict(key="ENCRYPT_NEW_DRIVES", type="bool", default="true", group="Encryption",
+         label="Encrypt new drives",
+         description="Initialize new SSDs as encrypted (LUKS2) drives once a recovery passphrase is set on the "
+                     "Keys page. Existing drives are encrypted from their page."),
     dict(key="JOB_STUCK_HOURS", type="int", default="6", min=1, max=72, group="Schedule",
          label="Job stuck after (h)",
          description="Health turns DOWN when one job has been running longer than this (a hung copy or restore)."),

@@ -35,7 +35,8 @@ def _newest_source_night():
 
 def _job_text(job) -> str:
     return {"sync": "a copy", "scrub": "a verify", "repair": "a repair", "fsck": "a filesystem check",
-            "verify_restore": "a verify restore", "restore": "a restore"}.get(job.kind, f"a {job.kind} job")
+            "verify_restore": "a verify restore", "restore": "a restore", "keys": "a key check",
+            "encrypt": "an encryption", "rekey": "a new master key", "erase": "a crypto-erase"}.get(job.kind, f"a {job.kind} job")
 
 
 def _int(app, key: str, default: int) -> int:

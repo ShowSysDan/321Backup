@@ -2,6 +2,38 @@
 
 ## 0.3.0 — unreleased (in progress)
 
+### Encrypted drives and the Keys page
+- SSDs can be encrypted (LUKS2). Each drive opens with **headset's key** (root-only in
+  `/etc/321backup/keys`, used automatically) or the **recovery passphrase** (one for all
+  drives, on paper; opens a drive on any Linux computer). New drives are initialized
+  encrypted once a recovery passphrase is set (`ENCRYPT_NEW_DRIVES`). Existing drives
+  are **encrypted in place** with their backups kept, and an interrupted run resumes
+  when the drive is back. Name, UUID and mount folder do not change.
+- New **Keys** page: create headset's key, make or enter the recovery passphrase (shown
+  once, confirmed by typing its last group), replace headset's key (the previous one is
+  kept until every drive has moved), test a passphrase against a docked drive, and the
+  key state of every drive.
+- Drive page **Encryption & keys** card: key slots, personal keys (add/remove), check
+  keys now, **new master key** (in place, resumable; personal keys are removed) and
+  **crypto-erase**. The last two ask for the drive name.
+- A key check runs on every insert of an encrypted drive, before its copy: it adds
+  missing keys, removes replaced ones and saves a header backup
+  (`/etc/321backup/luks-headers`). Secrets never reach the database, logs or syslog.
+- New helper verbs (keystore-*, recovery-set, luks-*, header-backup, encrypt, reencrypt,
+  crypto-erase). probe/mount/umount/fsck/init handle encrypted drives. Long runs hold a
+  per-disk lock instead of the global one. `install.sh` checks for `cryptsetup` and
+  creates headset's key.
+
+### Drive usage and automatic sync retries
+- Each drive's stays in the dock are recorded: inserted / removed events say how long it
+  was away or in the dock ("after 3 days 6 hours away"). Drive pages show the history,
+  a track record (copies, test restores, drills and real recoveries, failures) and the
+  problems with that drive. A drive away longer than `DRIVE_AWAY_WARN_DAYS` (14) is
+  flagged (WARNING `DRIVE_AWAY_LONG`).
+- A sync that ends partial or failed is retried automatically with a growing wait
+  (`SYNC_RETRY_*`), reported to syslog (`SYNC_RETRY_SCHEDULED`, `SYNC_RECOVERED`,
+  `SYNC_RETRY_GAVE_UP`).
+
 ### Drive health (SMART)
 - 321Backup now reads each SSD's own health record (SMART) through the dock: when a
   registered drive is inserted or initialized, after every sync, every day at 06:15

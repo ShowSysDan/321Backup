@@ -27,7 +27,8 @@
 #   4. creates .env (random SECRET_KEY, LOCAL_PG_USER, TRUSTED_HOSTS) if missing; never
 #      overwrites an existing one, only appends SECRET_KEY / LOCAL_PG_USER when they are missing
 #   5. installs deploy/321backup-helper as /usr/local/sbin/321backup-helper (root:root 0755),
-#      /etc/321backup/helper.conf (dock pin, empty at first) and /etc/321backup/install-id
+#      /etc/321backup/helper.conf (dock pin, empty at first) and /etc/321backup/install-id,
+#      and (with cryptsetup) headset's drive key in /etc/321backup/keys (root-only)
 #   6. installs the sudoers rule /etc/sudoers.d/321backup (run user → helper only) after visudo -cf
 #   7. creates the PostgreSQL role named after the run user (SUPERUSER, peer auth) if missing
 #   8. checks the run user can read SOURCE_ROOT and REFRESH_LOG, and grants it with ACLs if not;
@@ -430,6 +431,19 @@ if [[ ! -s "$ETC_DIR/install-id" ]]; then
     ok "created $ETC_DIR/install-id"
 fi
 chown root:root "$ETC_DIR/install-id" && chmod 0644 "$ETC_DIR/install-id"
+
+# Drive encryption (LUKS2): headset's key lives root-only in $ETC_DIR/keys, header
+# backups in $ETC_DIR/luks-headers. The recovery passphrase is made on the Keys page.
+if command -v cryptsetup >/dev/null 2>&1; then
+    ok "cryptsetup present ($(cryptsetup --version 2>/dev/null | head -n1))"
+    if "$HELPER_DST" keystore-init >/dev/null; then
+        ok "drive key store ready ($ETC_DIR/keys, root-only); set the recovery passphrase on the Keys page"
+    else
+        warn "could not create the drive key store in $ETC_DIR/keys; see the helper's message above"
+    fi
+else
+    warn "cryptsetup is not installed: drives cannot be encrypted (apt install cryptsetup-bin), then run install.sh again"
+fi
 
 # ── 6. sudoers ───────────────────────────────────────────────────────────
 step "sudoers"

@@ -108,6 +108,14 @@ class Drive(db.Model):
     sync_retry_count = db.Column(db.Integer, default=0)  # retries used in the current streak
     sync_retry_at = db.Column(db.DateTime)           # next automatic retry (None = none planned)
     sync_retry_reason = db.Column(db.Text)           # why the last sync did not finish
+    # Encryption (app/services/drive_keys.py). No secret is ever stored here.
+    encrypted = db.Column(db.Boolean)                # LUKS2 container (None = not seen yet)
+    key_state = db.Column(db.Text)                   # JSON: key slots found at the last key check
+    key_checked_at = db.Column(db.DateTime)
+    crypt_pending = db.Column(db.String(16))         # "encrypt" | "rekey": run (or resume) on insert
+    crypt_error = db.Column(db.Text)                 # last key / encryption failure (cleared by success)
+    master_key_at = db.Column(db.DateTime)           # when its data key (master key) was last made
+    header_backup_at = db.Column(db.DateTime)
 
     nights = db.relationship(
         "DriveNight", back_populates="drive", cascade="all, delete-orphan",
@@ -172,6 +180,10 @@ class Drive(db.Model):
             "removed_at": _iso(self.removed_at),
             "sync_retry": {"count": self.sync_retry_count or 0, "at": _iso(self.sync_retry_at),
                            "reason": self.sync_retry_reason or None},
+            "encrypted": self.encrypted,
+            "crypt_pending": self.crypt_pending or None,
+            "crypt_error": self.crypt_error or None,
+            "key_checked_at": _iso(self.key_checked_at),
             "night_count": len([n for n in self.nights if n.status == "ok"]),
             "newest_night": _date(max((n.night for n in self.nights if n.status == "ok"), default=None)),
             "oldest_night": _date(min((n.night for n in self.nights if n.status == "ok"), default=None)),

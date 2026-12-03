@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import status_badge, ts, smart_badge, record_badges, retry_note %}
+{% from "_macros.html" import status_badge, ts, smart_badge, record_badges, retry_note, lock_badge %}
 {% block title %}{{ drive.name }} — 321Backup{% endblock %}
 
 {% block content %}
@@ -24,6 +24,7 @@
     {% if drive.long_away %}<span class="badge bg-warning text-dark">not seen in a while</span>{% endif %}
   {% endif %}
   {{ smart_badge(drive.smart) }}
+  {{ lock_badge(drive) }}
   <div class="ms-auto d-flex flex-wrap gap-1">
     <button class="btn btn-sm btn-outline-secondary btn-edit" data-drive-id="{{ drive.id }}"
             data-name="{{ drive.name }}" data-notes="{{ drive.notes }}"><i class="bi bi-pencil me-1"></i>Edit</button>
@@ -232,6 +233,18 @@
 </div>
 {% endif %}
 
+<div class="card tile mb-3" id="keys-card" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
+     data-present="{{ '1' if drive.present else '' }}">
+  <div class="card-header d-flex flex-wrap align-items-center gap-2">
+    <span><i class="bi bi-key me-1"></i><strong>Encryption &amp; keys</strong></span>
+    <span id="keys-state"></span>
+    <a class="small ms-auto" href="{{ url_for('main.keys') }}">Keys page</a>
+  </div>
+  <div class="card-body small" id="keys-body">
+    <div class="loader-overlay"><span class="spinner-border spinner-border-sm me-2"></span>Loading keys…</div>
+  </div>
+</div>
+
 <div class="card tile mb-3" id="health-card" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}">
   <div class="card-header d-flex flex-wrap align-items-center gap-2">
     <span><i class="bi bi-heart-pulse me-1"></i><strong>Health (SMART)</strong></span>
@@ -280,9 +293,11 @@
 </div>
 
 {% include "_drive_edit_modal.html" %}
+{% include "_passphrase_modal.html" %}
 {% endblock %}
 
 {% block extra_js %}
 <script src="{{ url_for('static', filename='js/drives.js') }}"></script>
 <script src="{{ url_for('static', filename='js/health.js') }}"></script>
+<script src="{{ url_for('static', filename='js/keys.js') }}"></script>
 {% endblock %}

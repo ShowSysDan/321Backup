@@ -25,6 +25,19 @@ itself (USB transport, dock pin from /etc/321backup/helper.conf, identity):
     sudo -n /usr/local/sbin/321backup-helper smart <disk>                   read-only SMART report (smartctl JSON)
     sudo -n /usr/local/sbin/321backup-helper smart-test <disk> short        start the SSD's own short self-test
 
+Encryption (LUKS2) goes through the helper too; the keys stay root-only in
+/etc/321backup/keys and never reach this process. A passphrase the person just typed
+or the app just generated is passed on the helper's stdin, never in argv:
+
+    sudo -n /usr/local/sbin/321backup-helper keystore-status | keystore-init | keystore-rotate | keystore-forget-prev
+    sudo -n /usr/local/sbin/321backup-helper recovery-set <id>              (passphrase on stdin)
+    sudo -n /usr/local/sbin/321backup-helper luks-dump|header-backup <fsdev>
+    sudo -n /usr/local/sbin/321backup-helper luks-test <fsdev> <secret> [slot]
+    sudo -n /usr/local/sbin/321backup-helper luks-add <fsdev> <auth> <new> <role> <tag> [label]
+    sudo -n /usr/local/sbin/321backup-helper luks-kill <fsdev> <slot>
+    sudo -n /usr/local/sbin/321backup-helper luks-retag <fsdev> <slot> <role> <tag> [label]
+    sudo -n /usr/local/sbin/321backup-helper encrypt <fsdev> | reencrypt <fsdev> <slot> | crypto-erase <fsdev> <uuid>
+
 <disk> is a /dev/disk/by-id link when the disk has one, so the name the operator
 confirmed and the node the helper erases stay bound together.
 
@@ -57,6 +70,15 @@ SMART_MAX_BYTES = 4 * 1024 * 1024        # the helper cuts its output at the sam
 SMART_TIMEOUT = 150
 HELPER_BUSY_EXIT = 75                    # helper: "another drive operation holds the lock" (EX_TEMPFAIL)
 TERM_GRACE_SECONDS = 5                   # on a timeout: SIGTERM first (sudo passes it on), then SIGKILL
+CRYPT_LONG_TIMEOUT = 48 * 3600           # encrypt / re-key read and write the whole SSD
+KEY_OP_TIMEOUT = 600                     # argon2 key slots take seconds each
+MAPPER_DIR = "/dev/mapper"
+MAPPER_PREFIX = "321b-"
+_SECRETS = ("headset", "prev", "recovery")
+_ROLES = ("headset", "recovery", "extra")
+_TAG_RE = re.compile(r"^[A-Za-z0-9-]{1,40}$")
+_LABEL_RE = re.compile(r"^[A-Za-z0-9 ._()-]{1,40}$")
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 _DEV_RE = re.compile(r"^/dev/(sd[a-z]+[0-9]*|nvme[0-9]+n[0-9]+(p[0-9]+)?)$")
 _DISK_RE = re.compile(r"^/dev/(sd[a-z]+|nvme[0-9]+n[0-9]+)$")
@@ -126,17 +148,19 @@ class LinuxBackend(DriveBackend):
 
     # ── helper / commands ─────────────────────────────────────────────────
 
-    def _run(self, argv: list[str], timeout: int) -> subprocess.CompletedProcess:
+    def _run(self, argv: list[str], timeout: int, input: str | None = None) -> subprocess.CompletedProcess:
         """Run a command. On a timeout it gets SIGTERM first: sudo passes that on to the
         helper, which then stops too (SIGKILL would kill only sudo and leave the helper
-        running as an orphan); SIGKILL follows after TERM_GRACE_SECONDS."""
+        running as an orphan); SIGKILL follows after TERM_GRACE_SECONDS. ``input`` (a
+        passphrase) goes to stdin; without it stdin is /dev/null."""
         try:
-            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                    stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL)
         except FileNotFoundError as exc:
             raise DriveError(f"{argv[0]} not found") from exc
         with proc:
             try:
-                out, err = proc.communicate(timeout=timeout)
+                out, err = proc.communicate(input=input, timeout=timeout)
             except subprocess.TimeoutExpired as exc:
                 proc.terminate()
                 try:
@@ -149,9 +173,9 @@ class LinuxBackend(DriveBackend):
                 raise DriveError(f"{' '.join(argv[:4])} timed out after {timeout}s") from exc
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
-    def _helper(self, *args: str, timeout: int = 120) -> str:
+    def _helper(self, *args: str, timeout: int = 120, input: str | None = None) -> str:
         argv = ["sudo", "-n", self.helper, *args]
-        res = self._run(argv, timeout)
+        res = self._run(argv, timeout, input=input) if input is not None else self._run(argv, timeout)
         if res.returncode != 0:
             msg = (res.stderr or res.stdout or "").strip().splitlines()
             if res.returncode == HELPER_BUSY_EXIT:
@@ -269,6 +293,14 @@ class LinuxBackend(DriveBackend):
             serial = (disk.get("serial") or "").strip()
             name = disk.get("name") or os.path.basename(disk.get("path") or "")
             mps = _mountpoints(fs_node or {})
+            crypt_path = None
+            if ((fs_node or {}).get("fstype") or "").lower() == "crypto_luks":
+                # Unlocked: the ext4 (and its mount point) is on the crypt child.
+                for child in (fs_node or {}).get("children") or []:
+                    if child.get("type") == "crypt":
+                        crypt_path = child.get("path")
+                        mps = _mountpoints(child) or mps
+                        break
             path_links = by_path.get(name, [])
             devices.append(DeviceInfo(
                 key=serial or (disk.get("path") or ""),
@@ -286,6 +318,7 @@ class LinuxBackend(DriveBackend):
                 vendor=(disk.get("vendor") or "").strip(),
                 by_path=path_links[0] if path_links else None,
                 by_id=self._pick_by_id(by_id.get(name, [])),
+                crypt_path=crypt_path,
             ))
         # Two bridges reporting the same serial would collide: fall back to the path.
         seen: dict[str, int] = {}
@@ -304,9 +337,21 @@ class LinuxBackend(DriveBackend):
         ident = _SAFE_COMPONENT_RE.sub("_", ident).lstrip(".") or "drive"
         return os.path.join(self.mount_root, ident[:128])
 
+    def _sources(self, dev: DeviceInfo) -> set[str]:
+        """Block devices a mount of this drive can come from: the partition, and for an
+        encrypted drive its 321b-<uuid> mapping."""
+        out = {os.path.realpath(dev.fs_device)}
+        if dev.crypt_path:
+            out.add(os.path.realpath(dev.crypt_path))
+        if dev.encrypted and dev.fs_uuid and _UUID_RE.match(dev.fs_uuid):
+            mapper = os.path.join(MAPPER_DIR, MAPPER_PREFIX + dev.fs_uuid)
+            if os.path.exists(mapper):
+                out.add(os.path.realpath(mapper))
+        return out
+
     def _live_mountpoints(self, dev: DeviceInfo) -> list[str]:
         """Mount points under MOUNT_ROOT currently backed by this device's filesystem."""
-        want = os.path.realpath(dev.fs_device)
+        want = self._sources(dev)
         found: list[str] = []
         try:
             with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
@@ -316,7 +361,7 @@ class LinuxBackend(DriveBackend):
                         continue
                     src = os.path.realpath(_unescape_mount_field(fields[0]))
                     mp = _unescape_mount_field(fields[1])
-                    if src == want and _is_under(mp, self.mount_root):
+                    if src in want and _is_under(mp, self.mount_root):
                         found.append(mp)
         except OSError as exc:
             raise DriveError(f"cannot read mount table: {exc}") from exc
@@ -352,7 +397,8 @@ class LinuxBackend(DriveBackend):
 
     # ── initialize ────────────────────────────────────────────────────────
 
-    def init_argv(self, dev: DeviceInfo, name: str, erase_foreign: bool = False) -> list[str]:
+    def init_argv(self, dev: DeviceInfo, name: str, erase_foreign: bool = False,
+                  encrypt: bool = False) -> list[str]:
         """Helper arguments for initialize (pure; unit-tested)."""
         if not _DISK_RE.match(dev.dev_path):
             raise DriveError(f"refusing to initialize unexpected device {dev.dev_path!r}")
@@ -366,10 +412,13 @@ class LinuxBackend(DriveBackend):
         argv = ["init", disk, name, self.owner, serial_arg(dev.serial), str(int(dev.size_bytes))]
         if erase_foreign:
             argv.append("erase-foreign")
+        if encrypt:
+            argv.append("encrypt")
         return argv
 
-    def initialize(self, dev: DeviceInfo, name: str, erase_foreign: bool = False) -> None:
-        argv = self.init_argv(dev, name, erase_foreign)
+    def initialize(self, dev: DeviceInfo, name: str, erase_foreign: bool = False,
+                   encrypt: bool = False) -> None:
+        argv = self.init_argv(dev, name, erase_foreign, encrypt)
         if self._live_mountpoints(dev):
             raise DriveError(f"{dev.dev_path} is mounted; unmount it first")
         logger.warning("initializing %s (serial %s) as %s", dev.dev_path, dev.serial, fs_label_for(name))
@@ -430,6 +479,98 @@ class LinuxBackend(DriveBackend):
         lines = [l for l in (out or "").strip().splitlines() if l.strip()]
         return lines[-1] if lines else "self-test started"
 
+    # ── encryption (LUKS2) ────────────────────────────────────────────────
+
+    @staticmethod
+    def _fsdev(dev: DeviceInfo) -> str:
+        if not _DEV_RE.match(dev.fs_device or ""):
+            raise DriveError(f"refusing unexpected device {dev.fs_device!r}")
+        return dev.fs_device
+
+    def keystore_status(self) -> dict:
+        out = self._helper("keystore-status", timeout=30)
+        try:
+            data = json.loads(out or "{}")
+        except ValueError as exc:
+            raise DriveError(f"keystore-status returned invalid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise DriveError("keystore-status returned no JSON object")
+        return data
+
+    def keystore_init(self) -> str:
+        return self._helper("keystore-init", timeout=30).strip()
+
+    def keystore_rotate(self) -> str:
+        return self._helper("keystore-rotate", timeout=30).strip()
+
+    def keystore_forget_prev(self) -> str:
+        return self._helper("keystore-forget-prev", timeout=30).strip()
+
+    def recovery_set(self, passphrase: str, rid: str) -> str:
+        if not _TAG_RE.match(rid or ""):
+            raise DriveError(f"invalid recovery id {rid!r}")
+        return self._helper("recovery-set", rid, timeout=30, input=passphrase).strip()
+
+    def luks_dump(self, dev: DeviceInfo) -> dict:
+        return parse_luks_dump(self._helper("luks-dump", self._fsdev(dev), timeout=60))
+
+    def luks_test(self, dev: DeviceInfo, secret: str, passphrase: str | None = None,
+                  slot: int | None = None) -> int | None:
+        if secret not in (*_SECRETS, "stdin"):
+            raise DriveError(f"invalid secret {secret!r}")
+        if secret == "stdin" and not passphrase:
+            raise DriveError("no passphrase given")
+        argv = ["luks-test", self._fsdev(dev), secret]
+        if slot is not None:
+            argv.append(str(int(slot)))
+        out = self._helper(*argv, timeout=KEY_OP_TIMEOUT,
+                           input=passphrase if secret == "stdin" else None).strip().splitlines()
+        last = out[-1].strip() if out else "none"
+        return int(last) if last.isdigit() else None
+
+    def luks_add(self, dev: DeviceInfo, auth: str, new: str, role: str, tag: str, label: str = "",
+                 passphrase: str | None = None) -> int:
+        if auth not in _SECRETS or new not in ("headset", "recovery", "stdin") or role not in _ROLES:
+            raise DriveError("invalid key arguments")
+        if not _TAG_RE.match(tag or "") or (label and not _LABEL_RE.match(label)):
+            raise DriveError("invalid key tag or label")
+        argv = ["luks-add", self._fsdev(dev), auth, new, role, tag] + ([label] if label else [])
+        out = self._helper(*argv, timeout=KEY_OP_TIMEOUT,
+                           input=passphrase if new == "stdin" else None).strip().splitlines()
+        last = out[-1].strip() if out else ""
+        if not last.isdigit():
+            raise DriveError(f"luks-add did not report a key slot ({last or 'no output'})")
+        return int(last)
+
+    def luks_kill(self, dev: DeviceInfo, slot: int) -> None:
+        self._helper("luks-kill", self._fsdev(dev), str(int(slot)), timeout=KEY_OP_TIMEOUT)
+
+    def luks_retag(self, dev: DeviceInfo, slot: int, role: str, tag: str, label: str = "") -> None:
+        if role not in _ROLES or not _TAG_RE.match(tag or "") or (label and not _LABEL_RE.match(label)):
+            raise DriveError("invalid key tag or label")
+        self._helper("luks-retag", self._fsdev(dev), str(int(slot)), role, tag,
+                     *([label] if label else []), timeout=60)
+
+    def header_backup(self, dev: DeviceInfo) -> str:
+        return self._helper("header-backup", self._fsdev(dev), timeout=60).strip()
+
+    def encrypt(self, dev: DeviceInfo) -> str:
+        if self._live_mountpoints(dev):
+            raise DriveError(f"{dev.dev_path} is mounted; it must be unmounted to be encrypted")
+        return self._helper("encrypt", self._fsdev(dev), timeout=CRYPT_LONG_TIMEOUT).strip()
+
+    def reencrypt(self, dev: DeviceInfo, slot: int) -> str:
+        if self._live_mountpoints(dev):
+            raise DriveError(f"{dev.dev_path} is mounted; it must be unmounted for a new master key")
+        return self._helper("reencrypt", self._fsdev(dev), str(int(slot)), timeout=CRYPT_LONG_TIMEOUT).strip()
+
+    def crypto_erase(self, dev: DeviceInfo, uuid: str) -> str:
+        if not _UUID_RE.match(uuid or ""):
+            raise DriveError(f"invalid UUID {uuid!r}")
+        if self._live_mountpoints(dev):
+            raise DriveError(f"{dev.dev_path} is mounted")
+        return self._helper("crypto-erase", self._fsdev(dev), uuid, timeout=300).strip()
+
     # ── marker probe / fsck ───────────────────────────────────────────────
 
     def probe_marker(self, dev: DeviceInfo) -> dict | None:
@@ -464,3 +605,33 @@ def parse_fsck_output(out: str) -> tuple[int, str]:
         raise DriveError("e2fsck result missing from the helper output")
     tail = "\n".join(l for l in lines if not l.startswith("e2fsck-exit="))[-2000:]
     return code, tail
+
+
+def parse_luks_dump(out: str) -> dict:
+    """Helper luks-dump output (uuid=, label=, ---json---, LUKS2 metadata) → dict with
+    keyslots (numbers of the usable ones), 321backup tokens and the reencrypt flag."""
+    head, sep, body = (out or "").partition("---json---")
+    if not sep:
+        raise DriveError("luks-dump output is incomplete")
+    info = {}
+    for line in head.splitlines():
+        k, _, v = line.partition("=")
+        info[k.strip()] = v.strip()
+    try:
+        meta = json.loads(body or "{}")
+    except ValueError as exc:
+        raise DriveError(f"luks-dump returned invalid JSON: {exc}") from exc
+    return luks_meta_summary(meta, info.get("uuid", ""), info.get("label", ""))
+
+
+def luks_meta_summary(meta: dict, uuid: str, label: str) -> dict:
+    slots = sorted(int(k) for k, v in (meta.get("keyslots") or {}).items()
+                   if str(k).isdigit() and (v or {}).get("type") == "luks2")
+    reenc = any((v or {}).get("type") == "reencrypt" for v in (meta.get("keyslots") or {}).values())
+    tokens = {}
+    for tid, t in (meta.get("tokens") or {}).items():
+        if (t or {}).get("type") == "321backup":
+            tokens[str(tid)] = {"keyslots": [int(k) for k in t.get("keyslots") or [] if str(k).isdigit()],
+                                "role": t.get("role"), "tag": t.get("tag"), "label": t.get("label") or "",
+                                "created": t.get("created")}
+    return {"uuid": uuid, "label": label, "keyslots": slots, "tokens": tokens, "reencrypt": reenc}

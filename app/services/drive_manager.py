@@ -125,6 +125,7 @@ _lock = threading.RLock()                 # guards every mount/unmount decision 
 _poll_lock = threading.Lock()             # overlapping polls just skip
 _mounted: dict[int, _MountRec] = {}       # drive_id → mount held by a job
 _claimed: set[str] = set()                # device keys being initialized
+_crypt_busy: set[int] = set()             # drive ids whose keys / encryption are being changed
 _probe_cache: dict[str, tuple[dict | None, float, str]] = {}   # probe key → (marker|None, ts, detail)
 _devices: list[dict] = []                 # last poll's snapshot for the UI
 _ambiguous_fs: set[str] = set()           # fs UUIDs seen on more than one device (clones)
@@ -596,6 +597,12 @@ def _mount_new(backend, drive) -> tuple[str, DeviceInfo]:
         raise DriveError(f"drive {drive.name} is not in the dock")
     if dev.key in _claimed:
         raise DriveError(f"drive {drive.name} is being initialized")
+    if drive.id in _crypt_busy:
+        raise DriveError(f"the keys or the encryption of {drive.name} are being changed; try again when that has finished")
+    pending = _drive_cols(drive.id, "crypt_pending").get("crypt_pending")
+    if pending and dev.encrypted:
+        raise DriveError(f"{drive.name}: its {'encryption' if pending == 'encrypt' else 'new master key'} has not "
+                         "finished; it is resumed first (drive page)")
     state = _drive_cols(drive.id, "dirty_since", "fsck_problem")
     if state.get("dirty_since") is not None:
         fsck_device(backend, drive, dev, "it was not cleanly unmounted last time")
@@ -619,6 +626,37 @@ def _mount_new(backend, drive) -> tuple[str, DeviceInfo]:
             logger.exception("unmount after failed marker check of %s failed", drive.name)
         raise
     return path, dev
+
+
+@contextmanager
+def exclusive(app, drive) -> Iterator[DeviceInfo]:
+    """Hold ``drive`` unmounted while its keys or encryption change (a job): nothing can
+    mount it meanwhile. Yields its current device."""
+    backend = get_backend(app)
+    with _lock:
+        if _is_mounted_by_us(drive.id):
+            raise DriveError(f"{drive.name} is in use (mounted); try again when it is idle")
+        if drive.id in _crypt_busy:
+            raise DriveError(f"the keys or the encryption of {drive.name} are already being changed")
+        dev = _device_for_drive(backend.list_devices(), drive)
+        if dev is None:
+            raise DriveError(f"{drive.name} is not in the dock")
+        if dev.key in _claimed:
+            raise DriveError(f"{drive.name} is being initialized")
+        if dev.mountpoint:
+            backend.unmount(dev)
+            dev.mountpoint = None
+        _crypt_busy.add(drive.id)
+    try:
+        yield dev
+    finally:
+        with _lock:
+            _crypt_busy.discard(drive.id)
+
+
+def device_of(app, drive) -> DeviceInfo | None:
+    """The docked device of ``drive`` right now (None when it is not in the dock)."""
+    return _device_for_drive(get_backend(app).list_devices(), drive)
 
 
 def _release(backend, drive_id: int, name: str, holder: str = "job") -> None:
@@ -1107,6 +1145,8 @@ def _poll(app) -> None:
                     active.serial = dev.serial
                 if dev.model and active.model != dev.model:
                     active.model = dev.model
+                if active.encrypted != dev.encrypted and active.id not in _crypt_busy:
+                    active.encrypted = dev.encrypted
                 # Left mounted by a crash or by hand: unmount so it is safe to pull.
                 if kind == "drive" and dev.mountpoint and not busy and jobs.current_job_id() is None:
                     try:
@@ -1126,6 +1166,7 @@ def _poll(app) -> None:
                 "fs_type": dev.fs_type,
                 "fs_label": dev.fs_label,
                 "fs_uuid": dev.fs_uuid,
+                "encrypted": dev.encrypted,
                 "bay": dev.bay,
                 "kind": kind,
                 "pin_problem": pin,
@@ -1213,7 +1254,8 @@ def _poll(app) -> None:
             health.request(app, drive.id, "insert")
         except Exception:
             logger.exception("SMART reading of %s could not be queued", drive.name)
-        if needs_repair(drive) or app.config.get("SYNC_ON_INSERT", True):
+        if needs_repair(drive) or app.config.get("SYNC_ON_INSERT", True) or drive.encrypted \
+                or drive.crypt_pending:
             _schedule_insert_sync(app, drive.id)
 
 
@@ -1284,6 +1326,13 @@ def _insert_sync(app, drive_id: int) -> None:
                     return
                 if is_ambiguous(drive):
                     return
+                try:
+                    # Finish an interrupted encryption / re-key, and bring the drive's keys
+                    # up to date (new headset key, new recovery passphrase), before it is used.
+                    from app.services import drive_keys
+                    drive_keys.queue_on_insert(app, drive)
+                except Exception:
+                    logger.exception("could not queue the key check of drive %s", drive_id)
                 if needs_repair(drive):
                     jobs.submit("repair", "repair.run_repair", drive_id=drive_id,
                                 params={"drive_id": drive_id}, trigger="insert", dedupe="queued")
@@ -1343,7 +1392,8 @@ def _identity_mismatch(expect: dict, now: dict) -> list[str]:
 
 
 def run_initialize(ctx, device_key: str, name: str, notes: str = "", force: bool = False,
-                   expect: dict | None = None, erase_foreign: bool = False) -> str:
+                   expect: dict | None = None, erase_foreign: bool = False,
+                   encrypt: bool | None = None) -> str:
     """Job handler: wipe and format a dock device as a new 321Backup drive.
 
     ``expect`` is the device as the operator saw and confirmed it (serial, size,
@@ -1406,15 +1456,26 @@ def run_initialize(ctx, device_key: str, name: str, notes: str = "", force: bool
             ctx.info(f"unmounting {dev.mountpoint}")
             backend.unmount(dev)
         ctx.progress(5)
-        backend.initialize(dev, name, erase_foreign=bool(erase_foreign or force))
+        from app.services import drive_keys
+        if encrypt is None:
+            encrypt = bool(ctx.app.config.get("ENCRYPT_NEW_DRIVES", True))
+        if encrypt and not drive_keys.ready(ctx.app):
+            note = ("not encrypted: set a recovery passphrase on the Keys page first (it can be encrypted "
+                    "in place later from the drive's page)")
+            # A nudge once encryption is being set up (headset's key exists); quiet before that.
+            (ctx.warn if drive_keys.keystore(ctx.app).get("headset") else ctx.info)(note)
+            encrypt = False
+        backend.initialize(dev, name, erase_foreign=bool(erase_foreign or force), encrypt=encrypt)
         ctx.progress(60)
-        ctx.info("filesystem created")
+        ctx.info("encrypted filesystem created (headset's key + the recovery passphrase)" if encrypt
+                 else "filesystem created")
 
         new = _wait_for_321(backend, device_key, fs_label_for(name), ctx)
         drive = Drive(uuid=str(uuidlib.uuid4()), name=name, fs_uuid=new.fs_uuid, serial=new.serial,
                       model=new.model, first_seen=datetime.utcnow(), last_seen=datetime.utcnow(),
                       present=True, device_path=new.dev_path, bay=new.bay, notes=notes or "",
-                      inserted_at=datetime.utcnow())
+                      inserted_at=datetime.utcnow(), encrypted=new.encrypted,
+                      master_key_at=datetime.utcnow() if new.encrypted else None)
         path = backend.mount(new)
         try:
             write_marker(path, drive)
@@ -1437,8 +1498,14 @@ def run_initialize(ctx, device_key: str, name: str, notes: str = "", force: bool
         if job is not None:
             job.drive_id = drive.id
         db.session.commit()
-        event("INFO", "DRIVE_INITIALIZED", f"{dev.dev_path} initialized as {name}",
+        event("INFO", "DRIVE_INITIALIZED", f"{dev.dev_path} initialized as {name}"
+              + (" (encrypted)" if new.encrypted else ""),
               drive=name, serial=new.serial, fs_uuid=new.fs_uuid)
+        if new.encrypted:
+            try:
+                drive_keys.record_state(ctx.app, drive, new)
+            except Exception as exc:
+                ctx.warn(f"could not read the key slots of {name}: {exc}")
         try:
             # Its first SMART reading (the baseline for later warnings and the forecast).
             from app.services import health

@@ -98,6 +98,8 @@ def create_app(config_name: str = "default") -> Flask:
     app.register_blueprint(api_bp, url_prefix="/api")
     app.register_blueprint(explore_bp, url_prefix="/api/explore")
     app.register_blueprint(settings_api_bp, url_prefix="/api")
+    from app.routes.keys_api import keys_api_bp
+    app.register_blueprint(keys_api_bp, url_prefix="/api")
 
     _register_job_handlers()
 
@@ -122,7 +124,7 @@ def create_app(config_name: str = "default") -> Flask:
 
 def _register_job_handlers() -> None:
     from app.services.jobs import register_handler
-    from app.services import drive_manager, repair, restore, scrub, source, sync
+    from app.services import drive_keys, drive_manager, repair, restore, scrub, source, sync
 
     register_handler("sync.run_sync", sync.run_sync)
     register_handler("repair.run_repair", repair.run_repair)
@@ -132,3 +134,7 @@ def _register_job_handlers() -> None:
     register_handler("restore.run_restore", restore.run_restore)
     register_handler("drive_manager.run_initialize", drive_manager.run_initialize)
     register_handler("source.run_source_check", source.run_source_check)
+    register_handler("drive_keys.run_key_sync", drive_keys.run_key_sync)
+    register_handler("drive_keys.run_encrypt", drive_keys.run_encrypt)
+    register_handler("drive_keys.run_rekey", drive_keys.run_rekey)
+    register_handler("drive_keys.run_erase", drive_keys.run_erase)

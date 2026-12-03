@@ -39,6 +39,7 @@ def _reset_module_state() -> None:
     with drive_manager._lock:
         drive_manager._mounted.clear()
         drive_manager._claimed.clear()
+        drive_manager._crypt_busy.clear()
         drive_manager._probe_cache.clear()
         drive_manager._devices = []
         drive_manager._ambiguous_fs.clear()
@@ -62,6 +63,9 @@ def _reset_module_state() -> None:
     identify._last_start = identify._last_event = -1e9
     from app.services import health
     health.reset_state()
+    from app.services import drive_keys
+    drive_keys._pending.clear()
+    drive_keys.forget_cache()
 
 
 # ── PostgreSQL ───────────────────────────────────────────────────────────
