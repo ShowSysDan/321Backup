@@ -112,7 +112,7 @@ class Drive(db.Model):
     encrypted = db.Column(db.Boolean)                # LUKS2 container (None = not seen yet)
     key_state = db.Column(db.Text)                   # JSON: key slots found at the last key check
     key_checked_at = db.Column(db.DateTime)
-    crypt_pending = db.Column(db.String(16))         # "encrypt" | "rekey": run (or resume) on insert
+    crypt_pending = db.Column(db.String(16))         # "encrypt" | "rekey": run (or resume) on insert; "encrypt_req": requested, not started (cancellable)
     crypt_error = db.Column(db.Text)                 # last key / encryption failure (cleared by success)
     master_key_at = db.Column(db.DateTime)           # when its data key (master key) was last made
     header_backup_at = db.Column(db.DateTime)
@@ -357,6 +357,8 @@ class SourceNight(db.Model):
 
 class Job(db.Model):
     __tablename__ = "jobs"
+    # Per-drive lookups (status readout, health, usage, Kuma) run on every refresh.
+    __table_args__ = (db.Index("ix_jobs_drive_id", "drive_id", "id"),)
 
     id = db.Column(db.Integer, primary_key=True)
     kind = db.Column(db.String(32), nullable=False, index=True)

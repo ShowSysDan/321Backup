@@ -40,6 +40,7 @@ def _reset_module_state() -> None:
         drive_manager._mounted.clear()
         drive_manager._claimed.clear()
         drive_manager._crypt_busy.clear()
+        drive_manager._released_dead.clear()
         drive_manager._probe_cache.clear()
         drive_manager._devices = []
         drive_manager._ambiguous_fs.clear()

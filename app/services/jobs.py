@@ -35,6 +35,7 @@ import queue
 import threading
 import traceback
 from datetime import datetime
+from types import SimpleNamespace
 
 logger = logging.getLogger(__name__)
 
@@ -143,14 +144,22 @@ def register_handler(name: str, fn) -> None:
 
 def _close_stale(job) -> bool:
     """A 'running' row this process is not running can never finish (its end could not
-    be recorded, or it belongs to a dead worker): mark it failed. Returns True if closed."""
+    be recorded, or it belongs to a dead worker): mark it failed. Returns True when the
+    row is no longer live (closed here, or it reached an end meanwhile), so it must not
+    absorb a new submit."""
     from app import db
+    from app.models import Job
     if job.status != "running" or job.id == _current_job_id:
         return False
-    job.status = "failed"
-    job.finished_at = datetime.utcnow()
-    job.summary = "lost by the job runner (it never recorded an end); closed"
+    # Conditional: the row read above may be stale, and a plain ORM write would
+    # overwrite an end the worker committed in the meantime.
+    n = (Job.query.filter(Job.id == job.id, Job.status == "running", Job.finished_at.is_(None))
+         .update({"status": "failed", "finished_at": datetime.utcnow(),
+                  "summary": "lost by the job runner (it never recorded an end); closed"},
+                 synchronize_session=False))
     db.session.commit()
+    if not n:
+        return True
     logger.error("job %s was 'running' but not being run; marked failed", job.id)
     try:
         from app.services.events import event
@@ -199,15 +208,18 @@ def cancel(job_id: int) -> bool:
     job = db.session.get(Job, job_id)
     if not job or job.status in _TERMINAL:
         return False
-    if job.status == "queued":
-        job.status = "cancelled"
-        job.finished_at = datetime.utcnow()
-        job.summary = "cancelled before start"
-    else:
-        job.cancel_requested = True
-        _cancel_flags.add(job_id)
+    # Conditional updates: the worker may be moving the row from queued to running right
+    # now, and an unguarded write would mark a running job 'cancelled' without stopping it.
+    n = (Job.query.filter(Job.id == job_id, Job.status == "queued")
+         .update({"status": "cancelled", "finished_at": datetime.utcnow(),
+                  "summary": "cancelled before start"}, synchronize_session=False))
+    if not n:
+        n = (Job.query.filter(Job.id == job_id, Job.status == "running")
+             .update({"cancel_requested": True}, synchronize_session=False))
+        if n:
+            _cancel_flags.add(job_id)
     db.session.commit()
-    return True
+    return bool(n)
 
 
 def current_job_id() -> int | None:
@@ -328,16 +340,28 @@ def run_job_now(app, job_id: int) -> str:
     fn = _handlers.get(job.handler)
     _current_job_id = job_id          # before the row says "running" (see _close_stale)
     try:
-        job.status = "running"
-        job.started_at = datetime.utcnow()
+        # Only a row that is still queued starts: cancel() may have won the race.
+        started = (Job.query.filter(Job.id == job_id, Job.status == "queued")
+                   .update({"status": "running", "started_at": datetime.utcnow()},
+                           synchronize_session=False))
         db.session.commit()
-        params = job.params_dict
+        params = job.params_dict if started else {}
     except Exception as exc:
         db.session.rollback()
-        _current_job_id = None
         logger.exception("job %s could not be started", job_id)
-        _finish(job_id, "failed", f"could not start: {type(exc).__name__}: {exc}")
+        try:
+            _finish(job_id, "failed", f"could not start: {type(exc).__name__}: {exc}")
+        finally:
+            _current_job_id = None
         return "failed"
+    if not started:
+        _current_job_id = None
+        try:
+            job = db.session.get(Job, job_id)
+            return job.status if job else "missing"
+        except Exception:
+            db.session.rollback()
+            return "cancelled"
     try:
         from app.services import identify
         identify.stop_for_job(job)       # a blinking bay never competes with a job
@@ -366,10 +390,14 @@ def run_job_now(app, job_id: int) -> str:
             pass
         logger.error("job %s failed:\n%s", job_id, traceback.format_exc())
     finally:
-        _current_job_id = None
         _cancel_flags.discard(job_id)
-        # Always record the end, whatever happened above (including BaseException).
-        _finish(job_id, status, summary)
+        try:
+            # Always record the end, whatever happened above (including BaseException).
+            _finish(job_id, status, summary)
+        finally:
+            # Only once the end is committed: until then the row says 'running', and a
+            # submit() that saw it without a current id would close it as lost.
+            _current_job_id = None
     return status
 
 
@@ -424,14 +452,36 @@ def init_runner(app) -> None:
     if _worker is not None:
         return
     with app.app_context():
-        stale = recover_interrupted(app)
+        # Plain copies: the rows would be detached from this session on the job thread.
+        stale = [SimpleNamespace(id=j.id, kind=j.kind, params_dict=j.params_dict)
+                 for j in recover_interrupted(app)]     # database only, fast
+    # The rest of the recovery (unmounting drives a crash left mounted) can block for
+    # minutes on a hung USB device. create_app runs inside gunicorn's worker boot, whose
+    # --timeout would kill and re-fork the worker in a loop, so it runs on the job
+    # thread instead: no job can start before it is done, as jobs only run there.
+    from app.services import drive_manager
+    drive_manager._startup_recovering = True
+    _worker = threading.Thread(target=_startup_then_loop, args=(app, stale),
+                               name="321backup-jobs", daemon=True)
+    _worker.start()
+
+
+def _startup_then_loop(app, stale) -> None:
+    with app.app_context():
         try:
             from app.services import watchdog
             watchdog.startup_recovery(app, stale)
         except Exception:
             logger.exception("start-up recovery failed")
-    _worker = threading.Thread(target=_worker_loop, args=(app,), name="321backup-jobs", daemon=True)
-    _worker.start()
+        finally:
+            from app.services import drive_manager
+            drive_manager._startup_recovering = False
+            try:
+                from app import db
+                db.session.remove()
+            except Exception:
+                pass
+    _worker_loop(app)
 
 
 def set_app(app) -> None:

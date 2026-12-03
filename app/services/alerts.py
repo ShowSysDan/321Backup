@@ -111,10 +111,14 @@ def collect(app) -> list[Alert]:
 
     try:
         for j in watchdog.stuck_jobs(app):
-            out.append(Alert("danger", f"job #{j.id} running for over {watchdog.stuck_job_hours(app)} h",
+            long_kind = j.kind in watchdog.LONG_JOB_KINDS
+            hours = watchdog.LONG_JOB_HOURS if long_kind else watchdog.stuck_job_hours(app)
+            advice = ("Check the drive's activity light and the job log before cancelling it on its job "
+                      "page; do not restart 321backup while it runs (cryptsetup would stop mid-way)."
+                      if long_kind else "It may be hung; cancel it on its job page or restart 321backup.")
+            out.append(Alert("danger", f"job #{j.id} running for over {hours} h",
                              f"{j.kind} job #{j.id}" + (f" on {j.drive.name}" if j.drive else "")
-                             + f" has been running since {_fmt(j.started_at)}. It may be hung; cancel it on its "
-                             "job page or restart 321backup.", f"/jobs/{j.id}"))
+                             + f" has been running since {_fmt(j.started_at)}. {advice}", f"/jobs/{j.id}"))
     except Exception:
         logger.exception("stuck job check failed")
 

@@ -534,6 +534,16 @@ Before the copy, a **key check** runs on each encrypted drive. It:
 * **Crypto-erase** (drive page): every key slot is destroyed in seconds. The data on the
   SSD can never be read again. Use it before retiring or handing over a drive.
   Crypto-erase and the new master key ask you to type the drive's name.
+* **Cancel**: an encryption or new master key in progress can be cancelled on its job
+  page. It stops at a safe point and resumes when started again or next docked (a
+  filesystem shrink at the start of an encryption is always finished first). An
+  encryption requested for a drive that is away can be cancelled before it starts.
+* **Until a new master key or an encryption has finished, only headset's key opens the
+  drive** (cryptsetup cannot carry the recovery passphrase through it). Such a drive is
+  marked *re-keying* / *encrypting* and is never suggested in *Which drive do I take?*.
+  Let it finish (dock it) before taking it offsite.
+* Passphrase slots use argon2id with 256 MiB of memory. Slots made by an earlier version
+  use 1 GiB; they still work, and are replaced with 256 MiB ones when added again.
 
 **Test a passphrase** on Keys tells you which slot of a docked drive a passphrase opens.
 Nothing is changed.

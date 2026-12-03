@@ -48,6 +48,21 @@ def _add_missing_columns() -> None:
                 logger.info("db: added column %s.%s", table.name, col.name)
 
 
+def _add_missing_indexes() -> None:
+    """create_all() only indexes the tables it creates: add indexes declared later to
+    tables that already exist."""
+    insp = inspect(db.engine)
+    with db.engine.begin() as conn:
+        for table in db.metadata.sorted_tables:
+            if not insp.has_table(table.name):
+                continue
+            have = {i["name"] for i in insp.get_indexes(table.name)}
+            for index in table.indexes:
+                if index.name and index.name not in have:
+                    index.create(bind=conn, checkfirst=True)
+                    logger.info("db: added index %s", index.name)
+
+
 def create_app(config_name: str = "default") -> Flask:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     app = Flask(__name__)
@@ -65,6 +80,7 @@ def create_app(config_name: str = "default") -> Flask:
     with app.app_context():
         db.create_all()
         _add_missing_columns()
+        _add_missing_indexes()
         from app.services.settings_service import load_into_app
         load_into_app(app)
         from app.services.syslog_service import apply_syslog_config

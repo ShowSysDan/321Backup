@@ -43,7 +43,7 @@ def fmt_bytes(n) -> str:
         return "—"
     try:
         v = float(n)
-    except (TypeError, ValueError):
+    except Exception:            # also jinja2's Undefined: a filter must never fail a page
         return "—"
     for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
         if abs(v) < 1024 or unit == "TiB":
@@ -56,7 +56,10 @@ def fmt_bytes(n) -> str:
 def fmt_duration(seconds) -> str:
     if seconds is None:
         return "—"
-    s = int(seconds)
+    try:
+        s = int(seconds)
+    except Exception:
+        return "—"
     if s < 60:
         return f"{s}s"
     if s < 3600:
@@ -68,7 +71,10 @@ def fmt_duration(seconds) -> str:
 def fmt_span(seconds, parts: int = 2) -> str:
     """281520 → '3 days 6 hours' (usage.human_duration)."""
     from app.services.usage import human_duration
-    return human_duration(seconds, parts)
+    try:
+        return human_duration(seconds, parts)
+    except Exception:
+        return "—"
 
 
 def _hold(errors: list):
@@ -102,8 +108,17 @@ def drive_detail(drive_id: int):
     if drive is None:
         abort(404)
     errors: list = []
-    d = _safe(errors, "Drive", lambda: drive_state(drive, include_nights=True, include_usage=True),
-              drive.to_dict(include_nights=True))
+    # Built before anything can fail (a rollback expires the drive). It carries every key
+    # drive_state adds, so the template still renders when only the basics are known.
+    fallback = {**drive.to_dict(include_nights=True), "away_s": None, "long_away": False, "busy": False,
+                "safe_to_remove": False, "reserve_bytes": None, "reserve_percent": None, "usage": None}
+    d = _safe(errors, "Drive", lambda: drive_state(drive, include_nights=True, include_usage=True), None)
+    if d is None:
+        # Most often the track record failed: keep the live dock state without it.
+        d = _safe(errors, "Drive (without track record)",
+                  lambda: {**drive_state(drive, include_nights=True), "usage": None}, None)
+    if d is None:
+        d = fallback
     from app.services import usage
     visits = _safe(errors, "Presence history", lambda: usage.visit_history(drive_id, 30), [])
     recent_jobs = _safe(errors, "Jobs", lambda: [j.to_dict() for j in Job.query.filter(

@@ -81,7 +81,8 @@
 #                                                       signature and delete the header backup: the data on
 #                                                       the drive can never be read again
 #   encrypt and reencrypt hold a per-disk lock (not the global one) while they run, so the
-#   other drives keep working; every verb on that disk is refused until they end.
+#   other drives keep working; every verb on that disk is refused until they end. SIGTERM
+#   stops them at a safe point (exit 1, "cancelled"); running them again resumes.
 #
 # Every argument is validated here; the caller is not trusted (the web app has no
 # login). Rules enforced for every verb that touches a device:
@@ -119,8 +120,13 @@ readonly REDUCE_MIB=32                 # room made for the LUKS2 header by an in
 readonly DISK_LOCK_DIR=/run/321backup-helper.disks
 readonly DUMP_MAX=1048576
 # Headset's key is 512 random bits: a slow KDF adds nothing, so its slots open quickly.
-# Human passphrases (recovery, personal keys) get cryptsetup's default (argon2id).
 readonly FAST_KDF=(--pbkdf pbkdf2 --pbkdf-force-iterations 1000)
+# Human passphrases (recovery, personal keys) get argon2id with 256 MiB, not cryptsetup's
+# default of up to 1 GiB: cryptsetup sizes that by physical RAM, not by the cgroup, and the
+# helper runs inside 321backup.service (MemoryHigh/MemoryMax), so every test or open of a
+# 1 GiB slot throttles the whole app and two at once hit the OOM killer. The passphrases
+# are 120 random bits (PASS_RE), so 256 MiB at the default ~2 s per try is still plenty.
+readonly HUMAN_KDF=(--pbkdf argon2id --pbkdf-memory 262144 --pbkdf-parallel 2)
 readonly PASS_RE='^[A-Z2-9]{4}(-[A-Z2-9]{4}){5}$'
 
 log()  { logger -t "$TAG" -- "$*" 2>/dev/null || true; }
@@ -455,6 +461,8 @@ luks_open() {
     local dev=$1 name=$2 ro=${3:-} s f
     check_key_dir
     luks_reencrypting "$dev" && die "$dev is being encrypted or re-keyed and that has not finished; 321Backup resumes it first"
+    # cryptsetup open fails for every key when the name is taken; that is not a key problem.
+    [[ ! -e "/dev/mapper/$name" ]] || die "/dev/mapper/$name is still open (in use); it closes when released, try again later"
     for s in headset prev recovery; do
         case $s in headset) f=$HEADSET_KEY ;; prev) f=$PREV_KEY ;; recovery) f=$RECOVERY_KEY ;; esac
         key_ok "$f" || continue
@@ -494,6 +502,27 @@ luks_close_stale() {
     [[ -e "/dev/mapper/$name" ]] || return 0
     findmnt -n --source "/dev/mapper/$name" >/dev/null 2>&1 && return 0
     luks_close "$name" || die "/dev/mapper/$name is open and could not be closed"
+    # luks_close falls back to a deferred close, which leaves the mapping in place.
+    [[ ! -e "/dev/mapper/$name" ]] || die "/dev/mapper/$name is still in use; it closes when released, try again later"
+}
+# The 321b-<uuid> mapping of LUKS partition $1 left from before the drive was pulled and
+# docked again (it now has another device name): never reuse it. Detach its dead mount and
+# close it, so probe, fsck, mount and the crypto verbs do not stop at "is mounted". A
+# mapping that is backed by another disk that is still there (a copy of the drive with the
+# same UUID) is never touched while mounted.
+clear_stale_mapping() {
+    local dev=$1 name=$2 old
+    [[ -e "/dev/mapper/$name" ]] || return 0
+    mapper_backed_by "$name" "$(basename "$dev")" && return 0
+    old=$(findmnt -n -o TARGET --source "/dev/mapper/$name" 2>/dev/null | head -n1 || true)
+    if [[ -n "$old" ]]; then
+        mapper_dead "$name" || die "/dev/mapper/$name (mounted at $old) belongs to another disk with the same UUID; remove one of the two"
+        [[ "$old" == "$MOUNT_ROOT"/* ]] || die "/dev/mapper/$name is mounted at $old, outside $MOUNT_ROOT"
+        umount -l "$old" 2>/dev/null || true
+        log "detached the dead mount $old of a pulled drive"
+    fi
+    luks_close "$name" || true
+    [[ ! -e "/dev/mapper/$name" ]] || die "an old mapping of this drive ($name) is still in use and closes when nothing uses it any more; restart 321backup and try again"
 }
 
 # Rebuild the 321backup token of one slot: remove every 321backup token that names
@@ -532,7 +561,7 @@ luks_add_key() {
         out=$(cryptsetup luksAddKey -q -v "${FAST_KDF[@]}" --key-file "$2" --new-keyfile "$3" "$1" 2>&1) \
             || die "adding a key to $1 failed: $(tail -n1 <<<"$out")"
     else
-        out=$(cryptsetup luksAddKey -q -v --key-file "$2" --new-keyfile "$3" "$1" 2>&1) \
+        out=$(cryptsetup luksAddKey -q -v "${HUMAN_KDF[@]}" --key-file "$2" --new-keyfile "$3" "$1" 2>&1) \
             || die "adding a key to $1 failed: $(tail -n1 <<<"$out")"
     fi
     [[ "$out" =~ Key\ slot\ ([0-9]+)\ created ]] || die "cryptsetup did not say which key slot it created"
@@ -614,6 +643,7 @@ do_probe() {
     check_321_fs "$dev" >/dev/null
     if is_luks "$dev"; then
         name=$(mapper_of "$dev")
+        clear_stale_mapping "$dev" "$name"
         findmnt -n --source "/dev/mapper/$name" >/dev/null 2>&1 && die "$dev is mounted; probe reads unmounted filesystems only"
         luks_close_stale "$name"
         luks_open "$dev" "$name" ro
@@ -637,21 +667,11 @@ do_mount() {
     uuid=$(blkid -p -o value -s UUID "$dev" 2>/dev/null || true)
     [[ -n "$uuid" && "$(basename "$dir")" == "$uuid" ]] || die "mount dir $dir does not match the filesystem UUID of $dev ('$uuid')"
 
-    local src=$dev name="" old
+    local src=$dev name=""
     if is_luks "$dev"; then
         name=$(mapper_of "$dev")
         src=/dev/mapper/$name
-        if [[ -e "/dev/mapper/$name" ]] && ! mapper_backed_by "$name" "$(basename "$dev")"; then
-            # Left from before the drive was pulled (it now has another device name):
-            # never reuse it. Detach its dead mount and close it.
-            old=$(findmnt -n -o TARGET --source "$src" 2>/dev/null | head -n1 || true)
-            if [[ -n "$old" && "$old" == "$MOUNT_ROOT"/* ]]; then
-                umount -l "$old" 2>/dev/null || true
-                log "mount: detached the dead mount $old of a pulled drive"
-            fi
-            luks_close "$name" || true
-            [[ ! -e "/dev/mapper/$name" ]] || die "an old mapping of this drive ($name) is still in use and closes when nothing uses it any more; restart 321backup and try again"
-        fi
+        clear_stale_mapping "$dev" "$name"
     fi
     current=$(findmnt -n -o TARGET --source "$src" 2>/dev/null | head -n1 || true)
     if [[ -n "$current" ]]; then
@@ -731,6 +751,7 @@ do_fsck() {
     check_321_fs "$dev" >/dev/null
     if is_luks "$dev"; then
         name=$(mapper_of "$dev")
+        clear_stale_mapping "$dev" "$name"
         findmnt -n --source "/dev/mapper/$name" >/dev/null 2>&1 && die "$dev is mounted; unmount it before checking it"
         luks_close_stale "$name"
         luks_open "$dev" "$name"
@@ -741,7 +762,7 @@ do_fsck() {
     fi
     log "fsck: e2fsck -p $src"
     set +e
-    out=$(e2fsck -p "$src" 2>&1)
+    out=$(outside_service e2fsck -p "$src" 2>&1)   # a service stop must not kill it half way
     rc=$?
     set -e
     if [[ -n "$name" ]]; then luks_close "$name" || true; trap - EXIT; fi
@@ -759,7 +780,8 @@ zero_mib() {   # $1 disk, $2 offset in MiB: true if that MiB reads as all zeros
 }
 
 do_init() {
-    local arg=$1 name=$2 owner=$3 want_serial=$4 want_size=$5 mode="" encrypt="" opt by disk dname type part label tmp m have p mib fsdev uuid mname="" hid
+    local arg=$1 name=$2 owner=$3 want_serial=$4 want_size=$5 mode="" encrypt="" opt by disk dname type part label tmp m have p mib fsdev uuid="" mname="" hid ou
+    local -a olduuids=()
     shift 5
     for opt in "$@"; do
         case $opt in
@@ -819,6 +841,30 @@ do_init() {
         fi
     fi
 
+    # Everything that can refuse is checked before the disk is wiped, so a missing key or
+    # tool never leaves an empty disk behind.
+    if [[ -n "$encrypt" ]]; then
+        need_cryptsetup
+        check_key_dir
+        key_ok "$HEADSET_KEY" || die "no headset key stored (keystore-init)"
+        key_ok "$RECOVERY_KEY" || die "set a recovery passphrase first"
+    fi
+    check_mount_root
+
+    # An old LUKS container on the disk: destroy its key slots, so the data the operator
+    # erases cannot be decrypted from a copy of its header (the backup on headset is
+    # deleted below, once the new drive exists).
+    while read -r p; do
+        [[ -n "$p" ]] || continue          # the disk itself too: a whole-disk container
+        [[ "$(blkid -p -o value -s TYPE "$p" 2>/dev/null || true)" == crypto_LUKS ]] || continue
+        ou=$(blkid -p -o value -s UUID "$p" 2>/dev/null | tr 'A-F' 'a-f' || true)
+        valid_uuid "$ou" && olduuids+=("$ou")
+        if command -v cryptsetup >/dev/null 2>&1; then
+            if cryptsetup erase -q "$p" >/dev/null 2>&1; then log "init: destroyed the key slots of the old container on $p"
+            else log "init: could not erase the key slots of $p (wiped anyway)"; fi
+        fi
+    done < <(lsblk -nrpo NAME "$disk")
+
     label="${LABEL_PREFIX}${name}"
     label=${label:0:16}                  # ext4 label limit; the full name lives in the marker
     log "init: wiping $disk (serial $want_serial, $want_size bytes) for $label (owner $owner${mode:+, $mode})"
@@ -851,10 +897,6 @@ do_init() {
     if [[ -n "$encrypt" ]]; then
         # LUKS2 container with the same UUID as the ext4 inside it (the drive's identity),
         # opened by headset's key; the recovery passphrase is added right away.
-        need_cryptsetup
-        check_key_dir
-        key_ok "$HEADSET_KEY" || die "no headset key stored (keystore-init)"
-        key_ok "$RECOVERY_KEY" || die "set a recovery passphrase first"
         hid=$(key_id "$HEADSET_KEY"); hid=${hid%% *}
         uuid=$(tr 'A-F' 'a-f' < /proc/sys/kernel/random/uuid)
         valid_uuid "$uuid" || die "could not make a UUID"
@@ -866,6 +908,9 @@ do_init() {
         ensure_recovery_slot "$part"
         mname=${MAPPER_PREFIX}$uuid
         luks_open "$part" "$mname"
+        # Closed again whatever fails from here on (a retried init would find it holding the
+        # partition); the trap below replaces this one.
+        trap 'luks_close "$mname" || true' EXIT
         fsdev=/dev/mapper/$mname
         log "init: encrypted container $uuid on $part"
         mkfs.ext4 -q -F -U "$uuid" -L "$label" -m 0 "$fsdev" || { luks_close "$mname" || true; die "mkfs.ext4 $fsdev failed"; }
@@ -894,6 +939,17 @@ do_init() {
         do_header_backup "$part" >/dev/null
     fi
     trap - EXIT
+    for ou in "${olduuids[@]}"; do
+        [[ "$ou" != "$uuid" && -e "${HEADER_DIR:?}/${ou:?}.img" ]] || continue
+        if [[ -n "$(blkid -c /dev/null -t "UUID=$ou" -o device 2>/dev/null || true)" ]]; then
+            # Another disk carries a container with the same UUID (a block copy): this
+            # file may be its only header backup. Kept.
+            log "init: kept the header backup of $ou: another device still has a container with that UUID"
+        else
+            rm -f -- "${HEADER_DIR:?}/${ou:?}.img"
+            log "init: removed the header backup of the old container $ou"
+        fi
+    done
     udevadm settle 2>/dev/null || true
     log "init: $disk ready as $label (root owned by $owner${encrypt:+, encrypted})"
 }
@@ -1119,6 +1175,60 @@ do_luks_retag() {
     echo "ok"
 }
 
+# Steps of an in-place encryption that must not die half way (e2fsck -f, resize2fs) run in
+# their own transient scope, outside 321backup.service's cgroup: a service stop or restart
+# (KillMode=mixed SIGKILLs whatever is left) or the service's OOM killer would otherwise
+# end a filesystem shrink while it moves blocks. A scope keeps the process our child, so
+# its output, exit code and inherited fd 8 (the disk lock) stay as they are.
+OUTSIDE_SCOPE=""      # "yes" / "no" once probed: can systemd-run start a scope here?
+outside_service() {
+    if [[ -z "$OUTSIDE_SCOPE" ]]; then
+        OUTSIDE_SCOPE=no
+        if [[ -d /run/systemd/system ]] && command -v systemd-run >/dev/null 2>&1 \
+                && systemd-run --scope --quiet --collect -- true >/dev/null 2>&1; then
+            OUTSIDE_SCOPE=yes
+        else
+            log "systemd-run cannot start a scope here; running $1 inside the service"
+        fi
+    fi
+    # A failure of systemd-run itself must never read as the command's exit code (e2fsck
+    # exit 1 means "errors corrected"), so it is used only once it is known to work.
+    if [[ "$OUTSIDE_SCOPE" == yes ]]; then
+        systemd-run --scope --quiet --collect -- "$@"
+    else
+        "$@"
+    fi
+}
+
+# Cancel of an encrypt / re-key job: the app sends SIGTERM (sudo passes it on). cryptsetup
+# reencrypt runs in the background so the signal reaches it at once; it stops at a
+# checkpoint and the next encrypt / reencrypt resumes it. A signal during any other step
+# is acted on when that step has ended (never in the middle of a shrink or a key change).
+CRYPT_STOP=0
+CRYPT_CHILD=""
+crypt_stop() {
+    CRYPT_STOP=1
+    if [[ -n "$CRYPT_CHILD" ]]; then kill -TERM "$CRYPT_CHILD" 2>/dev/null || true; fi
+}
+crypt_check_stop() {   # $1 = what stops
+    (( CRYPT_STOP == 0 )) || die "cancelled: $1; it resumes when it is started again"
+}
+run_cancellable() {   # run "$@" in the background, wait until it has really ended
+    local rc=0
+    "$@" &
+    CRYPT_CHILD=$!
+    if (( CRYPT_STOP )); then kill -TERM "$CRYPT_CHILD" 2>/dev/null || true; fi
+    wait "$CRYPT_CHILD" || rc=$?
+    # A trapped signal makes wait return before the child has ended (and been reaped):
+    # wait for it again, so it never outlives the helper (it shares the disk lock).
+    while (( CRYPT_STOP )) && kill -0 "$CRYPT_CHILD" 2>/dev/null; do
+        rc=0
+        wait "$CRYPT_CHILD" || rc=$?
+    done
+    CRYPT_CHILD=""
+    return "$rc"
+}
+
 # encrypt / reencrypt: checks under the global lock, then the per-disk lock instead.
 take_disk_lock() {   # $1 disk name
     local f
@@ -1133,6 +1243,7 @@ take_disk_lock() {   # $1 disk name
 
 do_encrypt() {
     local dev=$1 disk uuid label name bs count size target hid out rc k
+    trap crypt_stop TERM INT HUP
     disk=$(check_321_fs "$dev")
     check_key_dir
     key_ok "$HEADSET_KEY" || die "no headset key stored (keystore-init)"
@@ -1140,6 +1251,7 @@ do_encrypt() {
     hid=$(key_id "$HEADSET_KEY"); hid=${hid%% *}
     if is_luks "$dev"; then
         name=$(mapper_of "$dev")
+        clear_stale_mapping "$dev" "$name"
         findmnt -n --source "/dev/mapper/$name" >/dev/null 2>&1 && die "$dev is mounted"
         luks_close_stale "$name"
         if ! luks_reencrypting "$dev"; then
@@ -1152,8 +1264,12 @@ do_encrypt() {
         take_disk_lock "$disk"
         k=$(opening_headset_key "$dev")
         [[ -n "$k" ]] || die "neither headset's key nor the previous one opens $dev to resume its encryption"
+        crypt_check_stop "the encryption of $dev"
         log "encrypt: resuming the encryption of $dev"
-        cryptsetup reencrypt -q --resume-only --key-file "$k" "$dev" || die "resuming the encryption of $dev failed"
+        run_cancellable cryptsetup reencrypt -q --resume-only --key-file "$k" "$dev" || {
+            crypt_check_stop "the encryption of $dev stopped"
+            die "resuming the encryption of $dev failed"
+        }
     else
         findmnt -n --source "$dev" >/dev/null 2>&1 && die "$dev is mounted"
         refuse_if_held "$(basename "$dev")"
@@ -1163,7 +1279,7 @@ do_encrypt() {
         [[ "$label" == "$LABEL_PREFIX"* && ${#label} -le 16 ]] || die "unexpected label '$label'"
         take_disk_lock "$disk"
         log "encrypt: checking $dev before shrinking it"
-        set +e; out=$(e2fsck -f -p "$dev" 2>&1); rc=$?; set -e
+        set +e; out=$(outside_service e2fsck -f -p "$dev" 2>&1); rc=$?; set -e
         (( rc < 4 )) || die "e2fsck found errors it cannot fix on $dev (exit $rc); nothing was encrypted: $(tail -n1 <<<"$out")"
         bs=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Block size/ {gsub(/ /,"",$2); print $2}')
         count=$(dumpe2fs -h "$dev" 2>/dev/null | awk -F: '/^Block count/ {gsub(/ /,"",$2); print $2}')
@@ -1172,12 +1288,15 @@ do_encrypt() {
         target=$(( (size - REDUCE_MIB * 1048576) / bs ))
         if (( count > target )); then
             log "encrypt: shrinking the filesystem of $dev to $target blocks"
-            resize2fs "$dev" "$target" >/dev/null 2>&1 || die "could not shrink the filesystem of $dev by ${REDUCE_MIB} MiB (is it full?); nothing was encrypted"
+            outside_service resize2fs "$dev" "$target" >/dev/null 2>&1 || die "could not shrink the filesystem of $dev by ${REDUCE_MIB} MiB (is it full?); nothing was encrypted"
         fi
+        crypt_check_stop "the encryption of $dev (nothing is encrypted yet)"
         log "encrypt: encrypting $dev in place (uuid $uuid, label $label)"
-        cryptsetup reencrypt -q --encrypt --type luks2 --reduce-device-size "${REDUCE_MIB}M" \
-            --uuid "$uuid" --label "$label" "${FAST_KDF[@]}" --key-file "$HEADSET_KEY" "$dev" \
-            || die "encrypting $dev failed; run it again to resume"
+        run_cancellable cryptsetup reencrypt -q --encrypt --type luks2 --reduce-device-size "${REDUCE_MIB}M" \
+            --uuid "$uuid" --label "$label" "${FAST_KDF[@]}" --key-file "$HEADSET_KEY" "$dev" || {
+            crypt_check_stop "the encryption of $dev stopped"
+            die "encrypting $dev failed; run it again to resume"
+        }
     fi
     ensure_headset_slot "$dev"
     ensure_recovery_slot "$dev"
@@ -1188,6 +1307,7 @@ do_encrypt() {
 
 do_reencrypt() {
     local dev=$1 slot=$2 disk name hid out k
+    trap crypt_stop TERM INT HUP
     disk=$(check_luks_dev "$dev")
     valid_slot "$slot" || die "invalid key slot '$slot'"
     check_key_dir
@@ -1195,20 +1315,31 @@ do_reencrypt() {
     key_ok "$RECOVERY_KEY" || die "set a recovery passphrase first"
     hid=$(key_id "$HEADSET_KEY"); hid=${hid%% *}
     name=$(mapper_of "$dev")
+    clear_stale_mapping "$dev" "$name"
     findmnt -n --source "/dev/mapper/$name" >/dev/null 2>&1 && die "$dev is mounted"
     luks_close_stale "$name"
     if luks_reencrypting "$dev"; then
         take_disk_lock "$disk"
         k=$(opening_headset_key "$dev")
         [[ -n "$k" ]] || die "neither headset's key nor the previous one opens $dev to resume its re-key"
+        crypt_check_stop "the new master key of $dev"
         log "reencrypt: resuming the new master key of $dev"
-        cryptsetup reencrypt -q --resume-only --key-file "$k" "$dev" || die "resuming the re-key of $dev failed"
+        run_cancellable cryptsetup reencrypt -q --resume-only --key-file "$k" "$dev" || {
+            crypt_check_stop "the new master key of $dev stopped"
+            die "resuming the re-key of $dev failed"
+        }
     else
         [[ "$(luks_test_file "$dev" "$HEADSET_KEY" "$slot")" == "$slot" ]] || die "headset's key does not open slot $slot of $dev"
         take_disk_lock "$disk"
+        crypt_check_stop "the new master key of $dev (nothing was changed)"
+        # Until this has finished only headset's key opens $dev: cryptsetup 2.7 neither
+        # carries the recovery slot over nor lets one be added to a half re-keyed drive.
+        # The app keeps such a drive out of "take a drive" (crypt_pending).
         log "reencrypt: new master key for $dev (keeping headset's slot $slot; every other key slot is removed)"
-        cryptsetup reencrypt -q --key-file "$HEADSET_KEY" --key-slot "$slot" "${FAST_KDF[@]}" "$dev" \
-            || die "re-keying $dev failed; run it again to resume"
+        run_cancellable cryptsetup reencrypt -q --key-file "$HEADSET_KEY" --key-slot "$slot" "${FAST_KDF[@]}" "$dev" || {
+            crypt_check_stop "the new master key of $dev stopped"
+            die "re-keying $dev failed; run it again to resume"
+        }
     fi
     ensure_headset_slot "$dev"
     ensure_recovery_slot "$dev"
@@ -1223,6 +1354,7 @@ do_crypto_erase() {
     uuid=$(luks_uuid "$dev")
     [[ "$confirm" == "$uuid" ]] || die "confirmation '$confirm' is not the UUID of $dev ($uuid)"
     name=$(mapper_of "$dev")
+    clear_stale_mapping "$dev" "$name"
     findmnt -n --source "/dev/mapper/$name" >/dev/null 2>&1 && die "$dev is mounted"
     luks_close_stale "$name"
     log "crypto-erase: destroying every key slot of $dev ($uuid)"
@@ -1473,7 +1605,15 @@ elif [[ "$verb" == identify ]]; then
     # A light must not wait minutes behind an initialize or fsck either.
     flock -w 3 9 || die "another drive operation (mount, check or initialize) is running; try again in a minute"
 else
-    flock -w 120 9 || die "another 321backup-helper is running"
+    # A wait that ends must reach the app as "busy" (exit 75), never as its own timeout
+    # (it kills the helper and reports a failure). Quick verbs, which the app gives 60-120 s,
+    # wait 20 s; the others (fsck, init, key slot tests and changes, encrypt, crypto-erase,
+    # umount) get at least 300 s from the app and wait up to 120 s behind a long fsck.
+    case "$verb" in
+        probe|mount|keystore-*|recovery-set|luks-dump|luks-retag|header-backup) lock_wait=20 ;;
+        *) lock_wait=120 ;;
+    esac
+    flock -w "$lock_wait" 9 || busy "another drive operation (mount, check or initialize) is running; try again later"
 fi
 
 case "$verb" in

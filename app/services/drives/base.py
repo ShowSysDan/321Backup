@@ -224,14 +224,16 @@ class DriveBackend(ABC):
     def header_backup(self, dev: DeviceInfo) -> str:
         self._no_crypto()
 
-    def encrypt(self, dev: DeviceInfo) -> str:
+    def encrypt(self, dev: DeviceInfo, cancel=None) -> str:
         """Encrypt the 321B ext4 filesystem IN PLACE (or resume an interrupted encryption);
-        both stored keys are on it afterwards. Keeps the UUID and label."""
+        both stored keys are on it afterwards. Keeps the UUID and label. ``cancel`` is a
+        zero-argument callable that is true once the job was cancelled: the encryption then
+        stops at a safe point, stays pending (resumable) and DriveError is raised."""
         self._no_crypto()
 
-    def reencrypt(self, dev: DeviceInfo, slot: int) -> str:
+    def reencrypt(self, dev: DeviceInfo, slot: int, cancel=None) -> str:
         """New master key (or resume): only headset's slot ``slot`` survives; the recovery
-        passphrase is added again."""
+        passphrase is added again. ``cancel``: as for encrypt()."""
         self._no_crypto()
 
     def crypto_erase(self, dev: DeviceInfo, uuid: str) -> str:

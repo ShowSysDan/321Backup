@@ -29,6 +29,7 @@ import hashlib
 import json
 import logging
 import secrets
+import string
 import threading
 import time
 from datetime import datetime
@@ -36,7 +37,7 @@ from datetime import datetime
 from app import db
 from app.models import Drive
 from app.services.drives import get_backend
-from app.services.drives.base import DriveError
+from app.services.drives.base import DriveBackend, DriveError
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,15 @@ ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"   # no 0/O, 1/I: easy to copy by h
 GROUPS, GROUP_LEN = 6, 4                          # 6 × 4 × 5 bits = 120 bits
 PENDING_SECONDS = 15 * 60
 STATUS_CACHE_SECONDS = 20
+UNAVAILABLE_CACHE_SECONDS = 5          # a failed read, for page loads only (fresh reads ask again)
 MAX_LABEL = 40
+# What the helper accepts in a slot label (its _LABEL_RE is ASCII only).
+LABEL_CHARS = frozenset(string.ascii_letters + string.digits + " ._()-")
+
+# crypt_pending values. ENCRYPT_REQUESTED: "encrypt when back in the dock" on a drive that
+# is away; nothing has been written yet, so (unlike ENCRYPT and REKEY) it can be cancelled
+# and nothing depends on headset's key because of it.
+ENCRYPT, REKEY, ENCRYPT_REQUESTED = "encrypt", "rekey", "encrypt_req"
 
 _lock = threading.Lock()
 _pending: dict[str, dict] = {}      # token → {"pass", "kind", "drive_id", "label", "expires"}
@@ -62,7 +71,9 @@ def normalize(passphrase: str) -> str:
     """What a person typed → canonical form when it is a 321Backup passphrase (upper case,
     spaces dropped, dashes added). Anything else (a key set outside 321Backup) is kept as
     typed, apart from surrounding whitespace."""
-    raw = "".join(ch for ch in (passphrase or "").upper() if ch.isalnum())
+    if not isinstance(passphrase, str):
+        return ""
+    raw = "".join(ch for ch in passphrase.upper() if ch.isalnum())
     if len(raw) == GROUPS * GROUP_LEN and all(c in ALPHABET for c in raw) \
             and all(ch.isalnum() or ch in " -" for ch in (passphrase or "").strip()):
         return "-".join(raw[i:i + GROUP_LEN] for i in range(0, len(raw), GROUP_LEN))
@@ -85,8 +96,29 @@ def _new_tag() -> str:
 
 
 def _clean_label(label: str) -> str:
-    out = "".join(ch for ch in (label or "") if ch.isalnum() or ch in " ._()-").strip()
+    if not isinstance(label, str):
+        return ""
+    out = "".join(ch for ch in label if ch in LABEL_CHARS).strip()
     return out[:MAX_LABEL]
+
+
+def label_problem(label) -> str | None:
+    """Why ``label`` cannot be a slot label (None when it can). Punctuation the helper
+    refuses is dropped by _clean_label, but letters outside A-Z are reported, not dropped
+    ('Jörg' must not silently become 'Jrg')."""
+    if not isinstance(label, str):
+        return "give the key a name (who or what it is for)"
+    bad = sorted({ch for ch in label if ch.isalnum() and ch not in LABEL_CHARS})
+    if bad:
+        return ("a key name can only use the letters A-Z, digits, spaces and . _ ( ) -; not "
+                + " ".join(bad[:5]))
+    if not _clean_label(label):
+        return "give the key a name (who or what it is for)"
+    return None
+
+
+def _token(token) -> str:
+    return token if isinstance(token, str) else ""
 
 
 # ── one-time pending secrets (generated, shown once, confirmed) ───────────
@@ -113,7 +145,7 @@ def peek(token: str, kind: str) -> dict | None:
     """The staged item for ``token`` without consuming it (no secret checks)."""
     with _lock:
         _gc()
-        item = _pending.get(token or "")
+        item = _pending.get(_token(token))
         return dict(item) if item is not None and item["kind"] == kind else None
 
 
@@ -122,34 +154,76 @@ def take(token: str, kind: str, last_group: str) -> dict:
     forgotten either way once confirmed). Raises ValueError otherwise."""
     with _lock:
         _gc()
-        item = _pending.get(token or "")
+        token = _token(token)
+        item = _pending.get(token)
         if item is None or item["kind"] != kind:
             raise ValueError("this passphrase has expired or was replaced; generate a new one")
-        if (last_group or "").strip().upper() != item["pass"].rsplit("-", 1)[-1]:
+        lg = last_group if isinstance(last_group, str) else ""
+        if lg.strip().upper() != item["pass"].rsplit("-", 1)[-1]:
             raise ValueError("that is not the last group of the passphrase; check what you wrote down")
         del _pending[token]
         return item
 
 
+def put_back(token: str, item: dict) -> None:
+    """Stage a taken passphrase again after the step that used it failed (helper busy, a
+    timeout): the person has just written it down, so a retry of the confirm must still
+    work. Not when it has expired or a newer one for the same purpose was generated."""
+    with _lock:
+        _gc()
+        if item.get("expires", 0) < time.monotonic():
+            return
+        if any(v["kind"] == item["kind"] and v.get("drive_id") == item.get("drive_id") for v in _pending.values()):
+            return
+        _pending[_token(token)] = item
+
+
 def discard(token: str) -> None:
     with _lock:
-        _pending.pop(token or "", None)
+        _pending.pop(_token(token), None)
 
 
 # ── key store ────────────────────────────────────────────────────────────
 
 def keystore(app, fresh: bool = False) -> dict:
-    """Backend keystore status (ids and dates only), cached for a few seconds."""
+    """Backend keystore status (ids and dates only), cached for a few seconds.
+
+    When the helper could not be asked (busy with a long fsck or init, a timeout), the
+    result has "unavailable": True. That is NOT "no keys set up": callers that act on the
+    ids must check it (see available()). Such a result is kept only briefly
+    (UNAVAILABLE_CACHE_SECONDS) and only for non-fresh reads, so page loads during a long
+    fsck do not each block a web thread on the helper's lock, while decisions (fresh=True)
+    always ask again."""
     global _status_cache
     now = time.monotonic()
-    if not fresh and _status_cache and now - _status_cache[0] < STATUS_CACHE_SECONDS:
-        return dict(_status_cache[1])
+    if not fresh and _status_cache:
+        ttl = UNAVAILABLE_CACHE_SECONDS if _status_cache[1].get("unavailable") else STATUS_CACHE_SECONDS
+        if now - _status_cache[0] < ttl:
+            return dict(_status_cache[1])
+    backend = get_backend(app)
     try:
-        st = get_backend(app).keystore_status()
+        st = backend.keystore_status()
     except DriveError as exc:
-        st = {"cryptsetup": "", "headset": None, "prev": None, "recovery": None, "problem": str(exc)}
+        if type(backend).keystore_status is DriveBackend.keystore_status:
+            # A backend without encryption: a lasting "no", not a failure to ask.
+            return {"cryptsetup": "", "headset": None, "prev": None, "recovery": None, "problem": str(exc)}
+        st = {"cryptsetup": "", "headset": None, "prev": None, "recovery": None, "problem": str(exc),
+              "unavailable": True}
+        _status_cache = (now, st)
+        return dict(st)
     _status_cache = (now, st)
     return dict(st)
+
+
+class KeyStoreUnavailable(DriveError):
+    """The key store could not be read just now (helper busy, timeout): unknown, not "no keys"."""
+
+
+def available(st: dict) -> dict:
+    """``st`` when the key store could be read; raises KeyStoreUnavailable otherwise."""
+    if st.get("unavailable"):
+        raise KeyStoreUnavailable(f"the key store could not be read ({st.get('problem')}); try again in a minute")
+    return st
 
 
 def forget_cache() -> None:
@@ -157,9 +231,10 @@ def forget_cache() -> None:
     _status_cache = None
 
 
-def ready(app) -> bool:
-    """New drives can be encrypted: headset's key and a recovery passphrase are stored."""
-    st = keystore(app)
+def ready(app, fresh: bool = False) -> bool:
+    """New drives can be encrypted: headset's key and a recovery passphrase are stored.
+    Raises DriveError when the key store could not be read (unknown is not "no")."""
+    st = available(keystore(app, fresh=fresh))
     return bool(st.get("headset") and st.get("recovery"))
 
 
@@ -208,9 +283,13 @@ def summarize(drive, st: dict | None = None) -> dict:
     """{"state": off|pending|unchecked|ok|update|problem, "text": ..., "slots": [...]} for the UI."""
     data = _state(drive) or {}
     slots = data.get("slots") or []
+    if drive.crypt_pending == ENCRYPT_REQUESTED:
+        return {"state": "scheduled", "text": "encryption scheduled for when it is next in the dock",
+                "slots": [], "error": drive.crypt_error}
     if drive.crypt_pending:
-        what = "encryption" if drive.crypt_pending == "encrypt" else "new master key"
-        return {"state": "pending", "text": f"{what} not finished" + ("" if drive.present else " (resumes on insert)"),
+        what = "encryption" if drive.crypt_pending == ENCRYPT else "new master key"
+        return {"state": "pending", "text": f"{what} not finished" + ("" if drive.present else " (resumes on insert)")
+                + ": only headset's key opens it until then",
                 "slots": slots, "error": drive.crypt_error}
     if not drive.encrypted:
         return {"state": "off", "text": "not encrypted", "slots": [], "error": drive.crypt_error}
@@ -239,7 +318,9 @@ def record_state(app, drive, dev, dump: dict | None = None, st: dict | None = No
     """Read the drive's key slots and store what they are (no secrets)."""
     backend = get_backend(app)
     dump = dump or backend.luks_dump(dev)
-    st = st or keystore(app, fresh=True)
+    # Slot statuses ("current", "old") come from the key store's ids: never record them
+    # from a key store that could not be read.
+    st = available(st or keystore(app, fresh=True))
     desc = describe(dump, st)
     drive.key_state = json.dumps(desc)
     drive.key_checked_at = datetime.utcnow()
@@ -270,7 +351,7 @@ def sync_keys(app, drive, dev, log=None) -> dict:
     from app.services.events import event
     log = log or (lambda m: logger.info("%s", m))
     backend = get_backend(app)
-    st = keystore(app, fresh=True)
+    st = available(keystore(app, fresh=True))
     hid, pid, rid = _id(st, "headset"), _id(st, "prev"), _id(st, "recovery")
     if not hid:
         raise DriveError("there is no headset key (Keys page)")
@@ -363,6 +444,22 @@ def _fail(drive, exc) -> None:
     event("ERROR", "DRIVE_KEYS_PROBLEM", f"{drive.name}: {msg}", drive=drive.name)
 
 
+def _cancelled(ctx, drive, exc) -> bool:
+    """After a DriveError from encrypt / reencrypt: when the job was cancelled, record
+    "cancelled" (not an error event) and raise JobCancelled. crypt_pending stays when the
+    operation had started: it is unfinished on disk and resumes when started again."""
+    from app.services.jobs import JobCancelled
+    try:
+        cancelled = ctx.cancel_requested()
+    except Exception:
+        cancelled = False
+    if not cancelled:
+        return False
+    _set(drive.id, crypt_error="cancelled")
+    _clear_if_not_started(ctx.app, drive)
+    raise JobCancelled(f"cancelled; {drive.name} resumes it when it is started again or next docked") from exc
+
+
 def _clear_if_not_started(app, drive) -> None:
     """After a failed encrypt / re-key: when the drive shows no unfinished operation
     (it failed before anything was written: helper busy, e2fsck, wrong slot), clear
@@ -372,11 +469,24 @@ def _clear_if_not_started(app, drive) -> None:
         dev = drive_manager.device_of(app, drive)
         if dev is None:
             return                              # pulled: it resumes on insert
-        started = dev.encrypted and get_backend(app).luks_dump(dev).get("reencrypt")
+        settled = _settled(app, dev)
     except DriveError:
         return
-    if not started:
+    if settled:
         _set(drive.id, crypt_pending=None)
+
+
+def _settled(app, dev) -> bool:
+    """Nothing is unfinished on the SSD: it is not encrypted, or it is LUKS with no
+    re-encryption in progress AND the recovery passphrase opens it. An encryption or
+    re-key that finished on disk but whose last step (adding the recovery passphrase
+    again) did not run looks "not started" in the dump; only the recovery test tells."""
+    if not dev.encrypted:
+        return True
+    backend = get_backend(app)
+    if backend.luks_dump(dev).get("reencrypt"):
+        return False
+    return backend.luks_test(dev, "recovery") is not None
 
 
 def run_key_sync(ctx, drive_id) -> str:
@@ -391,6 +501,11 @@ def run_key_sync(ctx, drive_id) -> str:
         ctx.info(f"checking the key slots of {drive.name}")
         try:
             res = sync_keys(ctx.app, drive, dev, log=ctx.info)
+        except KeyStoreUnavailable as exc:
+            # Nothing is wrong with the drive: the helper was busy. Checked again on the
+            # next insert or key change (or "Check keys" on its page).
+            from app.services.jobs import JobSkipped
+            raise JobSkipped(f"{drive.name}: keys not checked: {exc}") from exc
         except DriveError as exc:
             _fail(drive, exc)
             raise
@@ -405,7 +520,7 @@ def run_encrypt(ctx, drive_id) -> str:
     drive = _load(ctx, drive_id)
     if not ready(ctx.app):
         raise DriveError("set a recovery passphrase on the Keys page first")
-    _set(drive.id, crypt_pending="encrypt")
+    _set(drive.id, crypt_pending=ENCRYPT)
     with drive_manager.exclusive(ctx.app, drive) as dev:
         ctx.info(f"encrypting {drive.name} in place ({dev.fs_device}); this reads and rewrites the whole SSD. "
                  "If it is interrupted (power, unplugged), it resumes when the drive is back")
@@ -413,8 +528,9 @@ def run_encrypt(ctx, drive_id) -> str:
         if drive.dirty_since is not None and not dev.encrypted:
             ctx.info("the drive was not cleanly unmounted last time: the helper checks it (e2fsck) first")
         try:
-            out = backend.encrypt(dev)
+            out = backend.encrypt(dev, cancel=ctx.cancel_requested)
         except DriveError as exc:
+            _cancelled(ctx, drive, exc)
             _fail(drive, exc)
             _clear_if_not_started(ctx.app, drive)
             raise
@@ -460,12 +576,13 @@ def run_rekey(ctx, drive_id) -> str:
                      if s["role"] not in ("headset", "recovery")]
             if extra:
                 ctx.warn(f"{len(extra)} personal or unknown key(s) are removed by the new master key")
-        _set(drive.id, crypt_pending="rekey")
+        _set(drive.id, crypt_pending=REKEY)
         ctx.info(f"new master key for {drive.name}: every block is decrypted and encrypted again; "
                  "an interruption resumes when the drive is back")
         try:
-            out = backend.reencrypt(dev, slot)
+            out = backend.reencrypt(dev, slot, cancel=ctx.cancel_requested)
         except DriveError as exc:
+            _cancelled(ctx, drive, exc)
             _fail(drive, exc)
             _clear_if_not_started(ctx.app, drive)
             raise
@@ -517,10 +634,10 @@ def queue_on_insert(app, drive) -> list[int]:
     """Before the insert sync: resume an unfinished encryption / re-key, or check keys."""
     from app.services import jobs
     out = []
-    if drive.crypt_pending == "encrypt":
+    if drive.crypt_pending in (ENCRYPT, ENCRYPT_REQUESTED):
         out.append(jobs.submit("encrypt", "drive_keys.run_encrypt", drive_id=drive.id,
                                params={"drive_id": drive.id}, trigger="insert", dedupe="queued").id)
-    elif drive.crypt_pending == "rekey":
+    elif drive.crypt_pending == REKEY:
         out.append(jobs.submit("rekey", "drive_keys.run_rekey", drive_id=drive.id,
                                params={"drive_id": drive.id}, trigger="insert", dedupe="queued").id)
     elif drive.encrypted:
@@ -546,7 +663,7 @@ def outstanding_prev(app) -> list[Drive]:
     hid = _id(st, "headset")
     out = []
     for d in Drive.query.filter(Drive.fs_uuid.isnot(None)).all():
-        if d.crypt_pending:
+        if d.crypt_pending and d.crypt_pending != ENCRYPT_REQUESTED:
             out.append(d)          # mid encryption / re-key: may open with the previous key only
             continue
         if not d.encrypted:
@@ -558,11 +675,43 @@ def outstanding_prev(app) -> list[Drive]:
 
 
 def crypt_in_progress() -> list[Drive]:
-    """Drives whose encryption / re-key is running, queued or unfinished."""
+    """Drives whose encryption / re-key is running, queued or unfinished. A request that
+    has not started (ENCRYPT_REQUESTED) and a row whose SSD was erased or re-initialized
+    (no fs_uuid) depend on no key, so they do not count."""
     from app.models import Job
     ids = {j.drive_id for j in Job.query.filter(Job.kind.in_(("encrypt", "rekey")),
                                                 Job.status.in_(("queued", "running"))).all()}
-    return [d for d in Drive.query.all() if d.crypt_pending or d.id in ids]
+    return [d for d in Drive.query.all()
+            if d.id in ids or (d.fs_uuid and d.crypt_pending and d.crypt_pending != ENCRYPT_REQUESTED)]
+
+
+def cancel_problem(app, drive) -> str | None:
+    """Why the pending encryption / re-key of ``drive`` cannot be cancelled (None: it can).
+    Only one that has not started: once cryptsetup has begun rewriting the SSD, it must be
+    finished (the drive cannot be read until then)."""
+    from app.models import Job
+    from app.services import drive_manager
+    if not drive.crypt_pending:
+        return f"no encryption or new master key is pending for {drive.name}"
+    if drive.id in drive_manager._crypt_busy or Job.query.filter(
+            Job.drive_id == drive.id, Job.kind.in_(("keys", "encrypt", "rekey", "erase")),
+            Job.status.in_(("queued", "running"))).count():
+        return f"a key or encryption job for {drive.name} is queued or running; cancel that job instead"
+    if drive.crypt_pending == ENCRYPT_REQUESTED:
+        return None
+    # Started (or maybe started): only the drive itself can tell.
+    try:
+        dev = drive_manager.device_of(app, drive)
+        if dev is None:
+            return (f"it may have started on {drive.name} before it left the dock; it can only be cancelled "
+                    "with the drive in the dock")
+        settled = _settled(app, dev)
+    except DriveError as exc:
+        return f"could not check {drive.name}: {exc}"
+    if not settled:
+        return (f"the {'encryption' if drive.crypt_pending == ENCRYPT else 'new master key'} of {drive.name} has "
+                "started on the SSD (or its recovery passphrase is not back yet); it must be finished (Resume)")
+    return None
 
 
 def overview(app) -> dict:

@@ -42,16 +42,72 @@ def event(level: str, code: str, message: str = "", persist: bool = True, **fiel
     if not persist:
         return
     try:
-        from app import db
-        from app.models import Event
-        from sqlalchemy.orm import Session
-
-        # Separate session so a caller's pending transaction is never committed by us.
-        with Session(db.engine) as s:
-            s.add(Event(level=level, code=code[:48], message=line[:4000]))
-            s.commit()
+        row = dict(ts=datetime.utcnow(), level=level, code=code[:48], message=line[:4000])
+        caller = _caller_session_holding_write_lock()
+        if caller is not None:
+            # Our separate connection would wait for the caller's own write lock (the
+            # full busy_timeout, under whatever lock the caller holds) and then fail.
+            # Write it as soon as the caller's transaction ends instead.
+            caller.info.setdefault(_DEFERRED, []).append(row)
+            return
+        _persist([row])
     except Exception:
-        logging.getLogger(__name__).debug("event persist failed", exc_info=True)
+        logging.getLogger(__name__).warning("event persist failed: %s", code, exc_info=True)
+
+
+_DEFERRED = "321backup_deferred_events"
+
+
+def _persist(rows: list[dict]) -> None:
+    from app import db
+    from app.models import Event
+    from sqlalchemy.orm import Session
+
+    # Separate session so a caller's pending transaction is never committed by us.
+    with Session(db.engine) as s:
+        s.add_all(Event(**r) for r in rows)
+        s.commit()
+
+
+def _caller_session_holding_write_lock():
+    """The calling app context's session when it has flushed (uncommitted) writes, i.e.
+    holds SQLite's single write lock; else None."""
+    from flask import has_app_context
+    if not has_app_context():
+        return None
+    from app import db
+    sess = db.session()
+    if not sess.in_transaction():
+        return None
+    try:
+        raw = sess.connection().connection.dbapi_connection
+    except Exception:
+        return None          # e.g. the caller's transaction already failed: write separately
+    return sess if getattr(raw, "in_transaction", False) else None
+
+
+def _write_deferred(session, transaction) -> None:
+    if transaction.parent is not None:
+        return
+    rows = session.info.pop(_DEFERRED, None)
+    if not rows:
+        return
+    # Written whether the caller committed or rolled back: what was reported happened.
+    try:
+        _persist(rows)
+    except Exception:
+        logging.getLogger(__name__).warning("deferred event persist failed (%d events)", len(rows),
+                                            exc_info=True)
+
+
+def _install_listener() -> None:
+    from sqlalchemy import event as sa_event
+    from sqlalchemy.orm import Session
+    if not sa_event.contains(Session, "after_transaction_end", _write_deferred):
+        sa_event.listen(Session, "after_transaction_end", _write_deferred)
+
+
+_install_listener()
 
 
 def trim_events(keep: int = MAX_EVENTS, older_than_days: int = 180) -> int:

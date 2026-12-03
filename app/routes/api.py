@@ -12,6 +12,7 @@ the current state (drive not in the dock, drive busy, name taken...).
 """
 from __future__ import annotations
 
+import json
 import logging
 from datetime import datetime
 
@@ -395,8 +396,51 @@ def _start_drive_job(drive_id: int, kind: str, handler: str):
     if drive_manager.held_by_request(drive):
         return err(f"{drive.name} is being read by the backup explorer (e.g. a CSV export); "
                    "try again when it has finished", 409)
-    job = jobs.submit(kind, handler, drive_id=drive.id, params={"drive_id": drive.id}, trigger="manual")
+    params = {"drive_id": drive.id}
+    if kind == "scrub":                 # a manual scrub checks every night (run_scrub's defaults)
+        params.update(nights=None, due_only=False)
+    job = _submit_manual(kind, handler, drive, params)
     return _job_response(job)
+
+
+def _weaker_than_manual(existing: Job, params: dict) -> bool:
+    """Would ``existing`` (queued/running, same kind and drive) do less than the manual
+    request? A scheduled/retry/insert sync keeps a prune hold that only a manual sync
+    lifts; the scrub that sync queues checks only due nights (or a scrub listed nights)."""
+    if existing.kind == "sync":
+        return existing.trigger != "manual"
+    if existing.kind == "scrub":
+        have = existing.params_dict
+        return (bool(have.get("due_only")) and not params.get("due_only")) or \
+            (have.get("nights") is not None and params.get("nights") is None)
+    return False
+
+
+def _submit_manual(kind: str, handler: str, drive: Drive, params: dict) -> Job:
+    """jobs.submit for an operator's request, without silently merging it into a queued
+    or running job that would do less (see _weaker_than_manual)."""
+    existing = (Job.query.filter(Job.kind == kind, Job.drive_id == drive.id,
+                                 Job.status.in_(("queued", "running")))
+                .order_by(Job.id.desc()).first())
+    if existing is None or not _weaker_than_manual(existing, params):
+        return jobs.submit(kind, handler, drive_id=drive.id, params=params, trigger="manual")
+    if existing.status == "queued":
+        merged = dict(existing.params_dict)
+        merged.update(params)
+        # Conditional on 'queued': the worker starts a job with the same kind of update,
+        # so exactly one of the two wins and a job already running is never rewritten.
+        with jobs._lock:
+            n = (Job.query.filter(Job.id == existing.id, Job.status == "queued")
+                 .update({"trigger": "manual", "params": json.dumps(merged, default=str)},
+                         synchronize_session=False))
+            db.session.commit()
+        if n:
+            job = db.session.get(Job, existing.id)
+            db.session.refresh(job)
+            job.deduped = True
+            return job
+    # Already running with the weaker behaviour: queue the manual one behind it.
+    return jobs.submit(kind, handler, drive_id=drive.id, params=params, trigger="manual", dedupe="queued")
 
 
 @api_bp.route("/drives/<int:drive_id>/sync", methods=["POST"])
@@ -727,8 +771,8 @@ def accept_device():
           f"{dev.dev_path} accepted as {drive.name} by {request.remote_addr} (filesystem {old_fs} → {dev.fs_uuid}, "
           f"serial {old_serial or '-'} → {dev.serial or '-'}); its nights are re-checked", drive=drive.name)
     drive_manager.poll(_app())
-    jobs.submit("scrub", "scrub.run_scrub", drive_id=drive.id,
-                params={"drive_id": drive.id, "nights": None, "due_only": False}, trigger="manual")
+    # Every night must be re-checked: never just the due ones of a scrub already queued.
+    _submit_manual("scrub", "scrub.run_scrub", drive, {"drive_id": drive.id, "nights": None, "due_only": False})
     return jsonify({"ok": True, "drive": drive_state(drive)})
 
 

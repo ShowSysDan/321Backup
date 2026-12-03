@@ -24,6 +24,40 @@
   per-disk lock instead of the global one. `install.sh` checks for `cryptsetup` and
   creates headset's key.
 
+### Reliability sweep (before going live)
+- **Memory:** recovery and personal key slots now use argon2id with 256 MiB (was the
+  cryptsetup default of 1 GiB, which could push the service into its memory cap and get
+  it killed mid-operation). Slots made earlier keep 1 GiB until they are added again.
+  systemd unit raised to `MemoryHigh=1536M`, `MemoryMax=2G`. The filesystem check and
+  shrink run outside the service's cgroup, so a restart cannot kill them half way.
+- **Encryption / new master key:** both can be cancelled (they stop at a cryptsetup
+  checkpoint and resume later); a requested encryption of an absent drive can be
+  cancelled before it starts. A drive mid re-key is never suggested to take (only
+  headset's key opens it until it finishes), and a pending operation is only cleared
+  once the recovery passphrase opens the drive again. A busy helper is no longer a
+  "key problem": the check is skipped and retried. Rotating or forgetting headset's key
+  is refused while any drive is being encrypted or re-keyed.
+- **Drives:** a late unmount can no longer unmount a newer mount of the same drive; a
+  drive pulled and put back while mounted is always treated as an unsafe removal (and
+  repaired), also when the failing job let go of the dead mount first; a busy helper is
+  not cached as "cannot read"; stale device-mapper mappings of pulled drives are closed.
+- **Jobs and scheduler:** start-up recovery runs on the job thread (not in gunicorn's
+  worker boot) and the dock poll and sync retries wait for it; a retry never runs before
+  the repair queued for that drive, but is not held back for ever by a failed one; a
+  scheduler restart keeps one-shot jobs; the watchdog restarts a stopped scheduler at
+  once (only a hung dock poll is throttled); encrypt / re-key jobs are reported stuck
+  only after 48 h and never with "restart 321backup" advice; DST-safe time zone lookup
+  with a warning when it has to fall back to a fixed offset.
+- **Data:** a sync that finds the 02:00 refresh still running re-syncs that drive once
+  it has finished (`SYNC_WAITING_FOR_REFRESH`, `SYNC_BEHIND`); leftover `*_321verify`
+  databases are dropped at every weekly verify, even a skipped one; manual sync/scrub
+  upgrade a queued scheduled one; old events, job logs and visits are pruned
+  (retention), with an index on the events table. Drive pages' lifetime visit counts
+  cover the retained history (2 years, at least the last 50 visits).
+- **Readout / logging:** a port the SSH status readout cannot bind is reported once a day, not every restart;
+  the syslog sender thread no longer leaks on settings changes; events written while
+  another connection holds the database are deferred instead of stalling for 30 s.
+
 ### Drive usage and automatic sync retries
 - Each drive's stays in the dock are recorded: inserted / removed events say how long it
   was away or in the dock ("after 3 days 6 hours away"). Drive pages show the history,
@@ -180,7 +214,7 @@
   are shown. The first reading after initialize was skipped (the dock check had not
   listed the new drive yet); it is now tried again 20 s later, and an insert or after-sync
   reading of a busy drive (a scrub after the sync) every 30 minutes like the daily one.
-- systemd unit: `MemoryHigh=1G`, `MemoryMax=1536M`.
+- systemd unit: `MemoryHigh=1G`, `MemoryMax=1536M` (raised to 1536M / 2G in 0.3.0).
 - `APP_START` is stored in the event feed again (it reached only syslog).
 
 Upgrade with `git pull && sudo apt install smartmontools && sudo ./install.sh` (it

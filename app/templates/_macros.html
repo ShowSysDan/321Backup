@@ -19,8 +19,10 @@
 
 {# SMART verdict badge (drive.smart from Drive.smart_dict()). #}
 {% macro lock_badge(d) -%}
-{%- if d.crypt_pending -%}
-<span class="badge bg-warning text-dark" title="{{ 'encryption' if d.crypt_pending == 'encrypt' else 'new master key' }} not finished"><i class="bi bi-hourglass-split me-1"></i>{{ 'encrypting' if d.crypt_pending == 'encrypt' else 're-keying' }}</span>
+{%- if d.crypt_pending == 'encrypt_req' -%}
+<span class="badge bg-secondary" title="encryption scheduled: it starts when the drive is next in the dock"><i class="bi bi-clock me-1"></i>encryption scheduled</span>
+{%- elif d.crypt_pending -%}
+<span class="badge bg-warning text-dark" title="{{ 'encryption' if d.crypt_pending == 'encrypt' else 'new master key' }} not finished: opens only with headset's key until finished"><i class="bi bi-hourglass-split me-1"></i>{{ 'encrypting' if d.crypt_pending == 'encrypt' else 're-keying' }} · headset's key only</span>
 {%- elif d.crypt_error -%}
 <span class="badge bg-danger" title="{{ d.crypt_error }}"><i class="bi bi-lock-fill me-1"></i>key problem</span>
 {%- elif d.encrypted -%}

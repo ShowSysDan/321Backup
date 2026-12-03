@@ -19,7 +19,10 @@
     open this page only from a trusted network, and never leave a passphrase on screen.
   </div>
 </div>
-{% if st.problem %}
+{% if st.unavailable %}
+<div class="alert alert-danger small py-2"><i class="bi bi-x-octagon me-1"></i>The key store could not be read
+  ({{ st.problem }}). The keys below are <strong>unknown</strong>, not missing: reload this page in a minute.</div>
+{% elif st.problem %}
 <div class="alert alert-danger small py-2"><i class="bi bi-x-octagon me-1"></i>{{ st.problem }}</div>
 {% endif %}
 
@@ -106,7 +109,7 @@
         <thead><tr><th>Drive</th><th>Where</th><th>Keys</th><th class="d-none d-md-table-cell">Key slots</th><th class="d-none d-sm-table-cell">Checked</th><th class="d-none d-lg-table-cell">Master key made</th></tr></thead>
         <tbody>
         {% for d in keys.drives %}
-          {% set cls = {'ok': 'bg-success', 'update': 'bg-warning text-dark', 'problem': 'bg-danger', 'pending': 'bg-warning text-dark', 'unchecked': 'bg-secondary', 'off': 'bg-secondary'}[d.state] %}
+          {% set cls = {'ok': 'bg-success', 'update': 'bg-warning text-dark', 'problem': 'bg-danger', 'pending': 'bg-warning text-dark', 'scheduled': 'bg-secondary', 'unchecked': 'bg-secondary', 'off': 'bg-secondary'}[d.state] %}
           <tr>
             <td><a href="{{ url_for('main.drive_detail', drive_id=d.id) }}">{{ d.name }}</a></td>
             <td class="small">{{ 'in dock' if d.present else 'offsite' }}</td>

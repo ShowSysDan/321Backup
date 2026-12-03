@@ -90,7 +90,7 @@ from typing import Iterator
 
 from app.routes._helpers import DRIVE_NAME_RE
 from app.services.drives import get_backend
-from app.services.drives.base import FSCK_OK_MAX, DeviceInfo, DriveError, fs_label_for
+from app.services.drives.base import FSCK_OK_MAX, DeviceInfo, DriveBusyError, DriveError, fs_label_for
 
 logger = logging.getLogger(__name__)
 
@@ -119,18 +119,26 @@ class _MountRec:
     # progress. That work runs WITHOUT _lock held (it can take minutes: e2fsck, a slow
     # USB disk); the record in _mounted is what tells everyone else the drive is busy.
     ready: bool = True
+    reseat_reported: bool = False      # the poll saw this mount's disk come back under a new name
 
 
 _lock = threading.RLock()                 # guards every mount/unmount decision + the state below
 _poll_lock = threading.Lock()             # overlapping polls just skip
 _mounted: dict[int, _MountRec] = {}       # drive_id → mount held by a job
 _claimed: set[str] = set()                # device keys being initialized
+# drive_id → the dead device name of a mount released after its disk vanished (pulled while
+# mounted). If the poll then finds the drive under another name without ever having seen it
+# absent, it was pulled and put back between two polls: an unsafe removal.
+_released_dead: dict[int, str] = {}
 _crypt_busy: set[int] = set()             # drive ids whose keys / encryption are being changed
 _probe_cache: dict[str, tuple[dict | None, float, str]] = {}   # probe key → (marker|None, ts, detail)
 _devices: list[dict] = []                 # last poll's snapshot for the UI
 _ambiguous_fs: set[str] = set()           # fs UUIDs seen on more than one device (clones)
 _reported: set[str] = set()               # identity warnings already emitted (no repeat every poll)
 _startup_scan = False                     # next poll treats docked drives as just inserted
+# Start-up recovery (unmounting what a crash left mounted) is running on the job thread:
+# the dock poll waits, so it neither races the cleanup nor swallows its warning events.
+_startup_recovering = False
 
 
 # ── Paths and marker ─────────────────────────────────────────────────────
@@ -521,14 +529,27 @@ def mounted(app, drive, *, holder: str = "job", cancel_cb=None,
     try:
         yield path
     finally:
-        _release(backend, drive_id, drive.name, holder)
+        _release(backend, drive_id, drive.name, holder, rec)
 
 
 def _still_listed(backend, dev: DeviceInfo) -> bool:
     try:
-        return any(d.key == dev.key and d.fs_uuid == dev.fs_uuid for d in backend.list_devices())
+        # dev_path too: a disk pulled and reseated while mounted keeps serial and fs UUID
+        # but gets a new kernel name (the dead one is still held by the mount), and the
+        # lazy unmount of that dead mount is not a clean unmount.
+        return any(d.key == dev.key and d.fs_uuid == dev.fs_uuid and d.dev_path == dev.dev_path
+                   for d in backend.list_devices())
     except DriveError:
         return False
+
+
+def mount_alive(app, drive_id: int) -> bool:
+    """The mount held for ``drive_id`` still points at a listed device (same name): not
+    a dead mount left by a disk pulled (and maybe put back under a new name)."""
+    with _lock:
+        rec = _mounted.get(drive_id)
+        dev = rec.dev if rec is not None else None
+    return dev is not None and _still_listed(get_backend(app), dev)
 
 
 def _check_marker(marker: dict | None, drive, dev: DeviceInfo) -> None:
@@ -601,7 +622,7 @@ def _mount_new(backend, drive) -> tuple[str, DeviceInfo]:
         raise DriveError(f"the keys or the encryption of {drive.name} are being changed; try again when that has finished")
     pending = _drive_cols(drive.id, "crypt_pending").get("crypt_pending")
     if pending and dev.encrypted:
-        raise DriveError(f"{drive.name}: its {'encryption' if pending == 'encrypt' else 'new master key'} has not "
+        raise DriveError(f"{drive.name}: its {'new master key' if pending == 'rekey' else 'encryption'} has not "
                          "finished; it is resumed first (drive page)")
     state = _drive_cols(drive.id, "dirty_since", "fsck_problem")
     if state.get("dirty_since") is not None:
@@ -659,11 +680,17 @@ def device_of(app, drive) -> DeviceInfo | None:
     return _device_for_drive(get_backend(app).list_devices(), drive)
 
 
-def _release(backend, drive_id: int, name: str, holder: str = "job") -> None:
+def _release(backend, drive_id: int, name: str, holder: str = "job",
+             rec: _MountRec | None = None) -> None:
     with _lock:
-        rec = _mounted.get(drive_id)
-        if rec is None:          # forgotten because the device vanished
+        cur = _mounted.get(drive_id)
+        # Act only on the record this holder acquired. If it was forgotten (device
+        # vanished) and the drive was docked and mounted again since, the registry
+        # holds a NEW record owned by someone else: touching it would unmount the
+        # drive under that holder and clear its dirty flag.
+        if cur is None or (rec is not None and cur is not rec):
             return
+        rec = cur
         rec.refcount -= 1
         if rec.holders.get(holder, 0) > 0:
             rec.holders[holder] -= 1
@@ -680,8 +707,12 @@ def _release(backend, drive_id: int, name: str, holder: str = "job") -> None:
         backend.unmount(rec.dev)
         if _still_listed(backend, rec.dev):
             _update_drive(drive_id, dirty_since=None)     # clean unmount
-        # else: the device vanished (pulled while mounted); the lazy unmount of a
-        # dead device is not clean, so the flag stays and the next mount checks it.
+        else:
+            # The device vanished (pulled while mounted); the lazy unmount of a dead
+            # device is not clean, so the flag stays and the next mount checks it. The
+            # poll compares the drive's next device name against this one.
+            with _lock:
+                _released_dead[drive_id] = rec.dev.dev_path
     except Exception as exc:
         logger.error("unmount of drive %s failed: %s", name, exc)
         try:
@@ -897,6 +928,9 @@ def _report_once(key: str, level: str, code: str, message: str, **fields) -> Non
     event(level, code, message, **fields)
 
 
+_PROBE_BUSY = "busy: the helper is working on another drive"
+
+
 def _probe(backend, dev: DeviceInfo) -> tuple[dict | None, str]:
     """Read the marker of an unknown 321-labelled device WITHOUT mounting it
     read-write (backend.probe_marker). Caller holds _lock."""
@@ -909,6 +943,13 @@ def _probe(backend, dev: DeviceInfo) -> tuple[dict | None, str]:
             return marker, detail
     try:
         marker = backend.probe_marker(dev)
+    except DriveBusyError as exc:
+        # The helper was busy with another drive: nothing is wrong with this one. Not
+        # cached, so the next poll simply tries again.
+        logger.info("probe of %s deferred: %s", dev.dev_path, exc)
+        if cached is not None:
+            return cached[0], cached[2]
+        return None, _PROBE_BUSY
     except DriveError as exc:
         _probe_cache[pkey] = (None, now, f"cannot read: {exc}")
         logger.warning("cannot probe %s: %s", dev.dev_path, exc)
@@ -938,6 +979,8 @@ def _identify(backend, dev: DeviceInfo, drives: list, by_fs: dict, live_fs: set)
         return "drive", known
 
     marker, detail = _probe(backend, dev)
+    if marker is None and detail == _PROBE_BUSY:
+        return "unrecognized", None          # not read yet; no warning, tried again next poll
     if marker is None:
         _report_once(f"unrec:{_probe_key(dev)}", "WARNING", "DRIVE_UNRECOGNIZED",
                      f"{dev.dev_path} is labelled {dev.fs_label} but has no readable 321Backup marker"
@@ -1078,12 +1121,15 @@ def _poll(app) -> None:
     now = datetime.utcnow()
     seen_ids: set[int] = set()
     inserted: list = []
+    reseated: list = []
+    reseat_recs: list = []
     found_at_start: set[int] = set()
     snapshot: list[dict] = []
     present_keys = {d.key for d in devices}
     live_probe_keys = {_probe_key(d) for d in devices}
+    # Cleared only once this poll has committed: a failed first poll must not lose the
+    # start-up scan (repair and sync of drives left in the dock by a crash).
     startup = _startup_scan
-    _startup_scan = False
 
     fs_count: dict[str, int] = {}
     for d in devices:
@@ -1137,6 +1183,21 @@ def _poll(app) -> None:
                 active.present = True
                 if active.last_seen is None or now - active.last_seen >= LAST_SEEN_RESOLUTION:
                     active.last_seen = now
+                rec = _mounted.get(active.id)
+                dead = _released_dead.pop(active.id, None)
+                if rec is not None and rec.dev is not None:
+                    dead = rec.dev.dev_path if not rec.reseat_reported else None
+                if dead and dead != dev.dev_path and active not in inserted:
+                    # Pulled and put back between two polls while mounted: the mount
+                    # pointed at the dead device name (it may already have been released
+                    # by the failing job), and what it was writing is incomplete. Treat
+                    # it like an unsafe removal.
+                    unsafe = f"it was pulled and put back while mounted ({dead} came back as {dev.dev_path})"
+                    active.unsafe_removal_at = now
+                    active.unsafe_removal_detail = unsafe[:1000]
+                    reseated.append((active, unsafe))
+                    if rec is not None:
+                        reseat_recs.append(rec)
                 if active.device_path != dev.dev_path:
                     active.device_path = dev.dev_path
                 if active.bay != dev.bay:
@@ -1220,7 +1281,14 @@ def _poll(app) -> None:
                 drive.unsafe_removal_detail = unsafe[:1000]
             if drive.id in busy_ids:
                 _job_log_for_drive(drive.id, f"{drive.name} was removed from the dock while this job was using it")
+    for drive, _ in reseated:
+        if drive.id in busy_ids:
+            _job_log_for_drive(drive.id, f"{drive.name} was pulled and put back while this job was using it")
     db.session.commit()
+    for rec in reseat_recs:
+        rec.reseat_reported = True       # only once recorded: a failed commit reports it again
+    if startup:
+        _startup_scan = False
 
     if removed:
         forget_unmounted_stale(app, present_keys)
@@ -1238,6 +1306,13 @@ def _poll(app) -> None:
         else:
             stay = stay_by_id.get(drive.id)
             event("INFO", "DRIVE_REMOVED", usage.removed_message(drive, stay), drive=drive.name, in_dock_s=stay)
+    for drive, unsafe in reseated:
+        event("ERROR", "DRIVE_REMOVED_UNSAFELY",
+              f"{drive.name} was removed while it was not safe to remove ({unsafe}). What it was writing is "
+              "incomplete: 321Backup will check and repair it", drive=drive.name)
+        if drive not in inserted:
+            # Not "inserted" (it never looked absent), so queue the repair here.
+            _schedule_insert_sync(app, drive.id)
     for drive in inserted:
         if drive.id in found_at_start:
             event("INFO", "DRIVE_FOUND", f"{drive.name} is in the dock at start-up", drive=drive.name, bay=drive.bay)
@@ -1459,12 +1534,20 @@ def run_initialize(ctx, device_key: str, name: str, notes: str = "", force: bool
         from app.services import drive_keys
         if encrypt is None:
             encrypt = bool(ctx.app.config.get("ENCRYPT_NEW_DRIVES", True))
-        if encrypt and not drive_keys.ready(ctx.app):
-            note = ("not encrypted: set a recovery passphrase on the Keys page first (it can be encrypted "
-                    "in place later from the drive's page)")
-            # A nudge once encryption is being set up (headset's key exists); quiet before that.
-            (ctx.warn if drive_keys.keystore(ctx.app).get("headset") else ctx.info)(note)
-            encrypt = False
+        if encrypt:
+            st = drive_keys.keystore(ctx.app, fresh=True)
+            if st.get("unavailable"):
+                # Unknown is not "no keys": never fall back to a plaintext drive because the
+                # helper was busy. Nothing has been written yet.
+                raise DriveError(f"the key store could not be read ({st.get('problem')}), so {name} was not "
+                                 "initialized (it would have been created unencrypted). Nothing was erased; "
+                                 "try again in a minute")
+            if not (st.get("headset") and st.get("recovery")):
+                note = ("not encrypted: set a recovery passphrase on the Keys page first (it can be encrypted "
+                        "in place later from the drive's page)")
+                # A nudge once encryption is being set up (headset's key exists); quiet before that.
+                (ctx.warn if st.get("headset") else ctx.info)(note)
+                encrypt = False
         backend.initialize(dev, name, erase_foreign=bool(erase_foreign or force), encrypt=encrypt)
         ctx.progress(60)
         ctx.info("encrypted filesystem created (headset's key + the recovery passphrase)" if encrypt
@@ -1488,6 +1571,11 @@ def run_initialize(ctx, device_key: str, name: str, notes: str = "", force: bool
 
         if old is not None:
             old.fs_uuid = None
+            # Its keys and any pending encryption or re-key went with the old filesystem.
+            old.crypt_pending = None
+            old.crypt_error = None
+            old.encrypted = False
+            old.key_state = None
             for n in old.nights:
                 n.status = "missing"
                 n.detail = f"drive re-initialized as {name} on {datetime.utcnow():%Y-%m-%d}"

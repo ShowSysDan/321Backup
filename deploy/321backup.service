@@ -49,8 +49,14 @@ KillMode=mixed
 # normally uses about 100-150 MB; page cache of the copies is reclaimed, not counted
 # against it. Above MemoryHigh the kernel reclaims hard; MemoryMax is the hard limit
 # (then Restart=always brings it back).
-MemoryHigh=1G
-MemoryMax=1536M
+# The privileged helper runs through sudo inside this cgroup, so cryptsetup's argon2id
+# key derivation is charged here too, and that memory cannot be reclaimed: 256 MiB per
+# test/open of a recovery or personal key slot made by this version, but up to 1 GiB for
+# slots made by earlier versions (cryptsetup's default). MemoryHigh leaves room for the
+# app plus one such 1 GiB derivation without throttling the whole service; MemoryMax adds
+# headroom for a copy running at the same time while still keeping PostgreSQL safe.
+MemoryHigh=1536M
+MemoryMax=2G
 
 [Install]
 WantedBy=multi-user.target

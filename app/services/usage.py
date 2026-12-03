@@ -345,6 +345,11 @@ def after_sync(app, drive_id: int, status: str | None, *, retryable: bool, reaso
           drive=d.name, retry=count, of=limit, wait_min=wait, trigger=trigger)
 
 
+# Jobs that must use a drive before any sync does (repair after an unclean removal, its
+# key check, an interrupted encryption): a due retry waits until they are done.
+RETRY_WAITS_FOR = ("repair", "fsck", "keys", "encrypt", "rekey", "erase")
+
+
 def retry_due(app, now: datetime | None = None) -> list[int]:
     """Queue the automatic retries that are due. Returns the job ids queued."""
     from app import db
@@ -356,16 +361,44 @@ def retry_due(app, now: datetime | None = None) -> list[int]:
         return []
     queued = []
     due = Drive.query.filter(Drive.sync_retry_at.isnot(None), Drive.sync_retry_at <= now).all()
+    if not due:
+        return queued
+    # Just back in the dock: the insert path queues its repair / key job first, then
+    # a sync, after the settle delay (a retry queued now would run before them).
+    settle = timedelta(seconds=max(0, drive_manager._int_setting(app, "INSERT_SETTLE_SECONDS", 30)) + 15)
+    from app.models import Job
+    first = {j.drive_id for j in Job.query.filter(Job.kind.in_(RETRY_WAITS_FOR),
+                                                  Job.status.in_(("queued", "running")),
+                                                  Job.drive_id.isnot(None))}
+    if drive_manager._startup_recovering or drive_manager._startup_scan:
+        return queued                        # the start-up scan queues repairs first
     for d in due:
         if not d.present or drive_manager.is_ambiguous(d):
             continue                         # an insert starts a new streak anyway
-        d.sync_retry_at = None
-        db.session.commit()
-        job = jobs.submit("sync", "sync.run_sync", drive_id=d.id, params={"drive_id": d.id},
-                          trigger="retry")
+        if d.inserted_at is not None and now - d.inserted_at < settle:
+            continue
+        if d.id in first:
+            continue                         # a repair or key job runs first; retry after it
+        if (d.unsafe_removal_at or (d.crypt_pending and d.encrypted)) and d.inserted_at is not None \
+                and now - d.inserted_at < 2 * settle:
+            # The insert path is about to queue the repair / encryption job (then a sync).
+            # Not for ever: if that job failed, the retry goes ahead (mounting repairs a
+            # dirty filesystem; a crypt-pending drive is refused and the job log says why).
+            continue
+        try:
+            # Cleared in submit()'s own commit, so a failed submit keeps the retry due.
+            d.sync_retry_at = None
+            job = jobs.submit("sync", "sync.run_sync", drive_id=d.id, params={"drive_id": d.id},
+                              trigger="retry")
+        except Exception:
+            db.session.rollback()
+            logger.exception("sync retry for drive %s could not be queued", d.id)
+            continue
         if not getattr(job, "deduped", False):
             queued.append(job.id)
             logger.info("sync retry %s for %s queued as job %s", d.sync_retry_count, d.name, job.id)
+        else:
+            db.session.commit()
     return queued
 
 

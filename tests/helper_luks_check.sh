@@ -27,12 +27,21 @@ set -euo pipefail
 check_321_fs() { echo "imgdisk"; }
 log() { :; }
 die() { echo "DIE: $* [${FUNCNAME[*]}]" >&2; exit 1; }
-cryptsetup() {
-    if [[ "${1:-}" == reencrypt ]]; then shift; command cryptsetup reencrypt --force-offline-reencrypt "$@"
-    else command cryptsetup "$@"; fi
-}
+# (A script, not a function: the helper runs reencrypt in the background and signals that
+# pid, which must be cryptsetup itself.)
+mkdir -p "$T/bin"
+cat > "$T/bin/cryptsetup" <<WRAP
+#!/bin/bash
+if [[ "\${1:-}" == reencrypt && " \$* " != *" --force-offline-reencrypt "* ]]; then
+    shift; exec $(command -v cryptsetup) reencrypt --force-offline-reencrypt "\$@"
+fi
+exec $(command -v cryptsetup) "\$@"
+WRAP
+chmod 755 "$T/bin/cryptsetup"
+export PATH="$T/bin:$PATH"
 blockdev() { [[ "$1" == --getsize64 ]] && stat -c %s "$2"; }
-# Fast KDF for the human keys too, so the check runs in seconds.
+# Fast KDF for the human keys too, so the check runs in seconds (the real one is checked once).
+eval "real_$(declare -f luks_add_key)"
 luks_add_key() {
     local out
     out=$(command cryptsetup luksAddKey -q -v "${FAST_KDF[@]}" --key-file "$2" --new-keyfile "$3" "$1" 2>&1) || die "add: $out"
@@ -114,6 +123,14 @@ must_fail 'do_luks_kill "$A" 0' "killing the last usable slot was allowed"
 ensure_recovery_slot "$A"
 pass "luks-add (personal key), luks-retag, luks-kill + refusal of the last usable slot"
 
+# ── passphrase slots: argon2id with a bounded memory cost (fits the service's cgroup) ─
+s=$(real_luks_add_key "$A" "$HEADSET_KEY" "$RECOVERY_KEY" no)
+kdf=$(command cryptsetup luksDump --dump-json-metadata "$A" | python3 -c '
+import json,sys; k=json.load(sys.stdin)["keyslots"][sys.argv[1]]["kdf"]; print(k["type"], k.get("memory"), k.get("cpus"))' "$s")
+[[ "$kdf" == "argon2id 262144 2" ]] || fail "passphrase slot KDF: $kdf"
+do_luks_kill "$A" "$s" >/dev/null
+pass "passphrase slots use argon2id with 256 MiB"
+
 # ── headset key rotation: old key → prev; prev can authorise adding the new one ─
 oldid=$(key_id "$HEADSET_KEY"); oldid=${oldid%% *}
 do_keystore_rotate >/dev/null
@@ -175,6 +192,9 @@ pass "malformed or empty stdin refused, no slot added"
 hs=$(do_luks_test "$B" headset)
 command cryptsetup reencrypt -q --force-offline-reencrypt --init-only --key-file "$HEADSET_KEY" --key-slot "$hs" "${FAST_KDF[@]}" "$B" >/dev/null
 luks_reencrypting "$B" || fail "re-key initialised but not pending"
+# Known limit (cryptsetup 2.7): until the re-key has finished only headset's key opens the
+# drive, not the recovery passphrase; the app never offers such a drive to take away.
+[[ "$(do_luks_test "$B" recovery)" == none ]] || fail "recovery opens a half re-keyed drive (update the app's warning)"
 do_keystore_rotate >/dev/null
 do_reencrypt "$B" 0 >/dev/null
 ! luks_reencrypting "$B" || fail "re-key not finished"
@@ -184,6 +204,29 @@ do_encrypt "$B" | grep -q "already encrypted" || fail "encrypt on an encrypted d
 do_keystore_forget_prev >/dev/null
 [[ "$(do_luks_test "$B" headset)" != none ]] || fail "headset opens after forgetting prev"
 pass "unfinished re-key resumes with the previous headset key and gets the current one"
+
+# ── cancel: SIGTERM stops a re-key at a checkpoint; running it again resumes it ─
+# (4 GiB: cryptsetup finishes the zone it is in, and on a small image that is all of it.)
+truncate -s 4G "$T/d.img"; D=$T/d.img
+command cryptsetup luksFormat -q --type luks2 "${FAST_KDF[@]}" --key-file "$HEADSET_KEY" "$D"
+hs=$(luks_test_file "$D" "$HEADSET_KEY"); token_set "$D" "$hs" headset hid ""
+ensure_recovery_slot "$D"
+( do_reencrypt "$D" "$hs" >/dev/null 2>"$T/cancel.err" ) & rp=$!
+for _ in $(seq 1 200); do luks_reencrypting "$D" && break; sleep 0.05; done
+kill -TERM "$rp"
+set +e; wait "$rp"; rc=$?; set -e
+if (( rc == 0 )); then
+    echo "skip cancel: the re-key finished before the signal"
+else
+    grep -q "cancelled" "$T/cancel.err" || fail "cancel message: $(cat "$T/cancel.err")"
+    ! pgrep -f "reencrypt.*$D" >/dev/null || fail "cryptsetup still running after the helper ended"
+    luks_reencrypting "$D" || fail "cancelled re-key is not resumable"
+    do_reencrypt "$D" "$hs" >/dev/null
+    ! luks_reencrypting "$D" || fail "re-key not finished after resuming"
+    [[ "$(do_luks_test "$D" headset)" != none && "$(do_luks_test "$D" recovery)" != none ]] || fail "keys after a resumed re-key"
+    pass "cancel stops a re-key cleanly; it resumes when started again"
+fi
+rm -f -- "$D"
 
 # ── keys are not replaced while an encryption / re-key holds its disk lock ─
 mkdir -p "$DISK_LOCK_DIR"

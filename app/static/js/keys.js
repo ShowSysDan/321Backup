@@ -161,6 +161,7 @@
   // ── drive page card ────────────────────────────────────────────────────
   const STATE_CLASS = {
     ok: 'bg-success', update: 'bg-warning text-dark', problem: 'bg-danger', pending: 'bg-warning text-dark',
+    scheduled: 'bg-secondary',
     unchecked: 'bg-secondary', off: 'bg-secondary',
   };
   const ROLE_TEXT = {
@@ -217,12 +218,30 @@
       onclick: (ev) => run(ev.currentTarget, fn),
     }, [icon(ic, 'me-1'), label]));
 
-    if (k.state === 'pending') {
-      const what = k.crypt_pending === 'encrypt' ? 'encryption' : 'new master key';
-      body.appendChild(el('p', { class: 'mb-1' }, [`The ${what} of ${name} was interrupted. The drive is not used `
-        + 'until it has finished; it resumes by itself when the drive is in the dock.']));
+    if (k.keystore_problem) {
+      body.appendChild(el('div', { class: 'alert alert-warning py-1 px-2 mb-2',
+        text: `The key store could not be read (${k.keystore_problem}); what is shown may be incomplete.` }));
+    }
+    const cancelButton = (label, question) => button('btn-outline-secondary', 'x-circle', label, '', async () => {
+      if (!window.confirm(question)) return;
+      const r = await api('POST', `/api/drives/${id}/encrypt/cancel`);
+      toast(r.message);
+      setTimeout(() => loadCard(card), 600);
+    });
+    if (k.state === 'scheduled') {
+      body.appendChild(el('p', { class: 'mb-1' }, [`${name} is encrypted in place when it is next in the dock. `
+        + 'Nothing has been changed on it yet.']));
       if (k.error) body.appendChild(el('div', { class: 'text-danger', text: k.error }));
-      if (k.present) {
+      cancelButton('Cancel scheduled encryption', `Cancel the scheduled encryption of ${name}? It stays unencrypted.`);
+    } else if (k.state === 'pending') {
+      const what = k.crypt_pending === 'encrypt' ? 'encryption' : 'new master key';
+      body.appendChild(el('p', { class: 'mb-1' }, [k.busy
+        ? `The ${what} of ${name} is in progress. `
+        : `The ${what} of ${name} has not finished. The drive is not used until it has finished; it resumes by `
+          + 'itself when the drive is in the dock. ',
+      el('strong', { text: 'Until then only headset\'s key opens it, not the recovery passphrase.' })]));
+      if (k.error) body.appendChild(el('div', { class: 'text-danger', text: k.error }));
+      if (k.present && !k.busy) {
         button('btn-outline-warning', 'play-fill', 'Resume now', '', async () => {
           const r = k.crypt_pending === 'encrypt'
             ? await api('POST', `/api/drives/${id}/encrypt`)
@@ -230,6 +249,11 @@
           jobToast(r, `Resuming ${what}`);
           setTimeout(() => loadCard(card), 1500);
         });
+        // The server refuses once cryptsetup has started on the SSD.
+        if (k.can_cancel) {
+          cancelButton(`Cancel ${what}`, `Cancel the ${what} of ${name}? This only works if it has not started `
+            + 'on the SSD yet.');
+        }
       }
     } else if (!k.encrypted) {
       body.appendChild(el('p', { class: 'mb-1' }, [`${name} is not encrypted: anyone who has the SSD can read its `

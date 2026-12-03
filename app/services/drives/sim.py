@@ -550,7 +550,13 @@ class SimBackend(DriveBackend):
         self._luks(d)
         return self._header_backup(d)
 
-    def encrypt(self, dev: DeviceInfo) -> str:
+    @staticmethod
+    def _check_cancel(cancel) -> None:
+        # Like the helper: a cancel stops before the work has finished; it stays pending.
+        if cancel is not None and cancel():
+            raise DriveError("cancelled; it resumes when started again")
+
+    def encrypt(self, dev: DeviceInfo, cancel=None) -> str:
         d = self._dir(dev)
         self._check_unmounted(d, dev)
         if not self._key("headset"):
@@ -580,6 +586,7 @@ class SimBackend(DriveBackend):
             _write(os.path.join(d, "fstype"), LUKS_TYPE)
             if self._interrupted(d):
                 raise DriveError("encrypting stopped half way (simulated); run it again to resume")
+        self._check_cancel(cancel)
         data = self._luks(d)
         data["reencrypt"] = None
         self._save_luks(d, data)              # the encryption itself has finished
@@ -589,7 +596,7 @@ class SimBackend(DriveBackend):
         self._header_backup(d)
         return "encrypted"
 
-    def reencrypt(self, dev: DeviceInfo, slot: int) -> str:
+    def reencrypt(self, dev: DeviceInfo, slot: int, cancel=None) -> str:
         d = self._dir(dev)
         self._check_unmounted(d, dev)
         if not self._key("headset") or not self._key("recovery"):
@@ -608,6 +615,7 @@ class SimBackend(DriveBackend):
             raise DriveError(f"neither headset's key nor the previous one opens {dev.dev_path} to resume its re-key")
         if self._interrupted(d):
             raise DriveError("re-keying stopped half way (simulated); run it again to resume")
+        self._check_cancel(cancel)
         data = self._luks(d)
         data["reencrypt"] = None
         self._save_luks(d, data)              # the re-key itself has finished

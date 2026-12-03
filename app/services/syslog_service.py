@@ -215,7 +215,19 @@ class RemoteSyslogHandler(logging.Handler):
             try:
                 self._queue.put(None, timeout=flush_seconds)
             except queue.Full:
-                pass
+                # The server is down and the backlog is full: without room for the sentinel
+                # the sender would work through it for hours and then block on get() forever,
+                # one leaked thread per settings save. Those frames cannot go out anyway.
+                try:
+                    while True:
+                        self._queue.get_nowait()
+                        self.dropped += 1
+                except queue.Empty:
+                    pass
+                try:
+                    self._queue.put_nowait(None)
+                except queue.Full:
+                    pass
             t.join(flush_seconds)      # lines already queued go out first
         with self._lock_io:
             self._closed = True

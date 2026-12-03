@@ -52,6 +52,7 @@ import os
 import pwd
 import re
 import subprocess
+import time
 
 from .base import DeviceInfo, DriveBackend, DriveBusyError, DriveError, fs_label_for, parse_marker_text
 
@@ -72,6 +73,14 @@ HELPER_BUSY_EXIT = 75                    # helper: "another drive operation hold
 TERM_GRACE_SECONDS = 5                   # on a timeout: SIGTERM first (sudo passes it on), then SIGKILL
 CRYPT_LONG_TIMEOUT = 48 * 3600           # encrypt / re-key read and write the whole SSD
 KEY_OP_TIMEOUT = 600                     # argon2 key slots take seconds each
+# Helper lock waits (deploy/321backup-helper): 20 s for probe, mount, keystore-*, recovery-set,
+# luks-dump, luks-retag and header-backup, 120 s for every other verb, then exit 75 (busy).
+# Each timeout below is longer than that wait plus the work, so a busy helper is reported
+# as DriveBusyError and not as a timeout.
+QUICK_TIMEOUT = 60
+MOUNT_TIMEOUT = 120                      # + LUKS open (argon2 fallbacks) and a first chown -R
+CANCEL_POLL_SECONDS = 2                  # how often a cancellable helper call checks cancel()
+CANCEL_WAIT_SECONDS = 3600               # after SIGTERM: a filesystem shrink is never cut short
 MAPPER_DIR = "/dev/mapper"
 MAPPER_PREFIX = "321b-"
 _SECRETS = ("headset", "prev", "recovery")
@@ -148,19 +157,29 @@ class LinuxBackend(DriveBackend):
 
     # ── helper / commands ─────────────────────────────────────────────────
 
-    def _run(self, argv: list[str], timeout: int, input: str | None = None) -> subprocess.CompletedProcess:
+    def _run(self, argv: list[str], timeout: int, input: str | None = None,
+             cancel=None) -> subprocess.CompletedProcess:
         """Run a command. On a timeout it gets SIGTERM first: sudo passes that on to the
         helper, which then stops too (SIGKILL would kill only sudo and leave the helper
         running as an orphan); SIGKILL follows after TERM_GRACE_SECONDS. ``input`` (a
-        passphrase) goes to stdin; without it stdin is /dev/null."""
+        passphrase) goes to stdin; without it stdin is /dev/null.
+
+        ``cancel`` (a callable, true once the job was cancelled) is polled every
+        CANCEL_POLL_SECONDS; then the command gets SIGTERM and is waited for (up to
+        CANCEL_WAIT_SECONDS) so it can stop at a safe point. Such a command runs in its own
+        session: sudo does not pass on a signal sent from its own parent's process group."""
         try:
             proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                    stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL)
+                                    stdin=subprocess.PIPE if input is not None else subprocess.DEVNULL,
+                                    start_new_session=cancel is not None)
         except FileNotFoundError as exc:
             raise DriveError(f"{argv[0]} not found") from exc
         with proc:
             try:
-                out, err = proc.communicate(input=input, timeout=timeout)
+                if cancel is None:
+                    out, err = proc.communicate(input=input, timeout=timeout)
+                else:
+                    out, err = self._communicate_cancellable(proc, input, timeout, cancel)
             except subprocess.TimeoutExpired as exc:
                 proc.terminate()
                 try:
@@ -171,11 +190,42 @@ class LinuxBackend(DriveBackend):
                 # Not waiting for the output pipes: a grandchild that ignored the signal
                 # may still hold them open; closing them (leaving "with") is enough.
                 raise DriveError(f"{' '.join(argv[:4])} timed out after {timeout}s") from exc
+        if cancel is not None and getattr(proc, "cancelled", False) and proc.returncode != 0:
+            raise DriveError("cancelled; it resumes when started again")
         return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
-    def _helper(self, *args: str, timeout: int = 120, input: str | None = None) -> str:
+    @staticmethod
+    def _communicate_cancellable(proc, input, timeout, cancel):
+        """communicate() in CANCEL_POLL_SECONDS steps, asking cancel() in between. Raises
+        TimeoutExpired when ``timeout`` (or, after a cancel, CANCEL_WAIT_SECONDS) is over."""
+        deadline = time.monotonic() + timeout
+        proc.cancelled = False
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise subprocess.TimeoutExpired(proc.args, timeout)
+            try:
+                return proc.communicate(input=input, timeout=min(CANCEL_POLL_SECONDS, left))
+            except subprocess.TimeoutExpired:
+                input = None          # already written; communicate() keeps the rest
+            if not proc.cancelled:
+                try:
+                    stop = bool(cancel())
+                except Exception:     # a broken flag must not end a long encryption
+                    logger.exception("cancel check failed")
+                    stop = False
+                if stop:
+                    logger.warning("cancel requested: stopping %s", " ".join(proc.args[2:4]))
+                    proc.cancelled = True
+                    proc.terminate()
+                    deadline = min(deadline, time.monotonic() + CANCEL_WAIT_SECONDS)
+
+    def _helper(self, *args: str, timeout: int = 120, input: str | None = None, cancel=None) -> str:
         argv = ["sudo", "-n", self.helper, *args]
-        res = self._run(argv, timeout, input=input) if input is not None else self._run(argv, timeout)
+        if cancel is not None:
+            res = self._run(argv, timeout, input=input, cancel=cancel)
+        else:
+            res = self._run(argv, timeout, input=input) if input is not None else self._run(argv, timeout)
         if res.returncode != 0:
             msg = (res.stderr or res.stdout or "").strip().splitlines()
             if res.returncode == HELPER_BUSY_EXIT:
@@ -337,21 +387,30 @@ class LinuxBackend(DriveBackend):
         ident = _SAFE_COMPONENT_RE.sub("_", ident).lstrip(".") or "drive"
         return os.path.join(self.mount_root, ident[:128])
 
-    def _sources(self, dev: DeviceInfo) -> set[str]:
+    def _sources(self, dev: DeviceInfo, stale: bool = False) -> set[str]:
         """Block devices a mount of this drive can come from: the partition, and for an
-        encrypted drive its 321b-<uuid> mapping."""
+        encrypted drive its 321b-<uuid> mapping. A mapping left from before the drive was
+        pulled (backed by its old device name) counts only with ``stale`` (unmounting):
+        otherwise mount() would return its dead mount point and fsck/encrypt would refuse
+        a drive that is not mounted at all; the helper clears such a mapping itself."""
         out = {os.path.realpath(dev.fs_device)}
         if dev.crypt_path:
             out.add(os.path.realpath(dev.crypt_path))
         if dev.encrypted and dev.fs_uuid and _UUID_RE.match(dev.fs_uuid):
             mapper = os.path.join(MAPPER_DIR, MAPPER_PREFIX + dev.fs_uuid)
-            if os.path.exists(mapper):
+            if os.path.exists(mapper) and (stale or self._mapper_backed_by(mapper, dev.fs_device)):
                 out.add(os.path.realpath(mapper))
         return out
 
-    def _live_mountpoints(self, dev: DeviceInfo) -> list[str]:
+    @staticmethod
+    def _mapper_backed_by(mapper: str, fs_device: str) -> bool:
+        dm = os.path.basename(os.path.realpath(mapper))
+        part = os.path.basename(os.path.realpath(fs_device))
+        return os.path.exists(os.path.join("/sys/block", dm, "slaves", part))
+
+    def _live_mountpoints(self, dev: DeviceInfo, stale: bool = False) -> list[str]:
         """Mount points under MOUNT_ROOT currently backed by this device's filesystem."""
-        want = self._sources(dev)
+        want = self._sources(dev, stale)
         found: list[str] = []
         try:
             with open("/proc/self/mounts", encoding="utf-8", errors="replace") as fh:
@@ -376,13 +435,13 @@ class LinuxBackend(DriveBackend):
         if current:
             return current[0]
         target = self.mount_path_for(dev)
-        self._helper("mount", dev.fs_device, target, timeout=60)
+        self._helper("mount", dev.fs_device, target, timeout=MOUNT_TIMEOUT)
         if not os.path.ismount(target):
             raise DriveError(f"helper reported success but {target} is not a mount point")
         return target
 
     def unmount(self, dev: DeviceInfo) -> None:
-        targets = set(self._live_mountpoints(dev))
+        targets = set(self._live_mountpoints(dev, stale=True))
         expected = self.mount_path_for(dev)
         if os.path.ismount(expected):
             targets.add(expected)
@@ -488,7 +547,7 @@ class LinuxBackend(DriveBackend):
         return dev.fs_device
 
     def keystore_status(self) -> dict:
-        out = self._helper("keystore-status", timeout=30)
+        out = self._helper("keystore-status", timeout=QUICK_TIMEOUT)
         try:
             data = json.loads(out or "{}")
         except ValueError as exc:
@@ -498,21 +557,21 @@ class LinuxBackend(DriveBackend):
         return data
 
     def keystore_init(self) -> str:
-        return self._helper("keystore-init", timeout=30).strip()
+        return self._helper("keystore-init", timeout=QUICK_TIMEOUT).strip()
 
     def keystore_rotate(self) -> str:
-        return self._helper("keystore-rotate", timeout=30).strip()
+        return self._helper("keystore-rotate", timeout=QUICK_TIMEOUT).strip()
 
     def keystore_forget_prev(self) -> str:
-        return self._helper("keystore-forget-prev", timeout=30).strip()
+        return self._helper("keystore-forget-prev", timeout=QUICK_TIMEOUT).strip()
 
     def recovery_set(self, passphrase: str, rid: str) -> str:
         if not _TAG_RE.match(rid or ""):
             raise DriveError(f"invalid recovery id {rid!r}")
-        return self._helper("recovery-set", rid, timeout=30, input=passphrase).strip()
+        return self._helper("recovery-set", rid, timeout=QUICK_TIMEOUT, input=passphrase).strip()
 
     def luks_dump(self, dev: DeviceInfo) -> dict:
-        return parse_luks_dump(self._helper("luks-dump", self._fsdev(dev), timeout=60))
+        return parse_luks_dump(self._helper("luks-dump", self._fsdev(dev), timeout=QUICK_TIMEOUT))
 
     def luks_test(self, dev: DeviceInfo, secret: str, passphrase: str | None = None,
                   slot: int | None = None) -> int | None:
@@ -549,20 +608,21 @@ class LinuxBackend(DriveBackend):
         if role not in _ROLES or not _TAG_RE.match(tag or "") or (label and not _LABEL_RE.match(label)):
             raise DriveError("invalid key tag or label")
         self._helper("luks-retag", self._fsdev(dev), str(int(slot)), role, tag,
-                     *([label] if label else []), timeout=60)
+                     *([label] if label else []), timeout=QUICK_TIMEOUT)
 
     def header_backup(self, dev: DeviceInfo) -> str:
-        return self._helper("header-backup", self._fsdev(dev), timeout=60).strip()
+        return self._helper("header-backup", self._fsdev(dev), timeout=QUICK_TIMEOUT).strip()
 
-    def encrypt(self, dev: DeviceInfo) -> str:
+    def encrypt(self, dev: DeviceInfo, cancel=None) -> str:
         if self._live_mountpoints(dev):
             raise DriveError(f"{dev.dev_path} is mounted; it must be unmounted to be encrypted")
-        return self._helper("encrypt", self._fsdev(dev), timeout=CRYPT_LONG_TIMEOUT).strip()
+        return self._helper("encrypt", self._fsdev(dev), timeout=CRYPT_LONG_TIMEOUT, cancel=cancel).strip()
 
-    def reencrypt(self, dev: DeviceInfo, slot: int) -> str:
+    def reencrypt(self, dev: DeviceInfo, slot: int, cancel=None) -> str:
         if self._live_mountpoints(dev):
             raise DriveError(f"{dev.dev_path} is mounted; it must be unmounted for a new master key")
-        return self._helper("reencrypt", self._fsdev(dev), str(int(slot)), timeout=CRYPT_LONG_TIMEOUT).strip()
+        return self._helper("reencrypt", self._fsdev(dev), str(int(slot)), timeout=CRYPT_LONG_TIMEOUT,
+                            cancel=cancel).strip()
 
     def crypto_erase(self, dev: DeviceInfo, uuid: str) -> str:
         if not _UUID_RE.match(uuid or ""):
@@ -578,7 +638,7 @@ class LinuxBackend(DriveBackend):
             raise DriveError(f"refusing to probe unexpected device {dev.fs_device!r}")
         if not dev.has_fs:
             return None
-        out = self._helper("probe", dev.fs_device, timeout=60)
+        out = self._helper("probe", dev.fs_device, timeout=QUICK_TIMEOUT)
         if len(out.encode("utf-8", "replace")) > MARKER_MAX_BYTES:
             return None
         return parse_marker_text(out)
