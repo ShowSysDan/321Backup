@@ -1236,6 +1236,9 @@ run_cancellable() {   # run "$@" in the background, wait until it has really end
 PROGRESS_OUT=/dev/null
 progress_start() {   # $1 = fsdev; (re)starts its progress file
     local f
+    if grep -q -- '--progress-json' <<<"$(cryptsetup --help 2>&1 || true)"; then
+        PROGRESS_ARGS=(--progress-json --progress-frequency 5)
+    fi
     if [[ -L "$PROGRESS_DIR" || ( -e "$PROGRESS_DIR" && ! -d "$PROGRESS_DIR" ) ]]; then
         rm -f -- "$PROGRESS_DIR" 2>/dev/null || return 0
     fi
@@ -1252,7 +1255,9 @@ progress_done() {
     [[ "$PROGRESS_OUT" == /dev/null ]] || rm -f -- "$PROGRESS_OUT" 2>/dev/null || true
     PROGRESS_OUT=/dev/null
 }
-readonly PROGRESS_ARGS=(--progress-json --progress-frequency 5)
+# --progress-json is cryptsetup 2.5+; on an older one (2.4 is supported) the encryption
+# runs without progress rather than failing on an unknown option.
+PROGRESS_ARGS=()
 
 # encrypt / reencrypt: checks under the global lock, then the per-disk lock instead.
 take_disk_lock() {   # $1 disk name

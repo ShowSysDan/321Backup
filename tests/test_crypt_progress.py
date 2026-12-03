@@ -164,3 +164,11 @@ def test_slow_dock_raises_a_warning_not_down(app, initialized_drive):
         f.write("5000")
     drive_manager.poll(app)
     assert not [a for a in alerts.collect(app) if "USB 2" in a.short]
+
+
+def test_usb2_stick_outside_the_dock_raises_no_alert(app, sim_drive, monkeypatch):
+    sim_drive("stick", usb_speed="480", fstype="vfat")          # a foreign USB 2 stick
+    drive_manager.poll(app)
+    assert any(x["key"] == "stick" and x["link_mbps"] == 480 for x in drive_manager.current_devices())
+    assert not [a for a in alerts.collect(app) if "USB 2" in a.short]
+

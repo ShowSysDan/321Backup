@@ -13,6 +13,7 @@ key already running keeps running without progress; the next one shows it.
   encryption itself, the filesystem check and shrink are shown as such.
 - The helper passes on cryptsetup's own progress (`--progress-json`) through
   `/run/321backup-helper.progress/<device>.json` (sizes, speed and time only; no keys).
+  With cryptsetup older than 2.5 the encryption runs without progress.
 
 ### Slow USB links
 - Each docked SSD's USB link speed is read from the system. A drive connected at USB 2
