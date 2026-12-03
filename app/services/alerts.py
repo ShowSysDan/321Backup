@@ -46,9 +46,23 @@ def collect(app) -> list[Alert]:
     if sp:
         out.append(Alert("danger", "scheduler problem", f"Scheduler problem: {sp}. The watchdog is restarting it."))
 
+    from app.services import usage
     smart_on = bool(app.config.get("SMART_ENABLED", True))
+    retry_max = usage._cfg_int(app, "SYNC_RETRY_MAX", 10, 1)
     for d in Drive.query.order_by(Drive.name).all():
         link = f"/drives/{d.id}"
+        if not d.present and usage.long_away(app, d):
+            out.append(Alert("warning", f"{d.name} away for {usage.human_duration(usage.away_seconds(d), 1)}",
+                             f"{d.name} has not been in the dock for {usage.human_duration(usage.away_seconds(d))} "
+                             f"(warning after {usage.away_warn_days(app)} days). Its newest night is "
+                             f"{d.to_dict().get('newest_night') or 'unknown'}: bring it back so it catches up.",
+                             link, down=False))
+        if (d.present and d.last_sync_status in ("partial", "failed") and d.sync_retry_at is None
+                and (d.sync_retry_count or 0) >= retry_max):
+            out.append(Alert("warning", f"{d.name} sync retries used up",
+                             f"{d.name}: the sync ended {d.last_sync_status} {d.sync_retry_count} times in a row "
+                             f"and automatic retries stopped ({(d.sync_retry_reason or '')[:200]}). Check the "
+                             "drive's last sync job, then press Sync now.", link, down=False))
         if d.unsafe_removal_at:
             if d.present:
                 msg = (f"{d.name} was removed while it was not safe to remove ({d.unsafe_removal_detail or 'in use'}) "

@@ -74,6 +74,10 @@ SETTINGS_SCHEMA: list[dict] = [
          label="Dock poll interval (s)", description="How often the dock is checked for inserted/removed drives."),
     dict(key="INSERT_SETTLE_SECONDS", type="int", default="30", min=0, max=600, group="Drives",
          label="Insert settle delay (s)", description="Wait this long after a drive appears before syncing it."),
+    dict(key="DRIVE_AWAY_WARN_DAYS", type="int", default="14", min=0, max=365, group="Drives",
+         label="Warn when a drive is away for (days)",
+         description="A drive that has not been in the dock for this many days gets a warning on the Drives "
+                     "page and the banner, and one DRIVE_AWAY_LONG event to syslog. 0 = never warn."),
     dict(key="RESERVE_PERCENT", type="int", default="10", min=0, max=50, group="Drives",
          label="Free-space reserve (%)",
          description="Always leave this much of each SSD free. The oldest nights are purged to make room."),
@@ -117,6 +121,18 @@ SETTINGS_SCHEMA: list[dict] = [
          label="Daily sync time", description="Local time to copy new nights to every drive in the dock."),
     dict(key="SYNC_ON_INSERT", type="bool", default="true", group="Schedule",
          label="Sync when a drive is inserted", description="Copy anything new as soon as a drive comes back."),
+    dict(key="SYNC_RETRY_ENABLED", type="bool", default="true", group="Schedule",
+         label="Retry unfinished syncs",
+         description="When a sync ends partial or failed (a copy or verify failed, the drive was busy, a "
+                     "night changed on headset...), try again automatically with a growing wait, until "
+                     "the drive is up to date. Every retry is reported to syslog."),
+    dict(key="SYNC_RETRY_MAX", type="int", default="10", min=1, max=100, group="Schedule",
+         label="Retries per streak",
+         description="Give up (ERROR SYNC_RETRY_GAVE_UP) after this many retries in a row. The next daily "
+                     "sync, a re-insert or a manual sync starts a new streak."),
+    dict(key="SYNC_RETRY_MINUTES", type="int", default="2", min=1, max=240, group="Schedule",
+         label="First retry after (min)",
+         description="Wait before the first retry; each further retry waits twice as long, up to 60 minutes."),
     dict(key="JOB_STUCK_HOURS", type="int", default="6", min=1, max=72, group="Schedule",
          label="Job stuck after (h)",
          description="Health turns DOWN when one job has been running longer than this (a hung copy or restore)."),

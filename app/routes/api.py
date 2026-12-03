@@ -92,11 +92,17 @@ def busy_ids() -> set[int]:
     return ids
 
 
-def drive_state(drive: Drive, busy: set[int] | None = None, include_nights: bool = False) -> dict:
-    """Drive.to_dict() plus live dock state (busy / safe to remove / reserve)."""
-    from app.services import drive_manager
+def drive_state(drive: Drive, busy: set[int] | None = None, include_nights: bool = False,
+                include_usage: bool = False) -> dict:
+    """Drive.to_dict() plus live dock state (busy / safe to remove / reserve), and with
+    ``include_usage`` its presence history and track record (usage.drive_record)."""
+    from app.services import drive_manager, usage
     busy = busy_ids() if busy is None else busy
     d = drive.to_dict(include_nights=include_nights)
+    d["away_s"] = usage.away_seconds(drive)
+    d["long_away"] = usage.long_away(current_app, drive)
+    if include_usage:
+        d["usage"] = usage.drive_record(drive, recent_failures=10 if include_nights else 0)
     d["busy"] = drive.id in busy
     try:
         d["safe_to_remove"] = bool(drive.present) and drive_manager.safe_to_remove(drive)
@@ -330,7 +336,22 @@ def get_drive(drive_id: int):
     drive, e = _get_drive(drive_id)
     if e:
         return e
-    return jsonify({"drive": drive_state(drive, include_nights=True)})
+    return jsonify({"drive": drive_state(drive, include_nights=True, include_usage=True)})
+
+
+@api_bp.route("/drives/<int:drive_id>/history", methods=["GET"])
+def drive_history(drive_id: int):
+    """Presence history (each stay in the dock) and track record of one drive."""
+    from app.services import usage
+    drive, e = _get_drive(drive_id)
+    if e:
+        return e
+    try:
+        limit = max(1, min(500, int(request.args.get("limit", 50))))
+    except (TypeError, ValueError):
+        limit = 50
+    return jsonify({"drive_id": drive.id, "name": drive.name, "record": usage.drive_record(drive),
+                    "visits": usage.visit_history(drive.id, limit)})
 
 
 @api_bp.route("/drives/<int:drive_id>", methods=["PATCH"])

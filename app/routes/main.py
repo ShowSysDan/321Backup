@@ -64,6 +64,13 @@ def fmt_duration(seconds) -> str:
     return f"{s // 3600}h {s % 3600 // 60:02d}m"
 
 
+@main_bp.app_template_filter("fmt_span")
+def fmt_span(seconds, parts: int = 2) -> str:
+    """281520 → '3 days 6 hours' (usage.human_duration)."""
+    from app.services.usage import human_duration
+    return human_duration(seconds, parts)
+
+
 def _hold(errors: list):
     from app.services import restore
     return _safe(errors, "Hold flag", lambda: restore.hold_status(_app()), None)
@@ -83,8 +90,8 @@ def drives():
     errors: list = []
     busy = _safe(errors, "Job state", busy_ids, set())
     rows = _safe(errors, "Drives",
-                 lambda: [drive_state(d, busy) for d in Drive.query.order_by(Drive.present.desc(),
-                                                                              Drive.name).all()], [])
+                 lambda: [drive_state(d, busy, include_usage=True)
+                          for d in Drive.query.order_by(Drive.present.desc(), Drive.name).all()], [])
     return render_template("drives.html", drives=rows, page_errors=errors)
 
 
@@ -95,11 +102,13 @@ def drive_detail(drive_id: int):
     if drive is None:
         abort(404)
     errors: list = []
-    d = _safe(errors, "Drive", lambda: drive_state(drive, include_nights=True),
+    d = _safe(errors, "Drive", lambda: drive_state(drive, include_nights=True, include_usage=True),
               drive.to_dict(include_nights=True))
+    from app.services import usage
+    visits = _safe(errors, "Presence history", lambda: usage.visit_history(drive_id, 30), [])
     recent_jobs = _safe(errors, "Jobs", lambda: [j.to_dict() for j in Job.query.filter(
         Job.drive_id == drive_id).order_by(Job.id.desc()).limit(15)], [])
-    return render_template("drive_detail.html", drive=d, jobs=recent_jobs, page_errors=errors)
+    return render_template("drive_detail.html", drive=d, jobs=recent_jobs, visits=visits, page_errors=errors)
 
 
 @main_bp.route("/nights")

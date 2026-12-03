@@ -26,3 +26,28 @@
 <span class="badge {{ cls }}" title="{{ smart.summary or '' }}"><i class="bi bi-heart-pulse me-1"></i>{{ label }}{% if smart.wear_pct_used is not none %} · wear {{ smart.wear_pct_used }}%{% endif %}</span>
 {%- endif -%}
 {%- endmacro %}
+
+{# Recovery / failure badges for a drive's track record (usage.drive_record). #}
+{% macro record_badges(u) -%}
+{%- if u -%}
+{%- set r = u.recovery -%}
+{%- if r.real.ok %}<span class="badge bg-success" title="Real recoveries (replace restore) that succeeded; last {{ r.real.last_ok }}"><i class="bi bi-life-preserver me-1"></i>recovered ×{{ r.real.ok }}</span> {% endif -%}
+{%- if r.drill.ok %}<span class="badge bg-info text-dark" title="Recovery drills (suffix restore, nothing replaced) that succeeded; last {{ r.drill.last_ok }}"><i class="bi bi-cone-striped me-1"></i>drill ×{{ r.drill.ok }}</span> {% endif -%}
+{%- if r.test.ok %}<span class="badge bg-primary" title="Verify restores (test) that succeeded; last {{ r.test.last_ok }}"><i class="bi bi-clipboard-check me-1"></i>tested ×{{ r.test.ok }}</span> {% endif -%}
+{%- set rf = r.real.failed + r.drill.failed + r.test.failed -%}
+{%- if rf %}<span class="badge bg-danger" title="Restores from this drive that failed"><i class="bi bi-x-octagon me-1"></i>restore failed ×{{ rf }}</span> {% endif -%}
+{%- if u.failed_jobs_30d %}<span class="badge bg-warning text-dark" title="Failed jobs on this drive in the last 30 days ({{ u.failed_jobs }} ever)"><i class="bi bi-exclamation-triangle me-1"></i>{{ u.failed_jobs_30d }} failed (30 d)</span> {% endif -%}
+{%- if u.unsafe_removals %}<span class="badge bg-danger-subtle text-danger-emphasis" title="Times it was pulled while in use">pulled early ×{{ u.unsafe_removals }}</span> {% endif -%}
+{%- if not (r.real.ok or r.drill.ok or r.test.ok or rf or u.failed_jobs_30d or u.unsafe_removals) %}<span class="text-secondary">—</span>{% endif -%}
+{%- endif -%}
+{%- endmacro %}
+
+{# "retrying 3/10 at 14:05" next to a partial/failed last sync. #}
+{% macro retry_note(d) -%}
+{%- set rt = d.sync_retry or {} -%}
+{%- if rt.at -%}
+<div class="small text-warning"><i class="bi bi-arrow-repeat me-1"></i>auto-retry {{ rt.count }} {{ ts(rt.at, ago=true) }}</div>
+{%- elif rt.count and d.last_sync_status in ('partial', 'failed') -%}
+<div class="small text-danger"><i class="bi bi-slash-circle me-1"></i>retries stopped after {{ rt.count }}</div>
+{%- endif -%}
+{%- endmacro %}

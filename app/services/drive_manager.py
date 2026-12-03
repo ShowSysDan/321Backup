@@ -1146,12 +1146,33 @@ def _poll(app) -> None:
                     not any(pk in k for pk in live_probe_keys | present_keys):
                 _reported.discard(k)
 
+    # Presence history (usage.py): one visit per stay in the dock, with how long the
+    # drive was away before it and how long it stayed.
+    from app.services import usage
+    away_by_id: dict[int, int | None] = {}
+    stay_by_id: dict[int, int | None] = {}
+    inserted_ids = {d.id for d in inserted}
+    try:
+        for drive in drives:
+            if drive.id not in seen_ids:
+                continue
+            if drive.id in inserted_ids and drive.id not in found_at_start:
+                away_by_id[drive.id] = usage.on_inserted(drive, now, drive.bay)
+            else:
+                usage.ensure_visit(drive, now, drive.bay)
+    except Exception:
+        logger.exception("drive poll: could not record presence history")
+
     removed = []
     for drive in drives:
         if drive.present and drive.id not in seen_ids:
             unsafe = _unsafe_reason(drive, busy_ids, mounted_ids)
             drive.present = False
             drive.device_path = None
+            try:
+                stay_by_id[drive.id] = usage.on_removed(drive, now, unsafe)
+            except Exception:
+                logger.exception("drive poll: could not record the removal of %s", drive.name)
             removed.append((drive, unsafe))
             if unsafe:
                 drive.unsafe_removal_at = now
@@ -1174,12 +1195,15 @@ def _poll(app) -> None:
                   f"incomplete: put {drive.name} back in the dock so 321Backup can check and repair it",
                   drive=drive.name)
         else:
-            event("INFO", "DRIVE_REMOVED", f"{drive.name} removed", drive=drive.name)
+            stay = stay_by_id.get(drive.id)
+            event("INFO", "DRIVE_REMOVED", usage.removed_message(drive, stay), drive=drive.name, in_dock_s=stay)
     for drive in inserted:
         if drive.id in found_at_start:
             event("INFO", "DRIVE_FOUND", f"{drive.name} is in the dock at start-up", drive=drive.name, bay=drive.bay)
         else:
-            event("INFO", "DRIVE_INSERTED", f"{drive.name} inserted", drive=drive.name, bay=drive.bay)
+            away = away_by_id.get(drive.id)
+            event("INFO", "DRIVE_INSERTED", usage.inserted_message(drive, away), drive=drive.name, bay=drive.bay,
+                  away_s=away)
         if is_ambiguous(drive):
             continue
         try:

@@ -71,7 +71,7 @@ from datetime import date, datetime, timedelta, timezone
 
 from app import db
 from app.models import Drive, DriveNight, SourceNight
-from app.services import drive_manager, integrity, pgtools, source
+from app.services import drive_manager, integrity, pgtools, source, usage
 from app.services.drives import get_backend
 from app.services.drives.base import DriveError
 from app.services.events import event
@@ -1033,6 +1033,12 @@ def run_sync(ctx, drive_id) -> str:
     if not drive.present:
         raise JobSkipped(f"drive {drive.name} is not in the dock")
     name = drive.name
+    job = ctx.job
+    trigger = job.trigger if job is not None else None
+    usage.start_streak(drive.id, trigger)
+    if trigger == "retry":
+        ctx.info(f"automatic retry {drive.sync_retry_count or '?'} of an unfinished sync "
+                 f"(last problem: {drive.sync_retry_reason or 'unknown'})")
 
     ctx.info("checking source nights on headset")
     source.scan(app, ctx=ctx)
@@ -1046,6 +1052,7 @@ def run_sync(ctx, drive_id) -> str:
     out = _Outcome()
     status = "failed"
     result_exc: BaseException | None = None
+    retryable = True            # another try can fix it (see usage.after_sync)
     try:
         with drive_manager.mounted(app, drive, cancel_cb=ctx.check_cancel) as mp:
             try:
@@ -1065,7 +1072,8 @@ def run_sync(ctx, drive_id) -> str:
     except JobCancelled as exc:
         status, result_exc = None, exc
     except _NoFit as exc:
-        status, result_exc = "failed", RuntimeError(str(exc))
+        # The plan, not the drive: the same nights would not fit on a retry either.
+        status, result_exc, retryable = "failed", RuntimeError(str(exc)), False
         event("ERROR", "SYNC_NO_SPACE", str(exc), drive=name)
     except Exception as exc:
         status, result_exc = "failed", exc
@@ -1081,6 +1089,14 @@ def run_sync(ctx, drive_id) -> str:
         drive.last_sync_at = datetime.utcnow()
         drive.last_sync_status = status
         db.session.commit()
+    try:
+        reason = (out.failures[0] if out.failures else
+                  (f"{result_exc}" if result_exc is not None and status != "skipped" else status or ""))
+        usage.after_sync(app, int(drive_id), status, retryable=retryable, reason=str(reason)[:1000],
+                         trigger=trigger)
+    except Exception:
+        db.session.rollback()
+        logger.exception("could not plan the sync retry of drive %s", name)
     if status is not None:
         _maybe_submit_scrub(ctx, int(drive_id))
     if result_exc is not None:

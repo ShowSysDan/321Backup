@@ -289,6 +289,24 @@ repaired automatically; see [Troubleshooting](#troubleshooting).
 
 Jobs run **one at a time**. A job queued behind a long copy is waiting, not stuck.
 
+**Where each drive has been.** Every insert and removal is recorded. The event says how
+long the drive was away or in the dock (`DRIVE_INSERTED drive=Blue-1 away_s=281520 Blue-1
+inserted (bay 2) after 3 days 6 hours away`). The **Drives** page shows how long each drive
+has been out, and marks a drive **not seen in a while** once it has been away longer than
+`DRIVE_AWAY_WARN_DAYS` (14; one WARNING `DRIVE_AWAY_LONG` per absence). Each drive's page
+has its **track record**: syncs and file checks, verify restores (test), recovery drills
+(suffix restores, nothing replaced) and real recoveries (replace restores) it was the
+source of, its failed jobs, and an **In and out of the dock** table.
+
+**Unfinished syncs are retried.** A sync that ends `partial` or `failed` (a copy or verify
+failed, a night changed on headset, the drive could not be mounted) is tried again
+automatically after 2, 4, 8, … minutes (at most 60 between tries) until the drive is up
+to date, up to `SYNC_RETRY_MAX` (10) times in a row. Syslog gets WARNING
+`SYNC_RETRY_SCHEDULED` for each retry, INFO `SYNC_RECOVERED` when it catches up and ERROR
+`SYNC_RETRY_GAVE_UP` (plus a banner) when it stops trying. The next daily sync, a
+re-insert or **Sync now** starts a new round. A night that simply does not fit is not
+retried: that needs more room, not another try.
+
 More detail (status meanings, Kuma messages, manual repairs):
 [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
@@ -956,9 +974,9 @@ stored in the app database. Defaults in brackets.
 | Group | Settings |
 |---|---|
 | Source | `SOURCE_ROOT` [.env] (/home/pgbackups) · `REFRESH_LOG` [.env] (/var/log/pg-refresh.log) · `REQUIRE_REFRESH_DONE` (on: copy only nights logged `=== refresh done` with no `ERROR:`) · `PG_BIN_DIR` [.env] (/usr/lib/postgresql/17/bin) |
-| Drives | `DRIVE_BACKEND` [.env] (linux) · `SIM_DRIVE_ROOT` [.env] · `MOUNT_ROOT` [.env] (/mnt/321backup, fixed for linux) · `DRIVE_TRANSPORTS` [.env] (usb only) · `DRIVE_EXCLUDE` [.env] · `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (dock pin, in helper.conf) · `DRIVE_POLL_SECONDS` (10) · `INSERT_SETTLE_SECONDS` (30) · `RESERVE_PERCENT` (10) · `IDENTIFY_SECONDS` (30, 1–300) · `IDENTIFY_ON_MS` (500, 100–5000) · `IDENTIFY_OFF_MS` (3000, 100–5000) · `FULL_READ_VERIFY` [.env] (on; a banner shows while it is off) |
+| Drives | `DRIVE_BACKEND` [.env] (linux) · `SIM_DRIVE_ROOT` [.env] · `MOUNT_ROOT` [.env] (/mnt/321backup, fixed for linux) · `DRIVE_TRANSPORTS` [.env] (usb only) · `DRIVE_EXCLUDE` [.env] · `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (dock pin, in helper.conf) · `DRIVE_POLL_SECONDS` (10) · `INSERT_SETTLE_SECONDS` (30) · `RESERVE_PERCENT` (10) · `DRIVE_AWAY_WARN_DAYS` (14, 0 = off) · `IDENTIFY_SECONDS` (30, 1–300) · `IDENTIFY_ON_MS` (500, 100–5000) · `IDENTIFY_OFF_MS` (3000, 100–5000) · `FULL_READ_VERIFY` [.env] (on; a banner shows while it is off) |
 | Drive health | `SMART_ENABLED` (on) · `SMART_DAILY_TIME` (06:15) · `SMART_TEMP_WARN_C` (60, 30–90) · `SMART_WEAR_WARN_PCT` (80, 1–99; 95 % is always an error) · `SMART_RATED_TBW` (0 = by model; 870 EVO 500GB: 300) |
-| Schedule | `DAILY_SYNC_TIME` (03:30) · `SYNC_ON_INSERT` (on) · `JOB_STUCK_HOURS` (6) · `SCRUB_INTERVAL_DAYS` (30) |
+| Schedule | `DAILY_SYNC_TIME` (03:30) · `SYNC_ON_INSERT` (on) · `SYNC_RETRY_ENABLED` (on) · `SYNC_RETRY_MAX` (10) · `SYNC_RETRY_MINUTES` (2) · `JOB_STUCK_HOURS` (6) · `SCRUB_INTERVAL_DAYS` (30) |
 | Verify Restore | `VERIFY_ENABLED` (on) · `VERIFY_DAY` (sun) · `VERIFY_TIME` (23:00) · `VERIFY_MAX_AGE_HOURS` (24) · `VERIFY_MODE` (sidebyside) · `VERIFY_KEEP_DBS` (off) · `VERIFY_SIZE_TOLERANCE_PCT` (10) · `RESTORE_JOBS` (2) · `LOCAL_PG_HOST` [.env] (empty = Unix socket) · `LOCAL_PG_PORT` [.env] (5432) · `LOCAL_PG_USER` [.env] (set to your user by install.sh; empty = the service user's name) · `HOLD_FLAG_PATH` [.env] (/var/lib/321backup/hold-refresh) |
 | Syslog | `SYSLOG_ENABLED` (on) · `SYSLOG_HOST` [.env] (10.201.2.102) · `SYSLOG_PORT` [.env] (514) · `SYSLOG_PROTOCOL` (udp) · `SYSLOG_FACILITY` (local0) · `SYSLOG_TAG` (321backup) · `SYSLOG_FORMAT` (rfc5424) |
 | Uptime Kuma | `KUMA_PUSH_URL` [.env] (empty = off) · `KUMA_HEARTBEAT_MINUTES` (5) · `KUMA_STALE_HOURS` (30) |

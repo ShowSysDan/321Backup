@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import status_badge, ts, smart_badge %}
+{% from "_macros.html" import status_badge, ts, smart_badge, record_badges, retry_note %}
 {% block title %}Drives — 321Backup{% endblock %}
 
 {% block content %}
@@ -18,6 +18,7 @@
           <tr>
             <th>Name</th><th>Status</th><th>Nights</th><th class="d-none d-md-table-cell">Range</th>
             <th>Used / free</th><th>Last sync</th><th class="d-none d-lg-table-cell">Last verify</th>
+            <th class="d-none d-xl-table-cell">Track record</th>
             <th class="d-none d-lg-table-cell">Notes</th><th class="text-end">Actions</th>
           </tr>
         </thead>
@@ -31,11 +32,14 @@
             <td class="small">
               {% if d.present %}
                 <span class="text-success"><i class="bi bi-hdd-rack me-1"></i>in dock{% if d.bay %} (bay {{ d.bay }}){% endif %}</span>
+                {% if d.usage and d.usage.in_dock_s is not none %}<div class="small text-secondary">for {{ d.usage.in_dock_s | fmt_span }}</div>{% endif %}
                 {% if d.busy %}<div><span class="badge bg-danger">in use</span></div>{% endif %}
                 {% if d.unsafe_removal_at %}<div><span class="badge bg-danger" title="{{ d.unsafe_removal_detail }}">removed too early</span></div>{% endif %}
                 {% if d.fsck_problem %}<div><span class="badge bg-danger">filesystem needs repair</span></div>{% endif %}
               {% else %}
-                <span class="text-secondary"><i class="bi bi-geo-alt me-1"></i>offsite since {{ ts(d.last_seen) }}</span>
+                <span class="{{ 'text-warning' if d.long_away else 'text-secondary' }}"><i class="bi bi-geo-alt me-1"></i>out {{ d.away_s | fmt_span if d.away_s is not none else '' }}</span>
+                <div class="small text-secondary">since {{ ts(d.removed_at or d.last_seen) }}</div>
+                {% if d.long_away %}<div><span class="badge bg-warning text-dark">not seen in a while</span></div>{% endif %}
                 {% if d.unsafe_removal_at %}<div><span class="badge bg-danger" title="{{ d.unsafe_removal_detail }}">removed too early: put it back to repair</span></div>{% endif %}
               {% endif %}
               {% if d.smart and d.smart.verdict %}<div>{{ smart_badge(d.smart) }}</div>{% endif %}
@@ -43,8 +47,9 @@
             <td class="tabular">{{ d.night_count }}</td>
             <td class="small tabular d-none d-md-table-cell">{% if d.oldest_night %}{{ d.oldest_night }} → {{ d.newest_night }}{% else %}—{% endif %}</td>
             <td class="small tabular">{{ d.used_bytes | fmt_bytes }} / {{ d.free_bytes | fmt_bytes }}</td>
-            <td class="small">{{ ts(d.last_sync_at, ago=true) }} {% if d.last_sync_status %}{{ status_badge(d.last_sync_status) }}{% endif %}</td>
+            <td class="small">{{ ts(d.last_sync_at, ago=true) }} {% if d.last_sync_status %}{{ status_badge(d.last_sync_status) }}{% endif %}{{ retry_note(d) }}</td>
             <td class="small d-none d-lg-table-cell">{{ ts(d.last_scrub_at, ago=true) }}</td>
+            <td class="small d-none d-xl-table-cell">{{ record_badges(d.usage) }}</td>
             <td class="small d-none d-lg-table-cell text-break">{{ d.notes }}</td>
             <td class="text-end text-nowrap">
               <button class="btn btn-xs btn-outline-secondary btn-edit" title="Rename / notes"
@@ -67,7 +72,7 @@
             </td>
           </tr>
         {% else %}
-          <tr><td colspan="9" class="text-secondary text-center py-4">
+          <tr><td colspan="10" class="text-secondary text-center py-4">
             No drives yet. Put an SSD in the dock and initialize it from the <a href="{{ url_for('main.index') }}">Dashboard</a>.
           </td></tr>
         {% endfor %}

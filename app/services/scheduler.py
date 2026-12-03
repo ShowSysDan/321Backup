@@ -11,6 +11,8 @@ Jobs (ids are stable; ``reschedule`` replaces them in place):
                                                 health.trim_snapshots()
   smart_daily      cron SMART_DAILY_TIME        queue a SMART reading of every drive in the dock
                                                 (only while SMART_ENABLED)
+  drive_usage      every minute                 usage.tick(app): queue due automatic sync retries,
+                                                warn once about drives away too long
 
 Scheduled functions only *queue* jobs (the single job worker does the disk and
 database work), so they return quickly. Every call runs inside an app context
@@ -43,6 +45,8 @@ _lock = threading.Lock()
 _last_poll: float | None = None      # monotonic time of the last dock poll (watchdog)
 
 JOB_IDS = ("drive_poll", "daily_sync", "weekly_verify", "kuma_heartbeat", "events_trim", "smart_daily")
+# drive_usage (every minute) is not in JOB_IDS: next_runs() feeds the dashboard's schedule list.
+USAGE_TICK_SECONDS = 60
 EVENTS_TRIM_TIME = (4, 10)
 DAILY_MISFIRE_GRACE = 3600
 INTERVAL_MISFIRE_GRACE = 60
@@ -198,6 +202,11 @@ def _events_trim(app) -> None:
         logger.info("drive health: thinned out %d old reading(s)", n)
 
 
+def _drive_usage(app) -> None:
+    from app.services import usage
+    usage.tick(app)
+
+
 def smart_daily(app) -> None:
     """Queue a SMART reading of every registered drive in the dock (health.py)."""
     from app.services import health
@@ -323,6 +332,12 @@ def reschedule(app, key: str | None = None) -> None:
                       misfire_grace_time=DAILY_MISFIRE_GRACE)
     elif sched.get_job("smart_daily") is not None:
         sched.remove_job("smart_daily")
+
+    sched.add_job(_call, IntervalTrigger(seconds=USAGE_TICK_SECONDS, timezone=tz),
+                  args=[app, "drive_usage", _drive_usage, app],
+                  id="drive_usage", name="Sync retries and away check", replace_existing=True,
+                  next_run_time=now + timedelta(seconds=45),
+                  misfire_grace_time=INTERVAL_MISFIRE_GRACE)
 
     th, tm = EVENTS_TRIM_TIME
     sched.add_job(_call, CronTrigger(hour=th, minute=tm, timezone=tz), args=[app, "events_trim", _events_trim, app],
