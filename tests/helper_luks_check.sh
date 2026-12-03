@@ -26,7 +26,7 @@ set -euo pipefail
 # a file as an inactive (offline) device.
 check_321_fs() { echo "imgdisk"; }
 log() { :; }
-die() { echo "DIE: $*" >&2; exit 1; }
+die() { echo "DIE: $* [${FUNCNAME[*]}]" >&2; exit 1; }
 cryptsetup() {
     if [[ "${1:-}" == reencrypt ]]; then shift; command cryptsetup reencrypt --force-offline-reencrypt "$@"
     else command cryptsetup "$@"; fi
@@ -161,6 +161,37 @@ cp "$B" "$T/c.img"
 command cryptsetup reencrypt -q --force-offline-reencrypt --decrypt --header "$T/c.hdr" --key-file "$HEADSET_KEY" "$T/c.img" >/dev/null
 [[ "$(debugfs -R "cat 321backup/payload" "$T/c.img" 2>/dev/null)" == "night data" ]] || fail "data after encrypt/decrypt"
 pass "encrypt in place: same uuid+label, both keys, data intact"
+
+# ── bad stdin never becomes a key: malformed / empty passphrases are refused ─
+before=$(slots "$B")
+must_fail "printf 'bogus' | do_luks_add \"\$B\" headset stdin extra k9" "malformed passphrase added a slot"
+must_fail "printf '' | do_luks_add \"\$B\" headset stdin extra k9" "empty passphrase added a slot"
+must_fail "printf '' | do_luks_test \"\$B\" stdin" "empty passphrase tested"
+[[ "$(slots "$B")" == "$before" ]] || fail "a slot was added from bad stdin: $(slots "$B")"
+[[ -z "$(command cryptsetup open --test-passphrase --key-file /dev/null "$B" 2>/dev/null && echo opened)" ]] || fail "an empty key opens the drive"
+pass "malformed or empty stdin refused, no slot added"
+
+# ── headset's key replaced while a re-key was unfinished: resume with the previous key ─
+hs=$(do_luks_test "$B" headset)
+command cryptsetup reencrypt -q --force-offline-reencrypt --init-only --key-file "$HEADSET_KEY" --key-slot "$hs" "${FAST_KDF[@]}" "$B" >/dev/null
+luks_reencrypting "$B" || fail "re-key initialised but not pending"
+do_keystore_rotate >/dev/null
+do_reencrypt "$B" 0 >/dev/null
+! luks_reencrypting "$B" || fail "re-key not finished"
+[[ "$(do_luks_test "$B" headset)" != none ]] || fail "current headset key not added after resuming with prev"
+[[ "$(do_luks_test "$B" recovery)" != none ]] || fail "recovery missing after resumed re-key"
+do_encrypt "$B" | grep -q "already encrypted" || fail "encrypt on an encrypted drive"
+do_keystore_forget_prev >/dev/null
+[[ "$(do_luks_test "$B" headset)" != none ]] || fail "headset opens after forgetting prev"
+pass "unfinished re-key resumes with the previous headset key and gets the current one"
+
+# ── keys are not replaced while an encryption / re-key holds its disk lock ─
+mkdir -p "$DISK_LOCK_DIR"
+exec 6>"$DISK_LOCK_DIR/sdz.lock"; flock -n 6
+must_fail 'do_keystore_rotate' "rotate while a disk lock is held"
+must_fail 'do_keystore_forget_prev' "forget-prev while a disk lock is held"
+exec 6>&-
+pass "rotate / forget-prev refused while a disk is being encrypted or re-keyed"
 
 # ── crypto-erase ─────────────────────────────────────────────────────────
 must_fail 'do_crypto_erase "$B" wrong-uuid' "erase without the right confirmation"

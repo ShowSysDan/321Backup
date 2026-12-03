@@ -333,7 +333,7 @@ check_321_fs() {
     local dev=$1 disk label fstype m
     valid_dev "$dev" || die "invalid device '$dev'"
     [[ -b "$dev" ]] || die "$dev is not a block device"
-    disk=$(disk_of_dev "$dev")
+    disk=$(disk_of_dev "$dev") || exit 1
     refuse_if_protected "$disk"
     check_dock_disk "$disk"
     while read -r m; do
@@ -370,7 +370,7 @@ luks_uuid() {   # LUKS UUID of $1 (validated)
     valid_uuid "$u" || die "$1 has no valid LUKS UUID ('$u')"
     echo "$u"
 }
-mapper_of() { echo "${MAPPER_PREFIX}$(luks_uuid "$1")"; }
+mapper_of() { local u; u=$(luks_uuid "$1") || exit 1; echo "${MAPPER_PREFIX}$u"; }
 
 # Key directory: root-owned, 0700, not a link. Created by keystore-init.
 check_key_dir() {
@@ -419,9 +419,12 @@ read_any_passphrase() {
 # Secret material for one command goes into a root-only temp file under /run (tmpfs).
 SECRET_TMP=""
 secret_tmp() {
+    # Never an empty secret: luksAddKey would happily add a slot an empty key opens.
+    [[ -n "$1" ]] || die "empty passphrase refused"
     SECRET_TMP=$(mktemp /run/321backup-helper.XXXXXX)
     chmod 600 "$SECRET_TMP"
     printf '%s' "$1" > "$SECRET_TMP"
+    [[ -s "$SECRET_TMP" ]] || die "could not write the passphrase to a temporary file"
 }
 cleanup_secret() { if [[ -n "$SECRET_TMP" ]]; then rm -f -- "${SECRET_TMP:?}"; fi; SECRET_TMP=""; }
 
@@ -441,6 +444,9 @@ luks_test_file() {
         return 0
     fi
     (( rc == 2 )) && return 0          # no key available with this passphrase
+    # During an unfinished encryption / re-key cryptsetup 2.7 says this (exit 1) for a key
+    # that opens no slot.
+    [[ "$out" == *"No usable keyslot is available"* ]] && return 0
     die "cryptsetup could not test a key on $1 (exit $rc): $(tail -n1 <<<"$out")"
 }
 
@@ -467,6 +473,22 @@ luks_close() {   # $1 = mapper name; closes if open
     return 1
 }
 # A mapping of $1 left behind (by a pulled drive or a crash) that nothing has mounted: close it.
+# A 321b- mapping whose drive is gone (pulled while mounted): its slave device no longer exists.
+mapper_dead() {   # $1 = mapper name
+    local dm s
+    dm=$(basename "$(readlink -f "/dev/mapper/$1" 2>/dev/null || true)")
+    [[ "$dm" == dm-* && -d "$SYS_BLOCK/$dm/slaves" ]] || return 1
+    for s in "$SYS_BLOCK/$dm/slaves"/*; do
+        [[ -e "$s" && -e "/dev/$(basename "$s")" ]] && return 1
+    done
+    return 0
+}
+# The mapping $1 is backed by partition $2 (sdc1)?
+mapper_backed_by() {
+    local dm
+    dm=$(basename "$(readlink -f "/dev/mapper/$1" 2>/dev/null || true)")
+    [[ "$dm" == dm-* && -e "$SYS_BLOCK/$dm/slaves/$2" ]]
+}
 luks_close_stale() {
     local name=$1
     [[ -e "/dev/mapper/$name" ]] || return 0
@@ -535,14 +557,42 @@ do_header_backup() {   # $1 dev → prints the backup path
     echo "$out"
 }
 
+# The stored headset key that opens $1: the current one, else the previous one (a drive
+# that was being encrypted or re-keyed when headset's key was replaced). Nothing if neither.
+opening_headset_key() {
+    local f s
+    for f in "$HEADSET_KEY" "$PREV_KEY"; do
+        key_ok "$f" || continue
+        s=$(luks_test_file "$1" "$f") || exit 1
+        if [[ -n "$s" ]]; then echo "$f"; return 0; fi
+    done
+    return 0
+}
+# Headset's CURRENT key must open $1: add it through the previous key when only that one
+# does, and record its token. Call it as a plain command (not inside $(...)).
+ensure_headset_slot() {
+    local dev=$1 hid slot p
+    hid=$(key_id "$HEADSET_KEY"); hid=${hid%% *}
+    slot=$(luks_test_file "$dev" "$HEADSET_KEY")
+    if [[ -z "$slot" ]]; then
+        key_ok "$PREV_KEY" || die "headset's key does not open $dev"
+        p=$(luks_test_file "$dev" "$PREV_KEY")
+        [[ -n "$p" ]] || die "neither headset's key nor the previous one opens $dev"
+        slot=$(luks_add_key "$dev" "$PREV_KEY" "$HEADSET_KEY" yes)
+        log "added headset's current key to $dev (slot $slot) through the previous key"
+    fi
+    valid_slot "$slot" || die "no usable headset key slot on $dev"
+    token_set "$dev" "$slot" headset "${hid:-headset}" ""
+}
+
 # Add the stored recovery passphrase to $1 (authorised by headset's key) unless it opens it already.
 ensure_recovery_slot() {
     local dev=$1 rid slot
     key_ok "$RECOVERY_KEY" || return 0
-    slot=$(luks_test_file "$dev" "$RECOVERY_KEY")
+    slot=$(luks_test_file "$dev" "$RECOVERY_KEY") || exit 1
     rid=$(key_id "$RECOVERY_KEY"); rid=${rid%% *}
     if [[ -z "$slot" ]]; then
-        slot=$(luks_add_key "$dev" "$HEADSET_KEY" "$RECOVERY_KEY" no)
+        slot=$(luks_add_key "$dev" "$HEADSET_KEY" "$RECOVERY_KEY" no) || exit 1
         log "added the recovery passphrase to $dev (slot $slot)"
     fi
     token_set "$dev" "$slot" recovery "${rid:-recovery}" ""
@@ -587,10 +637,21 @@ do_mount() {
     uuid=$(blkid -p -o value -s UUID "$dev" 2>/dev/null || true)
     [[ -n "$uuid" && "$(basename "$dir")" == "$uuid" ]] || die "mount dir $dir does not match the filesystem UUID of $dev ('$uuid')"
 
-    local src=$dev name=""
+    local src=$dev name="" old
     if is_luks "$dev"; then
         name=$(mapper_of "$dev")
         src=/dev/mapper/$name
+        if [[ -e "/dev/mapper/$name" ]] && ! mapper_backed_by "$name" "$(basename "$dev")"; then
+            # Left from before the drive was pulled (it now has another device name):
+            # never reuse it. Detach its dead mount and close it.
+            old=$(findmnt -n -o TARGET --source "$src" 2>/dev/null | head -n1 || true)
+            if [[ -n "$old" && "$old" == "$MOUNT_ROOT"/* ]]; then
+                umount -l "$old" 2>/dev/null || true
+                log "mount: detached the dead mount $old of a pulled drive"
+            fi
+            luks_close "$name" || true
+            [[ ! -e "/dev/mapper/$name" ]] || die "an old mapping of this drive ($name) is still in use and closes when nothing uses it any more; restart 321backup and try again"
+        fi
     fi
     current=$(findmnt -n -o TARGET --source "$src" 2>/dev/null | head -n1 || true)
     if [[ -n "$current" ]]; then
@@ -645,7 +706,11 @@ do_umount() {
         return 0
     fi
     src=$(findmnt -n -o SOURCE --mountpoint "$dir" 2>/dev/null || true)
-    if [[ -n "$src" && -b "$src" ]]; then
+    local dead=0
+    if [[ "$src" =~ ^/dev/mapper/(${MAPPER_PREFIX}[0-9a-f-]{36})$ ]] && mapper_dead "${BASH_REMATCH[1]}"; then
+        dead=1     # the mapping outlives its pulled USB disk
+    fi
+    if [[ -n "$src" && -b "$src" ]] && (( dead == 0 )); then
         sync -f "$dir" 2>/dev/null || sync
         umount "$dir" || die "umount $dir failed (busy?)"
         log "unmounted $dir ($src)"
@@ -887,11 +952,25 @@ do_keystore_status() {
         "$(json_key "$HEADSET_KEY")" "$(json_key "$PREV_KEY")" "$(json_key "$RECOVERY_KEY")" "$problem"
 }
 
+# An encryption or re-key holds its disk lock while it runs: keys are not replaced meanwhile.
+refuse_while_crypt_running() {
+    local f
+    [[ -d "$DISK_LOCK_DIR" ]] || return 0
+    for f in "$DISK_LOCK_DIR"/*.lock; do
+        [[ -f "$f" && ! -L "$f" ]] || continue
+        if ! ( flock -n 7 ) 7<"$f"; then
+            die "an encryption or re-key is running (/dev/$(basename "$f" .lock)); try again when it has finished"
+        fi
+    done
+    return 0
+}
+
 do_keystore_rotate() {
     check_key_dir
     key_ok "$HEADSET_KEY" || die "there is no headset key to replace"
     key_ok "$RECOVERY_KEY" || die "set a recovery passphrase first: drives that are away get the new headset key through it"
     [[ -e "$PREV_KEY" ]] && die "a previous headset key is still kept; forget it first (every drive must have moved to the current key)"
+    refuse_while_crypt_running
     mv -f "$HEADSET_KEY" "$PREV_KEY"
     [[ -f "$KEY_DIR/headset.id" ]] && mv -f "$KEY_DIR/headset.id" "$KEY_DIR/headset-prev.id"
     new_headset_key
@@ -900,6 +979,7 @@ do_keystore_rotate() {
 
 do_keystore_forget_prev() {
     check_key_dir
+    refuse_while_crypt_running
     rm -f -- "${PREV_KEY:?}" "${KEY_DIR:?}/headset-prev.id"
     log "keystore: previous headset key deleted"
     echo "previous headset key deleted"
@@ -909,7 +989,8 @@ do_recovery_set() {
     local id=$1 pass tmp
     valid_tag "$id" || die "invalid recovery id '$id'"
     check_key_dir
-    pass=$(read_passphrase)
+    pass=$(read_passphrase) || exit 1
+    [[ "$pass" =~ $PASS_RE ]] || die "invalid passphrase"
     tmp=$(mktemp "$KEY_DIR/.new.XXXXXX")
     printf '%s' "$pass" > "$tmp"
     chmod 400 "$tmp"
@@ -922,7 +1003,7 @@ do_recovery_set() {
 
 check_luks_dev() {   # checks of check_321_fs + must be LUKS; prints the disk
     local disk
-    disk=$(check_321_fs "$1")
+    disk=$(check_321_fs "$1") || exit 1
     is_luks "$1" || die "$1 is not encrypted"
     echo "$disk"
 }
@@ -937,24 +1018,25 @@ do_luks_dump() {
 }
 
 do_luks_test() {
-    local dev=$1 which=$2 slot=${3:-} f slotout
+    local dev=$1 which=$2 slot=${3:-} f slotout p
     check_luks_dev "$dev" >/dev/null
     [[ -z "$slot" ]] || valid_slot "$slot" || die "invalid key slot '$slot'"
     trap cleanup_secret EXIT
     if [[ "$which" == stdin ]]; then
-        secret_tmp "$(read_any_passphrase)"
+        p=$(read_any_passphrase) || exit 1
+        secret_tmp "$p"
         f=$SECRET_TMP
     else
-        f=$(secret_file "$which")
+        f=$(secret_file "$which") || exit 1
     fi
-    slotout=$(luks_test_file "$dev" "$f" "$slot")
+    slotout=$(luks_test_file "$dev" "$f" "$slot") || exit 1
     cleanup_secret
     log "luks-test: $which on $dev${slot:+ slot $slot}: ${slotout:-none}"
     echo "${slotout:-none}"
 }
 
 do_luks_add() {
-    local dev=$1 auth=$2 new=$3 role=$4 tag=$5 label=${6:-} af nf slot fast=no
+    local dev=$1 auth=$2 new=$3 role=$4 tag=$5 label=${6:-} af nf slot fast=no p
     check_luks_dev "$dev" >/dev/null
     case $auth in headset|prev|recovery) ;; *) die "invalid auth '$auth'" ;; esac
     case $new in headset|recovery|stdin) ;; *) die "invalid new key '$new'" ;; esac
@@ -962,16 +1044,19 @@ do_luks_add() {
     valid_tag "$tag" || die "invalid tag '$tag'"
     [[ -z "$label" ]] || valid_label "$label" || die "invalid label (1-40 of A-Z a-z 0-9 space . _ ( ) -)"
     luks_reencrypting "$dev" && die "$dev is being encrypted or re-keyed; try again when that has finished"
-    af=$(secret_file "$auth")
+    af=$(secret_file "$auth") || exit 1
     trap cleanup_secret EXIT
     if [[ "$new" == stdin ]]; then
-        secret_tmp "$(read_passphrase)"
+        p=$(read_passphrase) || exit 1
+        [[ "$p" =~ $PASS_RE ]] || die "invalid passphrase"
+        secret_tmp "$p"
         nf=$SECRET_TMP
     else
-        nf=$(secret_file "$new")
+        nf=$(secret_file "$new") || exit 1
         [[ "$new" == headset ]] && fast=yes
     fi
-    slot=$(luks_add_key "$dev" "$af" "$nf" "$fast")
+    slot=$(luks_add_key "$dev" "$af" "$nf" "$fast") || exit 1
+    valid_slot "$slot" || die "cryptsetup reported no usable key slot"
     cleanup_secret
     token_set "$dev" "$slot" "$role" "$tag" "$label"
     log "luks-add: $role key ($tag) added to $dev as slot $slot (authorised by the $auth key)"
@@ -1047,7 +1132,7 @@ take_disk_lock() {   # $1 disk name
 }
 
 do_encrypt() {
-    local dev=$1 disk uuid label name bs count size target hid out rc
+    local dev=$1 disk uuid label name bs count size target hid out rc k
     disk=$(check_321_fs "$dev")
     check_key_dir
     key_ok "$HEADSET_KEY" || die "no headset key stored (keystore-init)"
@@ -1058,14 +1143,17 @@ do_encrypt() {
         findmnt -n --source "/dev/mapper/$name" >/dev/null 2>&1 && die "$dev is mounted"
         luks_close_stale "$name"
         if ! luks_reencrypting "$dev"; then
+            ensure_headset_slot "$dev"
             ensure_recovery_slot "$dev"
             do_header_backup "$dev" >/dev/null
             echo "already encrypted"
             return 0
         fi
         take_disk_lock "$disk"
+        k=$(opening_headset_key "$dev")
+        [[ -n "$k" ]] || die "neither headset's key nor the previous one opens $dev to resume its encryption"
         log "encrypt: resuming the encryption of $dev"
-        cryptsetup reencrypt -q --resume-only --key-file "$HEADSET_KEY" "$dev" || die "resuming the encryption of $dev failed"
+        cryptsetup reencrypt -q --resume-only --key-file "$k" "$dev" || die "resuming the encryption of $dev failed"
     else
         findmnt -n --source "$dev" >/dev/null 2>&1 && die "$dev is mounted"
         refuse_if_held "$(basename "$dev")"
@@ -1091,9 +1179,7 @@ do_encrypt() {
             --uuid "$uuid" --label "$label" "${FAST_KDF[@]}" --key-file "$HEADSET_KEY" "$dev" \
             || die "encrypting $dev failed; run it again to resume"
     fi
-    out=$(luks_test_file "$dev" "$HEADSET_KEY")
-    [[ -n "$out" ]] || die "headset's key does not open $dev after encrypting it"
-    token_set "$dev" "$out" headset "${hid:-headset}" ""
+    ensure_headset_slot "$dev"
     ensure_recovery_slot "$dev"
     do_header_backup "$dev" >/dev/null
     log "encrypt: $dev is encrypted"
@@ -1101,7 +1187,7 @@ do_encrypt() {
 }
 
 do_reencrypt() {
-    local dev=$1 slot=$2 disk name hid out
+    local dev=$1 slot=$2 disk name hid out k
     disk=$(check_luks_dev "$dev")
     valid_slot "$slot" || die "invalid key slot '$slot'"
     check_key_dir
@@ -1113,8 +1199,10 @@ do_reencrypt() {
     luks_close_stale "$name"
     if luks_reencrypting "$dev"; then
         take_disk_lock "$disk"
+        k=$(opening_headset_key "$dev")
+        [[ -n "$k" ]] || die "neither headset's key nor the previous one opens $dev to resume its re-key"
         log "reencrypt: resuming the new master key of $dev"
-        cryptsetup reencrypt -q --resume-only --key-file "$HEADSET_KEY" "$dev" || die "resuming the re-key of $dev failed"
+        cryptsetup reencrypt -q --resume-only --key-file "$k" "$dev" || die "resuming the re-key of $dev failed"
     else
         [[ "$(luks_test_file "$dev" "$HEADSET_KEY" "$slot")" == "$slot" ]] || die "headset's key does not open slot $slot of $dev"
         take_disk_lock "$disk"
@@ -1122,9 +1210,7 @@ do_reencrypt() {
         cryptsetup reencrypt -q --key-file "$HEADSET_KEY" --key-slot "$slot" "${FAST_KDF[@]}" "$dev" \
             || die "re-keying $dev failed; run it again to resume"
     fi
-    out=$(luks_test_file "$dev" "$HEADSET_KEY")
-    [[ -n "$out" ]] || die "headset's key does not open $dev after the re-key"
-    token_set "$dev" "$out" headset "${hid:-headset}" ""
+    ensure_headset_slot "$dev"
     ensure_recovery_slot "$dev"
     do_header_backup "$dev" >/dev/null
     log "reencrypt: $dev has a new master key"

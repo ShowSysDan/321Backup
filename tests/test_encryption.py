@@ -371,3 +371,98 @@ def test_linux_passphrases_go_on_stdin_never_argv(monkeypatch):
         assert pw not in " ".join(argv) and inp == pw
     with pytest.raises(DriveError):
         be.luks_add(dev, "headset", "stdin", "extra", "bad tag!", passphrase=pw)
+
+
+# ── review fixes ─────────────────────────────────────────────────────────
+
+def test_keys_not_replaced_while_an_encryption_is_unfinished(app, client, initialized_drive):
+    setup_keys(app, client)
+    apply_settings(app, {"ENCRYPT_NEW_DRIVES": "false"})
+    app.config["ENCRYPT_NEW_DRIVES"] = False
+    d = initialized_drive("Blue-1")
+    drive_manager.poll(app)
+    open(os.path.join(sim_dir(app), "crypt_interrupt"), "w").close()
+    client.post(f"/api/drives/{d.id}/encrypt", json={})
+    run_queued(app)
+    assert db.session.get(Drive, d.id).crypt_pending == "encrypt"
+    r = client.post("/api/keys/headset/rotate", json={})
+    assert r.status_code == 409 and "Blue-1" in r.get_json()["error"]
+    # Finished: rotation works, and the drive gets the new key on its next check.
+    client.post(f"/api/drives/{d.id}/encrypt", json={})
+    run_queued(app)
+    assert db.session.get(Drive, d.id).crypt_pending is None
+    assert client.post("/api/keys/headset/rotate", json={}).status_code == 200
+    run_queued(app)
+    st = drive_keys.keystore(app, fresh=True)
+    assert drive_keys.summarize(db.session.get(Drive, d.id), st)["state"] == "ok"
+
+
+def test_unfinished_rekey_resumes_after_headset_key_was_replaced(app, client, initialized_drive):
+    """Rotation is refused while a re-key is unfinished; if one is left unfinished on a
+    drive that is away anyway, resuming uses the previous key and adds the current one."""
+    pw = setup_keys(app, client)
+    d = initialized_drive("Blue-1")
+    drive_manager.poll(app)
+    open(os.path.join(sim_dir(app), "crypt_interrupt"), "w").close()
+    client.post(f"/api/drives/{d.id}/rekey", json={"confirm": "Blue-1"})
+    (job,) = run_queued(app)
+    assert job.status == "failed" and db.session.get(Drive, d.id).crypt_pending == "rekey"
+    # Simulate an older install that replaced the key anyway (no app check).
+    get_backend(app).keystore_rotate()
+    drive_keys.forget_cache()
+    pull(app)
+    reinsert(app)
+    done = run_queued(app)
+    assert ("rekey", "warning") in [(j.kind, j.status) for j in done] or \
+        ("rekey", "ok") in [(j.kind, j.status) for j in done], [job_log(j) for j in done]
+    d = db.session.get(Drive, d.id)
+    st = drive_keys.keystore(app, fresh=True)
+    assert d.crypt_pending is None and drive_keys.summarize(d, st)["state"] == "ok"
+    assert get_backend(app).luks_test(dev_of(app, d), "headset") is not None
+    assert get_backend(app).luks_test(dev_of(app, d), "stdin", passphrase=pw) is not None
+
+
+def test_failure_before_a_rekey_starts_does_not_block_the_drive(app, client, initialized_drive, monkeypatch):
+    setup_keys(app, client)
+    d = initialized_drive("Blue-1")
+    drive_manager.poll(app)
+    backend = get_backend(app)
+
+    def busy(*a, **k):
+        raise DriveError("another 321backup-helper is running")
+    monkeypatch.setattr(backend, "reencrypt", busy)
+    client.post(f"/api/drives/{d.id}/rekey", json={"confirm": "Blue-1"})
+    (job,) = run_queued(app)
+    assert job.status == "failed"
+    d = db.session.get(Drive, d.id)
+    assert d.crypt_pending is None and "another 321backup-helper" in d.crypt_error
+    with drive_manager.mounted(app, d):
+        pass
+
+
+def test_add_confirm_keeps_the_passphrase_when_the_drive_is_not_docked(app, client, initialized_drive):
+    setup_keys(app, client)
+    d = initialized_drive("Blue-1")
+    drive_manager.poll(app)
+    r = client.post(f"/api/drives/{d.id}/keys/add", json={"label": "spare"}).get_json()
+    pull(app)
+    assert client.post(f"/api/drives/{d.id}/keys/add/confirm",
+                       json={"token": r["token"], "last_group": r["passphrase"][-4:]}).status_code == 409
+    reinsert(app)
+    run_queued(app)
+    c = client.post(f"/api/drives/{d.id}/keys/add/confirm", json={"token": r["token"], "last_group": r["passphrase"][-4:]})
+    assert c.status_code == 200, c.get_json()
+
+
+def test_normalize_keeps_foreign_passphrases():
+    assert drive_keys.normalize("  my Own Secret ") == "my Own Secret"
+    p = drive_keys.new_passphrase()
+    assert drive_keys.normalize(p.lower()) == p
+
+
+def test_without_recovery_a_recovery_slot_is_not_called_stale(app, client, initialized_drive):
+    setup_keys(app, client)
+    d = initialized_drive("Blue-1")
+    st = drive_keys.keystore(app, fresh=True)
+    st["recovery"] = None
+    assert drive_keys.summarize(db.session.get(Drive, d.id), st)["state"] == "ok"

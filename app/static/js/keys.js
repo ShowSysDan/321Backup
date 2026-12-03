@@ -118,7 +118,8 @@
       let body = {};
       if (left) {
         const typed = window.prompt(`${left} may still need the previous key (they have not been back since it `
-          + 'was replaced). They can still be opened with the recovery passphrase.\n\nType FORGET to delete it anyway:');
+          + 'was replaced). Afterwards only the recovery passphrase (or a personal key) opens them, and their '
+          + 'headset key is renewed through it when they come back.\n\nType FORGET to delete it anyway:');
         if (typed !== 'FORGET') return;
         body = { confirm: 'FORGET' };
       } else if (!window.confirm('Delete the previous headset key? Every drive has the new one.')) {

@@ -368,6 +368,19 @@ class SimBackend(DriveBackend):
         info = self._key_info("recovery") or {}
         self._token_set(data, slot, "recovery", info.get("id") or "recovery")
 
+    def _ensure_headset(self, data: dict, what: str) -> None:
+        """Like the helper's ensure_headset_slot: headset's current key must open the
+        drive; add it through the previous key when only that one does."""
+        hs = self._slot_for(data, self._key("headset"))
+        if hs is None:
+            if self._slot_for(data, self._key("prev")) is None:
+                raise DriveError(f"neither headset's key nor the previous one opens {what}")
+            hs = self._add_slot(data, self._key("headset"))
+        self._token_set(data, hs, "headset", (self._key_info("headset") or {}).get("id") or "headset")
+
+    def _opens_with_headset(self, data: dict) -> bool:
+        return any(self._slot_for(data, self._key(w)) is not None for w in ("headset", "prev"))
+
     def _unlock(self, d: str) -> None:
         """mount/probe/fsck of an encrypted drive: some stored key must open it."""
         if (_read(os.path.join(d, "fstype")) or "").lower() != LUKS_TYPE.lower():
@@ -468,7 +481,14 @@ class SimBackend(DriveBackend):
                   slot: int | None = None) -> int | None:
         d = self._dir(dev)
         data = self._luks(d)
-        value = passphrase if secret == "stdin" else self._key(secret)
+        if secret == "stdin":
+            if not passphrase:
+                raise DriveError("empty passphrase refused")
+            value = passphrase
+        else:
+            value = self._key(secret)
+            if not value:
+                raise DriveError(f"no {secret} key stored on headset")
         return self._slot_for(data, value, slot)
 
     def luks_add(self, dev: DeviceInfo, auth: str, new: str, role: str, tag: str, label: str = "",
@@ -541,10 +561,13 @@ class SimBackend(DriveBackend):
         if fstype == LUKS_TYPE.lower():
             data = self._luks(d)
             if not data.get("reencrypt"):
+                self._ensure_headset(data, dev.dev_path)
                 self._ensure_recovery(data)
                 self._save_luks(d, data)
                 self._header_backup(d)
                 return "already encrypted"
+            if not self._opens_with_headset(data):
+                raise DriveError(f"neither headset's key nor the previous one opens {dev.dev_path} to resume its encryption")
             if self._interrupted(d):
                 raise DriveError("encrypting stopped half way (simulated); run it again to resume")
         else:
@@ -559,10 +582,8 @@ class SimBackend(DriveBackend):
                 raise DriveError("encrypting stopped half way (simulated); run it again to resume")
         data = self._luks(d)
         data["reencrypt"] = None
-        slot = self._slot_for(data, self._key("headset"))
-        if slot is None:
-            raise DriveError(f"headset's key does not open {dev.dev_path} after encrypting it")
-        self._token_set(data, slot, "headset", (self._key_info("headset") or {}).get("id") or "headset")
+        self._save_luks(d, data)              # the encryption itself has finished
+        self._ensure_headset(data, dev.dev_path)
         self._ensure_recovery(data)
         self._save_luks(d, data)
         self._header_backup(d)
@@ -583,14 +604,14 @@ class SimBackend(DriveBackend):
             data["reencrypt"] = {"op": "reencrypt"}
             data["master"] = secrets.token_hex(8)
             self._save_luks(d, data)
+        elif not self._opens_with_headset(data):
+            raise DriveError(f"neither headset's key nor the previous one opens {dev.dev_path} to resume its re-key")
         if self._interrupted(d):
             raise DriveError("re-keying stopped half way (simulated); run it again to resume")
         data = self._luks(d)
         data["reencrypt"] = None
-        hs = self._slot_for(data, self._key("headset"))
-        if hs is None:
-            raise DriveError(f"headset's key does not open {dev.dev_path} after the re-key")
-        self._token_set(data, hs, "headset", (self._key_info("headset") or {}).get("id") or "headset")
+        self._save_luks(d, data)              # the re-key itself has finished
+        self._ensure_headset(data, dev.dev_path)
         self._ensure_recovery(data)
         self._save_luks(d, data)
         self._header_backup(d)

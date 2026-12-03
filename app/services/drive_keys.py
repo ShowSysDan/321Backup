@@ -59,11 +59,14 @@ def new_passphrase() -> str:
 
 
 def normalize(passphrase: str) -> str:
-    """What a person typed → canonical form: upper case, spaces dropped, dashes added."""
+    """What a person typed → canonical form when it is a 321Backup passphrase (upper case,
+    spaces dropped, dashes added). Anything else (a key set outside 321Backup) is kept as
+    typed, apart from surrounding whitespace."""
     raw = "".join(ch for ch in (passphrase or "").upper() if ch.isalnum())
-    if len(raw) != GROUPS * GROUP_LEN:
-        return (passphrase or "").strip().upper()
-    return "-".join(raw[i:i + GROUP_LEN] for i in range(0, len(raw), GROUP_LEN))
+    if len(raw) == GROUPS * GROUP_LEN and all(c in ALPHABET for c in raw) \
+            and all(ch.isalnum() or ch in " -" for ch in (passphrase or "").strip()):
+        return "-".join(raw[i:i + GROUP_LEN] for i in range(0, len(raw), GROUP_LEN))
+    return (passphrase or "").strip()
 
 
 def valid_passphrase(passphrase: str) -> bool:
@@ -104,6 +107,14 @@ def stage(kind: str, passphrase: str, **extra) -> str:
             del _pending[t]
         _pending[token] = {"pass": passphrase, "kind": kind, "expires": time.monotonic() + PENDING_SECONDS, **extra}
     return token
+
+
+def peek(token: str, kind: str) -> dict | None:
+    """The staged item for ``token`` without consuming it (no secret checks)."""
+    with _lock:
+        _gc()
+        item = _pending.get(token or "")
+        return dict(item) if item is not None and item["kind"] == kind else None
 
 
 def take(token: str, kind: str, last_group: str) -> dict:
@@ -211,8 +222,8 @@ def summarize(drive, st: dict | None = None) -> dict:
     hid, rid = _id(st, "headset"), _id(st, "recovery")
     has_h = any(s["role"] == "headset" and s["tag"] == hid for s in slots) if hid else True
     has_r = any(s["role"] == "recovery" and s["tag"] == rid for s in slots) if rid else True
-    stale = [s for s in slots if s["role"] in ("headset", "recovery")
-             and s["tag"] not in (hid, rid)]
+    stale = [s for s in slots if (s["role"] == "headset" and s["tag"] != hid)
+             or (s["role"] == "recovery" and rid and s["tag"] != rid)]
     if has_h and has_r and not stale:
         n = sum(1 for s in slots if s["role"] == "extra")
         return {"state": "ok", "text": "keys up to date" + (f", {n} personal key{'s' if n != 1 else ''}" if n else ""),
@@ -223,7 +234,8 @@ def summarize(drive, st: dict | None = None) -> dict:
             "slots": slots, "error": None}
 
 
-def record_state(app, drive, dev, dump: dict | None = None, st: dict | None = None) -> dict:
+def record_state(app, drive, dev, dump: dict | None = None, st: dict | None = None,
+                 backed_up: bool = True) -> dict:
     """Read the drive's key slots and store what they are (no secrets)."""
     backend = get_backend(app)
     dump = dump or backend.luks_dump(dev)
@@ -233,7 +245,8 @@ def record_state(app, drive, dev, dump: dict | None = None, st: dict | None = No
     drive.key_checked_at = datetime.utcnow()
     # Every helper verb that changes slots (init, luks-add/kill, encrypt, reencrypt) also
     # refreshes the header backup, and sync_keys makes one explicitly.
-    drive.header_backup_at = drive.key_checked_at
+    if backed_up:
+        drive.header_backup_at = drive.key_checked_at
     drive.encrypted = True
     db.session.commit()
     return desc
@@ -308,12 +321,13 @@ def sync_keys(app, drive, dev, log=None) -> dict:
             what = "an old headset key" if old_h else "an old recovery passphrase"
             removed.append(f"{what} (slot {s['slot']})")
             log(f"removed {what} from {drive.name} (slot {s['slot']})")
+    backed_up = True
     try:
         backend.header_backup(dev)
-        drive.header_backup_at = datetime.utcnow()
     except DriveError as exc:
+        backed_up = False
         log(f"header backup of {drive.name} failed: {exc}")
-    desc = record_state(app, drive, dev, st=st)
+    desc = record_state(app, drive, dev, st=st, backed_up=backed_up)
     drive.crypt_error = None
     db.session.commit()
     if added or removed:
@@ -347,6 +361,22 @@ def _fail(drive, exc) -> None:
     msg = str(exc)[:1000]
     _set(drive.id, crypt_error=msg)
     event("ERROR", "DRIVE_KEYS_PROBLEM", f"{drive.name}: {msg}", drive=drive.name)
+
+
+def _clear_if_not_started(app, drive) -> None:
+    """After a failed encrypt / re-key: when the drive shows no unfinished operation
+    (it failed before anything was written: helper busy, e2fsck, wrong slot), clear
+    crypt_pending so the drive is used normally again. The error stays in crypt_error."""
+    from app.services import drive_manager
+    try:
+        dev = drive_manager.device_of(app, drive)
+        if dev is None:
+            return                              # pulled: it resumes on insert
+        started = dev.encrypted and get_backend(app).luks_dump(dev).get("reencrypt")
+    except DriveError:
+        return
+    if not started:
+        _set(drive.id, crypt_pending=None)
 
 
 def run_key_sync(ctx, drive_id) -> str:
@@ -386,6 +416,7 @@ def run_encrypt(ctx, drive_id) -> str:
             out = backend.encrypt(dev)
         except DriveError as exc:
             _fail(drive, exc)
+            _clear_if_not_started(ctx.app, drive)
             raise
         db.session.expire_all()
         drive = db.session.get(Drive, drive.id)
@@ -436,6 +467,7 @@ def run_rekey(ctx, drive_id) -> str:
             out = backend.reencrypt(dev, slot)
         except DriveError as exc:
             _fail(drive, exc)
+            _clear_if_not_started(ctx.app, drive)
             raise
         db.session.expire_all()
         drive = db.session.get(Drive, drive.id)
@@ -513,11 +545,24 @@ def outstanding_prev(app) -> list[Drive]:
     st = keystore(app)
     hid = _id(st, "headset")
     out = []
-    for d in Drive.query.filter(Drive.encrypted.is_(True), Drive.fs_uuid.isnot(None)).all():
+    for d in Drive.query.filter(Drive.fs_uuid.isnot(None)).all():
+        if d.crypt_pending:
+            out.append(d)          # mid encryption / re-key: may open with the previous key only
+            continue
+        if not d.encrypted:
+            continue
         slots = (_state(d) or {}).get("slots") or []
         if not any(s.get("role") == "headset" and s.get("tag") == hid for s in slots):
             out.append(d)
     return out
+
+
+def crypt_in_progress() -> list[Drive]:
+    """Drives whose encryption / re-key is running, queued or unfinished."""
+    from app.models import Job
+    ids = {j.drive_id for j in Job.query.filter(Job.kind.in_(("encrypt", "rekey")),
+                                                Job.status.in_(("queued", "running"))).all()}
+    return [d for d in Drive.query.all() if d.crypt_pending or d.id in ids]
 
 
 def overview(app) -> dict:

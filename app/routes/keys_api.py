@@ -154,6 +154,10 @@ def recovery_cancel():
 @keys_api_bp.route("/keys/headset/rotate", methods=["POST"])
 def headset_rotate():
     app = _app()
+    busy = drive_keys.crypt_in_progress()
+    if busy:
+        return err("finish the encryption / new master key of " + ", ".join(d.name for d in busy)
+                   + " first: it may only open with the current headset key until then", 409)
     try:
         msg = get_backend(app).keystore_rotate()
     except DriveError as exc:
@@ -171,10 +175,14 @@ def headset_rotate():
 def headset_forget_prev():
     app = _app()
     left = drive_keys.outstanding_prev(app)
+    busy = drive_keys.crypt_in_progress()
+    if busy:
+        return err("the encryption / new master key of " + ", ".join(d.name for d in busy) + " has not "
+                   "finished; it may need the previous key to resume. Finish it first", 409)
     if left and (_body().get("confirm") or "") != "FORGET":
         names = ", ".join(d.name for d in left)
         return err(f"{names} may still need the previous key. Bring them to the dock first, or confirm with "
-                   "FORGET (they can still be opened with the recovery passphrase)", 409)
+                   "FORGET (afterwards only the recovery passphrase or a personal key opens them)", 409)
     try:
         msg = get_backend(app).keystore_forget_prev()
     except DriveError as exc:
@@ -265,22 +273,26 @@ def drive_key_add_confirm(drive_id: int):
     if e:
         return e
     b = _body()
+    staged = drive_keys.peek(b.get("token"), "extra")
+    if staged is not None and staged.get("drive_id") != drive.id:
+        return err("this key was generated for another drive", 400)
+    dev, e = _docked(drive)          # before the staged passphrase is used up
+    if e:
+        return e
     try:
         item = drive_keys.take(b.get("token"), "extra", b.get("last_group"))
     except ValueError as exc:
         return err(str(exc), 400)
-    if item.get("drive_id") != drive.id:
-        return err("this key was generated for another drive", 400)
-    dev, e = _docked(drive)
-    if e:
-        return e
     tag = drive_keys._new_tag()
     try:
         slot = get_backend(_app()).luks_add(dev, "headset", "stdin", "extra", tag, item["label"],
                                             passphrase=item["pass"])
-        drive_keys.record_state(_app(), drive, dev)
     except DriveError as exc:
         return err(str(exc), 500)
+    try:
+        drive_keys.record_state(_app(), drive, dev)
+    except DriveError as exc:
+        logger.warning("key slots of %s could not be re-read after adding a key: %s", drive.name, exc)
     event("INFO", "DRIVE_KEY_ADDED", f"personal key '{item['label']}' added to {drive.name} (slot {slot})",
           drive=drive.name, slot=slot)
     return jsonify({"ok": True, "slot": slot, "label": item["label"]})
@@ -298,8 +310,14 @@ def drive_key_remove(drive_id: int):
     dev, e = _docked(drive)
     if e:
         return e
-    s = next((x for x in drive_keys.summarize(drive)["slots"] if x["slot"] == slot), None)
-    if s is not None and s["role"] in ("headset", "recovery") and s["status"] == "current":
+    try:
+        fresh = drive_keys.describe(get_backend(_app()).luks_dump(dev), drive_keys.keystore(_app(), fresh=True))
+    except DriveError as exc:
+        return err(str(exc), 500)
+    s = next((x for x in fresh["slots"] if x["slot"] == slot), None)
+    if s is None:
+        return err(f"{drive.name} has no key slot {slot}", 400)
+    if s["role"] in ("headset", "recovery") and s["status"] == "current":
         return err("headset's current key and the current recovery passphrase are managed by 321Backup and "
                    "cannot be removed here", 400)
     try:
