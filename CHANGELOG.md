@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.1 — 2026-12-03
+
+Upgrade: `git pull`, then `sudo ./install.sh` (new helper).
+
+### Fixed
+- A drive pulled or moved to another USB port while it was mounted (for example while
+  321backup restarted) could no longer be used: every copy failed with "helper mount
+  failed: /mnt/321backup/<uuid> is already a mount point". The kernel keeps the old
+  mount of the vanished disk, and only encrypted drives had it cleared. The helper now
+  detaches such a dead mount before mounting (it checks that the disk behind it is gone;
+  a mount of a disk that is still connected is never touched).
+
 ## 0.5.0 — 2026-12-03
 
 Upgrade: `git pull`, then `sudo ./install.sh` (new helper). An encryption or new master

@@ -500,6 +500,24 @@ mapper_backed_by() {
     dm=$(basename "$(readlink -f "/dev/mapper/$1" 2>/dev/null || true)")
     [[ "$dm" == dm-* && -e "$SYS_BLOCK/$dm/slaves/$2" ]]
 }
+# What is mounted at $1 is a disk that is gone (pulled, or docked again under another
+# name): the kernel keeps such a mount (and the old disk's number) until it is detached,
+# but the device node no longer exists or now has another number. An encrypted drive's
+# mapping outlives its disk: mapper_dead.
+mount_source_dead() {
+    local src majmin maj min
+    src=$(findmnt -n -o SOURCE --mountpoint "$1" 2>/dev/null | head -n1 || true)
+    majmin=$(findmnt -n -o MAJ:MIN --mountpoint "$1" 2>/dev/null | head -n1 | tr -d ' ' || true)
+    if [[ "$src" =~ ^/dev/mapper/(${MAPPER_PREFIX}[0-9a-f-]{36})$ ]]; then
+        mapper_dead "${BASH_REMATCH[1]}"
+        return
+    fi
+    [[ "$src" == /dev/* && "$majmin" =~ ^[0-9]+:[0-9]+$ ]] || return 1   # not a disk: leave it alone
+    [[ -b "$src" ]] || return 0
+    maj=$(( 16#$(stat -L -c %t "$src") )); min=$(( 16#$(stat -L -c %T "$src") ))
+    [[ "$maj:$min" != "$majmin" ]]
+}
+
 luks_close_stale() {
     local name=$1
     [[ -e "/dev/mapper/$name" ]] || return 0
@@ -684,7 +702,14 @@ do_mount() {
     if [[ -L "$dir" ]]; then die "$dir is a symbolic link"; fi
     if [[ -e "$dir" ]]; then
         [[ -d "$dir" ]] || die "$dir exists and is not a directory"
-        mountpoint -q "$dir" 2>/dev/null && die "$dir is already a mount point"
+        if mountpoint -q "$dir" 2>/dev/null; then
+            # Left by a drive pulled (or moved to another port) while mounted, e.g. during a
+            # restart of 321backup: detach it. A disk that is still there is never touched.
+            mount_source_dead "$dir" || die "$dir is already a mount point ($(findmnt -n -o SOURCE --mountpoint "$dir" 2>/dev/null | head -n1 || true), still connected)"
+            umount -l "$dir" || die "could not detach the dead mount at $dir"
+            log "mount: detached the dead mount at $dir (a pulled or re-docked drive)"
+            mountpoint -q "$dir" 2>/dev/null && die "$dir is still a mount point after detaching a dead mount"
+        fi
     else
         mkdir -m 0755 "$dir"
     fi
