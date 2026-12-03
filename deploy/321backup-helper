@@ -1284,6 +1284,33 @@ progress_done() {
 # runs without progress rather than failing on an unknown option.
 PROGRESS_ARGS=()
 
+# cryptsetup's own error goes into the helper's message (the app shows only the last line).
+CRYPT_ERRF=/dev/null
+crypt_err_start() {
+    local f
+    f=$(mktemp /run/321backup-helper.XXXXXX 2>/dev/null) || return 0
+    CRYPT_ERRF=$f
+    trap 'rm -f -- "$CRYPT_ERRF"' EXIT
+}
+crypt_err_last() {   # last non-empty line cryptsetup printed on stderr, without terminal codes
+    [[ -f "$CRYPT_ERRF" ]] || return 0
+    tr -d '\r' < "$CRYPT_ERRF" | sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' | grep -v '^[[:space:]]*$' | tail -n1 | cut -c1-200 || true
+}
+crypt_err_suffix() { local e; e=$(crypt_err_last); [[ -z "$e" ]] || printf ' (cryptsetup: %s)' "$e"; }
+
+# An encryption or re-key interrupted by a pulled drive, a power cut or a killed process
+# (not stopped at a checkpoint) is marked "requires recovery": cryptsetup refuses to resume
+# it until "cryptsetup repair" has replayed its last zone, which needs a key that opens it.
+# Harmless on one that was stopped cleanly. $1 = device, $2 = key file.
+crypt_recover() {
+    local out
+    if out=$(cryptsetup repair -q --key-file "$2" "$1" 2>&1); then
+        log "recovery check of the interrupted operation on $1 done (cryptsetup repair)"
+    else
+        die "the interrupted encryption or re-key of $1 could not be recovered (cryptsetup repair: $(tail -n1 <<<"$out")); nothing more was changed"
+    fi
+}
+
 # encrypt / reencrypt: checks under the global lock, then the per-disk lock instead.
 take_disk_lock() {   # $1 disk name
     local f
@@ -1321,11 +1348,13 @@ do_encrypt() {
         [[ -n "$k" ]] || die "neither headset's key nor the previous one opens $dev to resume its encryption"
         crypt_check_stop "the encryption of $dev"
         log "encrypt: resuming the encryption of $dev"
+        crypt_recover "$dev" "$k"
         progress_start "$dev"
+        crypt_err_start
         run_cancellable cryptsetup reencrypt -q --resume-only "${PROGRESS_ARGS[@]}" --key-file "$k" "$dev" \
-                >>"$PROGRESS_OUT" || {
+                >>"$PROGRESS_OUT" 2>>"$CRYPT_ERRF" || {
             crypt_check_stop "the encryption of $dev stopped"
-            die "resuming the encryption of $dev failed"
+            die "resuming the encryption of $dev failed$(crypt_err_suffix)"
         }
     else
         findmnt -n --source "$dev" >/dev/null 2>&1 && die "$dev is mounted"
@@ -1336,6 +1365,7 @@ do_encrypt() {
         [[ "$label" == "$LABEL_PREFIX"* && ${#label} -le 16 ]] || die "unexpected label '$label'"
         take_disk_lock "$disk"
         progress_start "$dev"
+        crypt_err_start
         progress_phase check
         log "encrypt: checking $dev before shrinking it"
         set +e; out=$(outside_service e2fsck -f -p "$dev" 2>&1); rc=$?; set -e
@@ -1354,9 +1384,9 @@ do_encrypt() {
         log "encrypt: encrypting $dev in place (uuid $uuid, label $label)"
         run_cancellable cryptsetup reencrypt -q --encrypt --type luks2 --reduce-device-size "${REDUCE_MIB}M" \
             --uuid "$uuid" --label "$label" "${FAST_KDF[@]}" "${PROGRESS_ARGS[@]}" --key-file "$HEADSET_KEY" \
-            "$dev" >>"$PROGRESS_OUT" || {
+            "$dev" >>"$PROGRESS_OUT" 2>>"$CRYPT_ERRF" || {
             crypt_check_stop "the encryption of $dev stopped"
-            die "encrypting $dev failed; run it again to resume"
+            die "encrypting $dev failed$(crypt_err_suffix); run it again to resume"
         }
     fi
     progress_phase keys
@@ -1387,11 +1417,13 @@ do_reencrypt() {
         [[ -n "$k" ]] || die "neither headset's key nor the previous one opens $dev to resume its re-key"
         crypt_check_stop "the new master key of $dev"
         log "reencrypt: resuming the new master key of $dev"
+        crypt_recover "$dev" "$k"
         progress_start "$dev"
+        crypt_err_start
         run_cancellable cryptsetup reencrypt -q --resume-only "${PROGRESS_ARGS[@]}" --key-file "$k" "$dev" \
-                >>"$PROGRESS_OUT" || {
+                >>"$PROGRESS_OUT" 2>>"$CRYPT_ERRF" || {
             crypt_check_stop "the new master key of $dev stopped"
-            die "resuming the re-key of $dev failed"
+            die "resuming the re-key of $dev failed$(crypt_err_suffix)"
         }
     else
         [[ "$(luks_test_file "$dev" "$HEADSET_KEY" "$slot")" == "$slot" ]] || die "headset's key does not open slot $slot of $dev"
@@ -1402,10 +1434,11 @@ do_reencrypt() {
         # The app keeps such a drive out of "take a drive" (crypt_pending).
         log "reencrypt: new master key for $dev (keeping headset's slot $slot; every other key slot is removed)"
         progress_start "$dev"
+        crypt_err_start
         run_cancellable cryptsetup reencrypt -q --key-file "$HEADSET_KEY" --key-slot "$slot" "${FAST_KDF[@]}" \
-                "${PROGRESS_ARGS[@]}" "$dev" >>"$PROGRESS_OUT" || {
+                "${PROGRESS_ARGS[@]}" "$dev" >>"$PROGRESS_OUT" 2>>"$CRYPT_ERRF" || {
             crypt_check_stop "the new master key of $dev stopped"
-            die "re-keying $dev failed; run it again to resume"
+            die "re-keying $dev failed$(crypt_err_suffix); run it again to resume"
         }
     fi
     progress_phase keys

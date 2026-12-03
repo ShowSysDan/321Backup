@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.2 — 2026-12-03
+
+Upgrade: `git pull`, then `sudo ./install.sh` (new helper).
+
+### Fixed
+- An encryption or new master key interrupted by a pulled drive, a power cut or a killed
+  process (rather than a cancel) could never be resumed: every Resume failed with
+  "resuming the encryption of /dev/sdX failed", and the drive stayed unusable. cryptsetup
+  marks such a run "requires recovery" and refuses to continue until `cryptsetup repair`
+  has replayed its last zone. The helper now runs that recovery (with headset's key)
+  before every resume; it does nothing to a run that was stopped cleanly.
+- When cryptsetup fails, its own error is now part of the job's message instead of only
+  "failed".
+
 ## 0.5.1 — 2026-12-03
 
 Upgrade: `git pull`, then `sudo ./install.sh` (new helper).

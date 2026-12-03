@@ -232,6 +232,55 @@ else
 fi
 rm -f -- "$D"
 
+# ── crash (drive pulled, power cut): cryptsetup killed mid re-key → repair + resume ─
+truncate -s 4G "$T/c.img"; C=$T/c.img
+command cryptsetup luksFormat -q --type luks2 "${FAST_KDF[@]}" --key-file "$HEADSET_KEY" "$C"
+hs=$(luks_test_file "$C" "$HEADSET_KEY"); token_set "$C" "$hs" headset hid ""
+ensure_recovery_slot "$C"
+( do_reencrypt "$C" "$hs" >/dev/null 2>"$T/crash.err" ) & rp=$!
+cp=""
+for _ in $(seq 1 200); do cp=$(pgrep -f "cryptsetup reencrypt.*$C" | head -n1 || true); [[ -n "$cp" ]] && luks_reencrypting "$C" && break; sleep 0.05; done
+[[ -n "$cp" ]] && kill -KILL "$cp" 2>/dev/null || true
+set +e; wait "$rp"; rc=$?; set -e
+if (( rc == 0 )); then
+    echo "skip crash: the re-key finished before it was killed"
+else
+    grep -q "cryptsetup:" "$T/crash.err" || fail "cryptsetup's own error is not in the message: $(cat "$T/crash.err")"
+    luks_reencrypting "$C" || fail "killed re-key is not pending"
+    do_reencrypt "$C" "$hs" >/dev/null           # cryptsetup repair, then resume
+    ! luks_reencrypting "$C" || fail "re-key not finished after recovery"
+    [[ "$(do_luks_test "$C" headset)" != none && "$(do_luks_test "$C" recovery)" != none ]] || fail "keys after a recovered re-key"
+    pass "a re-key killed mid-way (pulled drive) is recovered and resumed"
+fi
+rm -f -- "$C"
+
+# "Device requires reencryption recovery. Run repair first." (as on a pulled USB disk):
+# on a real block device, an encryption killed mid-way needs crypt_recover before resuming.
+truncate -s 3G "$T/r.img"; mkfs.ext4 -q -F "$T/r.img"
+if RL=$(losetup -f --show "$T/r.img" 2>/dev/null); then
+    resize2fs -f "$RL" 700000 >/dev/null 2>&1
+    command cryptsetup reencrypt -q --encrypt --type luks2 --reduce-device-size 32M "${FAST_KDF[@]}" \
+        --key-file "$HEADSET_KEY" "$RL" >/dev/null 2>&1 & cp=$!
+    for _ in $(seq 1 200); do luks_reencrypting "$RL" && break; sleep 0.05; done
+    sleep 0.5; kill -KILL "$cp" 2>/dev/null || true; wait "$cp" 2>/dev/null || true
+    if luks_reencrypting "$RL"; then
+        if ! command cryptsetup reencrypt -q --resume-only --key-file "$HEADSET_KEY" "$RL" >/dev/null 2>"$T/r.err"; then
+            grep -qi "recovery" "$T/r.err" || fail "unexpected resume error: $(cat "$T/r.err")"
+            ( crypt_recover "$RL" "$HEADSET_KEY" ) || fail "crypt_recover failed"
+            command cryptsetup reencrypt -q --resume-only --key-file "$HEADSET_KEY" "$RL" >/dev/null 2>&1 \
+                || fail "resume after crypt_recover failed"
+        fi
+        ! luks_reencrypting "$RL" || fail "encryption not finished after recovery"
+        pass "an encryption killed mid-way needs repair; crypt_recover makes it resumable"
+    else
+        echo "skip recovery: the encryption finished before it was killed"
+    fi
+    losetup -d "$RL"
+else
+    echo "skip recovery: no loop device"
+fi
+rm -f -- "$T/r.img"
+
 # ── keys are not replaced while an encryption / re-key holds its disk lock ─
 mkdir -p "$DISK_LOCK_DIR"
 exec 6>"$DISK_LOCK_DIR/sdz.lock"; flock -n 6
