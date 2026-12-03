@@ -1194,6 +1194,14 @@ on 127.0.0.1:5322 unless `TERMINAL_BIND` is set (`ssh -p 5322 status@localhost`;
 `TERMINAL_SSH_PORT=0` turns it off). `run.py` listens on 127.0.0.1 unless `FLASK_HOST` is set,
 and the debugger is on only with `FLASK_DEBUG=1`.
 
+### Versions
+
+Every change that reaches `main` bumps the version in `app/__version__.py` and adds a
+dated section to [CHANGELOG.md](CHANGELOG.md): the patch number for fixes (0.4.0 →
+0.4.1), the minor number for new features (0.4.x → 0.5.0). The web UI shows the
+version next to the name, and the service logs it at start (`APP_START`), so what
+headset runs can always be told from what is on GitHub.
+
 Further reading: [docs/OPERATIONS.md](docs/OPERATIONS.md),
 [docs/SCRIPT_PATCH.md](docs/SCRIPT_PATCH.md), [docs/DESIGN.md](docs/DESIGN.md),
 [CHANGELOG.md](CHANGELOG.md).

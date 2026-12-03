@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.3.0 — unreleased (in progress)
+## 0.4.0 — 2026-12-03
+
+Upgrade: `git pull`, then `sudo apt install cryptsetup-bin` (needed for encryption) and
+`sudo ./install.sh` (new helper, sudoers rule and systemd unit). Encryption starts once a
+recovery passphrase is set on the new **Keys** page.
 
 ### Encrypted drives and the Keys page
 - SSDs can be encrypted (LUKS2). Each drive opens with **headset's key** (root-only in
@@ -67,6 +71,8 @@
 - A sync that ends partial or failed is retried automatically with a growing wait
   (`SYNC_RETRY_*`), reported to syslog (`SYNC_RETRY_SCHEDULED`, `SYNC_RECOVERED`,
   `SYNC_RETRY_GAVE_UP`).
+
+## 0.3.0 — 2026-12-02
 
 ### Drive health (SMART)
 - 321Backup now reads each SSD's own health record (SMART) through the dock: when a
@@ -214,7 +220,7 @@
   are shown. The first reading after initialize was skipped (the dock check had not
   listed the new drive yet); it is now tried again 20 s later, and an insert or after-sync
   reading of a busy drive (a scrub after the sync) every 30 minutes like the daily one.
-- systemd unit: `MemoryHigh=1G`, `MemoryMax=1536M` (raised to 1536M / 2G in 0.3.0).
+- systemd unit: `MemoryHigh=1G`, `MemoryMax=1536M` (raised to 1536M / 2G in 0.4.0).
 - `APP_START` is stored in the event feed again (it reached only syslog).
 
 Upgrade with `git pull && sudo apt install smartmontools && sudo ./install.sh` (it
