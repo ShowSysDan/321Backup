@@ -89,6 +89,10 @@
       icon('device-ssd'),
       el('span', { class: 'fw-semibold text-nowrap', text: dev && dev.bay ? `Bay ${dev.bay}` : `Slot ${idx + 1}` }),
       dev && dev.identifying ? el('span', { class: 'badge bg-info text-dark' }, [icon('lightbulb-fill', 'me-1'), 'blinking']) : null,
+      dev && dev.link_mbps != null && dev.link_mbps < 5000
+        ? el('span', { class: 'badge bg-warning text-dark', title: `USB link at ${dev.link_mbps} Mbit/s (USB 2): copies and encryption are about 5× slower. Use a USB 3 port and cable.` },
+          [icon('speedometer', 'me-1'), 'USB 2'])
+        : null,
       dev ? el('span', { class: 'ms-auto font-monospace small text-secondary text-truncate min-w-0',
         title: dev.dev_path || '', text: dev.dev_path || '' }) : null,
     ]);

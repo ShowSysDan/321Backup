@@ -329,6 +329,14 @@ def _smart(sm: dict | None) -> dict | None:
             "error": sm.get("error")}
 
 
+def _time_left(summary) -> str | None:
+    """'1 h 10 min left' from a running encryption's live status line."""
+    for part in str(summary or "").split(" · "):
+        if part.endswith(" left"):
+            return part.removeprefix("about ")
+    return None
+
+
 def _bay_from_device(dev: dict, current_job: dict | None, queued: list[dict],
                      identify: dict | None, suggested_id: int | None) -> dict:
     drive = dev.get("drive") or None
@@ -365,6 +373,10 @@ def _bay_from_device(dev: dict, current_job: dict | None, queued: list[dict],
                 night = _copy_night(current_job["id"]) or current_job.get("night")
                 if night:
                     label = f"copying {night}"
+            elif current_job.get("kind") in ("encrypt", "rekey"):
+                left = _time_left(current_job.get("summary"))
+                if left:
+                    label = f"{label}, {left}"
             b.update(state=label, state_kind="job", progress=int(current_job.get("progress") or 0))
         else:
             waiting = [j for j in queued if j.get("drive_id") == drive.get("id")]

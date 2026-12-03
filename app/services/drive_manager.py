@@ -1229,6 +1229,7 @@ def _poll(app) -> None:
                 "fs_uuid": dev.fs_uuid,
                 "encrypted": dev.encrypted,
                 "bay": dev.bay,
+                "link_mbps": dev.link_mbps,
                 "kind": kind,
                 "pin_problem": pin,
                 "drive_id": drive.id if drive is not None else None,

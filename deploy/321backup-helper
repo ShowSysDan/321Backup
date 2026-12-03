@@ -118,6 +118,9 @@ readonly HEADER_DIR=/etc/321backup/luks-headers
 readonly MAPPER_PREFIX=321b-
 readonly REDUCE_MIB=32                 # room made for the LUKS2 header by an in-place encryption
 readonly DISK_LOCK_DIR=/run/321backup-helper.disks
+# Progress of a running encrypt / reencrypt, for the app (no secrets: phase, bytes done,
+# size, speed, time left). One file per device, cryptsetup's --progress-json lines.
+readonly PROGRESS_DIR=/run/321backup-helper.progress
 readonly DUMP_MAX=1048576
 # Headset's key is 512 random bits: a slow KDF adds nothing, so its slots open quickly.
 readonly FAST_KDF=(--pbkdf pbkdf2 --pbkdf-force-iterations 1000)
@@ -1229,6 +1232,28 @@ run_cancellable() {   # run "$@" in the background, wait until it has really end
     return "$rc"
 }
 
+# Best effort: progress never makes an encryption fail.
+PROGRESS_OUT=/dev/null
+progress_start() {   # $1 = fsdev; (re)starts its progress file
+    local f
+    if [[ -L "$PROGRESS_DIR" || ( -e "$PROGRESS_DIR" && ! -d "$PROGRESS_DIR" ) ]]; then
+        rm -f -- "$PROGRESS_DIR" 2>/dev/null || return 0
+    fi
+    [[ -d "$PROGRESS_DIR" ]] || mkdir -m 0755 "$PROGRESS_DIR" 2>/dev/null || return 0
+    f="$PROGRESS_DIR/$(basename "$1").json"
+    rm -f -- "$f" 2>/dev/null || return 0
+    ( umask 022; : > "$f" ) 2>/dev/null || return 0
+    PROGRESS_OUT=$f
+}
+progress_phase() {   # $1 = check | shrink | keys
+    printf '{"phase":"%s"}\n' "$1" >> "$PROGRESS_OUT" 2>/dev/null || true
+}
+progress_done() {
+    [[ "$PROGRESS_OUT" == /dev/null ]] || rm -f -- "$PROGRESS_OUT" 2>/dev/null || true
+    PROGRESS_OUT=/dev/null
+}
+readonly PROGRESS_ARGS=(--progress-json --progress-frequency 5)
+
 # encrypt / reencrypt: checks under the global lock, then the per-disk lock instead.
 take_disk_lock() {   # $1 disk name
     local f
@@ -1266,7 +1291,9 @@ do_encrypt() {
         [[ -n "$k" ]] || die "neither headset's key nor the previous one opens $dev to resume its encryption"
         crypt_check_stop "the encryption of $dev"
         log "encrypt: resuming the encryption of $dev"
-        run_cancellable cryptsetup reencrypt -q --resume-only --key-file "$k" "$dev" || {
+        progress_start "$dev"
+        run_cancellable cryptsetup reencrypt -q --resume-only "${PROGRESS_ARGS[@]}" --key-file "$k" "$dev" \
+                >>"$PROGRESS_OUT" || {
             crypt_check_stop "the encryption of $dev stopped"
             die "resuming the encryption of $dev failed"
         }
@@ -1278,6 +1305,8 @@ do_encrypt() {
         valid_uuid "$uuid" || die "$dev has no valid filesystem UUID"
         [[ "$label" == "$LABEL_PREFIX"* && ${#label} -le 16 ]] || die "unexpected label '$label'"
         take_disk_lock "$disk"
+        progress_start "$dev"
+        progress_phase check
         log "encrypt: checking $dev before shrinking it"
         set +e; out=$(outside_service e2fsck -f -p "$dev" 2>&1); rc=$?; set -e
         (( rc < 4 )) || die "e2fsck found errors it cannot fix on $dev (exit $rc); nothing was encrypted: $(tail -n1 <<<"$out")"
@@ -1288,19 +1317,23 @@ do_encrypt() {
         target=$(( (size - REDUCE_MIB * 1048576) / bs ))
         if (( count > target )); then
             log "encrypt: shrinking the filesystem of $dev to $target blocks"
+            progress_phase shrink
             outside_service resize2fs "$dev" "$target" >/dev/null 2>&1 || die "could not shrink the filesystem of $dev by ${REDUCE_MIB} MiB (is it full?); nothing was encrypted"
         fi
         crypt_check_stop "the encryption of $dev (nothing is encrypted yet)"
         log "encrypt: encrypting $dev in place (uuid $uuid, label $label)"
         run_cancellable cryptsetup reencrypt -q --encrypt --type luks2 --reduce-device-size "${REDUCE_MIB}M" \
-            --uuid "$uuid" --label "$label" "${FAST_KDF[@]}" --key-file "$HEADSET_KEY" "$dev" || {
+            --uuid "$uuid" --label "$label" "${FAST_KDF[@]}" "${PROGRESS_ARGS[@]}" --key-file "$HEADSET_KEY" \
+            "$dev" >>"$PROGRESS_OUT" || {
             crypt_check_stop "the encryption of $dev stopped"
             die "encrypting $dev failed; run it again to resume"
         }
     fi
+    progress_phase keys
     ensure_headset_slot "$dev"
     ensure_recovery_slot "$dev"
     do_header_backup "$dev" >/dev/null
+    progress_done
     log "encrypt: $dev is encrypted"
     echo "encrypted"
 }
@@ -1324,7 +1357,9 @@ do_reencrypt() {
         [[ -n "$k" ]] || die "neither headset's key nor the previous one opens $dev to resume its re-key"
         crypt_check_stop "the new master key of $dev"
         log "reencrypt: resuming the new master key of $dev"
-        run_cancellable cryptsetup reencrypt -q --resume-only --key-file "$k" "$dev" || {
+        progress_start "$dev"
+        run_cancellable cryptsetup reencrypt -q --resume-only "${PROGRESS_ARGS[@]}" --key-file "$k" "$dev" \
+                >>"$PROGRESS_OUT" || {
             crypt_check_stop "the new master key of $dev stopped"
             die "resuming the re-key of $dev failed"
         }
@@ -1336,14 +1371,18 @@ do_reencrypt() {
         # carries the recovery slot over nor lets one be added to a half re-keyed drive.
         # The app keeps such a drive out of "take a drive" (crypt_pending).
         log "reencrypt: new master key for $dev (keeping headset's slot $slot; every other key slot is removed)"
-        run_cancellable cryptsetup reencrypt -q --key-file "$HEADSET_KEY" --key-slot "$slot" "${FAST_KDF[@]}" "$dev" || {
+        progress_start "$dev"
+        run_cancellable cryptsetup reencrypt -q --key-file "$HEADSET_KEY" --key-slot "$slot" "${FAST_KDF[@]}" \
+                "${PROGRESS_ARGS[@]}" "$dev" >>"$PROGRESS_OUT" || {
             crypt_check_stop "the new master key of $dev stopped"
             die "re-keying $dev failed; run it again to resume"
         }
     fi
+    progress_phase keys
     ensure_headset_slot "$dev"
     ensure_recovery_slot "$dev"
     do_header_backup "$dev" >/dev/null
+    progress_done
     log "reencrypt: $dev has a new master key"
     echo "re-keyed"
 }

@@ -27,6 +27,9 @@ class DriveError(Exception):
     """A drive operation failed (mount, unmount, initialize, enumerate)."""
 
 
+USB3_MBPS = 5000                 # USB 3.0 SuperSpeed; slower links get a warning
+
+
 class DriveBusyError(DriveError):
     """The helper is busy with another drive operation (it holds its lock); nothing was
     done and the same request can simply be tried again later (helper exit code 75)."""
@@ -75,6 +78,12 @@ class DeviceInfo:
     by_path: str | None = None  # /dev/disk/by-path link name of the disk (sim: the "bay" file)
     by_id: str | None = None    # /dev/disk/by-id link name of the disk (prefers usb-*/wwn-*)
     crypt_path: str | None = None  # the opened LUKS mapping (/dev/mapper/321b-<uuid>) while unlocked
+    link_mbps: int | None = None   # negotiated USB link speed (480 = USB 2, 5000+ = USB 3); None = unknown
+
+    @property
+    def slow_link(self) -> bool:
+        """Connected at USB 2 speed or below: copies and encryption run at ~20-35 MB/s."""
+        return self.link_mbps is not None and self.link_mbps < USB3_MBPS
 
     @property
     def encrypted(self) -> bool:
@@ -236,6 +245,11 @@ class DriveBackend(ABC):
         passphrase is added again. ``cancel``: as for encrypt()."""
         self._no_crypto()
 
+    def crypt_progress(self, dev: DeviceInfo) -> dict | None:
+        """Progress of a running encrypt / reencrypt of ``dev`` (parse_crypt_progress), or
+        None when none is known. Never raises."""
+        return None
+
     def crypto_erase(self, dev: DeviceInfo, uuid: str) -> str:
         """Destroy every key slot and the header backup: the data is gone for good."""
         self._no_crypto()
@@ -255,3 +269,38 @@ class DriveBackend(ABC):
             if dev.key == key:
                 return dev
         return None
+
+
+def parse_crypt_progress(text: str) -> dict | None:
+    """The newest state in a helper progress file: its last line, either a phase marker
+    ({"phase": "check" | "shrink" | "keys"}) or a cryptsetup --progress-json line. Returns
+    {"phase", "done_bytes", "total_bytes", "speed" (bytes/s), "eta_s"} (numbers None when
+    unknown), or None when there is nothing usable."""
+    import json
+    for line in reversed((text or "").splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        if isinstance(d.get("phase"), str):
+            return {"phase": d["phase"][:16], "done_bytes": None, "total_bytes": None, "speed": None,
+                    "eta_s": None}
+
+        def num(key):
+            try:
+                v = int(str(d.get(key)))
+            except (TypeError, ValueError):
+                return None
+            return v if v >= 0 else None
+        done, total = num("device_bytes"), num("device_size")
+        if done is None or not total:
+            continue
+        eta = num("eta_ms")
+        return {"phase": "crypt", "done_bytes": min(done, total), "total_bytes": total,
+                "speed": num("speed"), "eta_s": eta // 1000 if eta is not None else None}
+    return None

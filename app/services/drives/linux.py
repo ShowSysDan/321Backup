@@ -54,7 +54,8 @@ import re
 import subprocess
 import time
 
-from .base import DeviceInfo, DriveBackend, DriveBusyError, DriveError, fs_label_for, parse_marker_text
+from .base import (DeviceInfo, DriveBackend, DriveBusyError, DriveError, fs_label_for, parse_crypt_progress,
+                   parse_marker_text)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ KEY_OP_TIMEOUT = 600                     # argon2 key slots take seconds each
 # as DriveBusyError and not as a timeout.
 QUICK_TIMEOUT = 60
 MOUNT_TIMEOUT = 120                      # + LUKS open (argon2 fallbacks) and a first chown -R
+PROGRESS_DIR = "/run/321backup-helper.progress"   # the helper's encrypt / reencrypt progress files
 CANCEL_POLL_SECONDS = 2                  # how often a cancellable helper call checks cancel()
 CANCEL_WAIT_SECONDS = 3600               # after SIGTERM: a filesystem shrink is never cut short
 MAPPER_DIR = "/dev/mapper"
@@ -302,6 +304,32 @@ class LinuxBackend(DriveBackend):
         return None
 
     @staticmethod
+    def _usb_speed(name: str, sys_block: str = "/sys/block", sys_root: str = "/sys/devices") -> int | None:
+        """The negotiated speed (Mbit/s) of the USB device a disk hangs off: the nearest
+        parent in sysfs with a ``speed`` file (the device, not its interface)."""
+        if not name or "/" in name:
+            return None
+        try:
+            path = os.path.realpath(os.path.join(sys_block, name))
+        except OSError:
+            return None
+        for _ in range(16):
+            parent = os.path.dirname(path)
+            if parent == path or not parent.startswith(sys_root):
+                break
+            path = parent
+            try:
+                with open(os.path.join(path, "speed"), encoding="ascii") as f:
+                    raw = f.read().strip()
+            except OSError:
+                continue
+            try:
+                return int(float(raw))
+            except ValueError:
+                return None
+        return None
+
+    @staticmethod
     def _pick_by_id(links: list[str]) -> str | None:
         good = [l for l in links if _BY_ID_RE.match(l)]
         for prefix in ("usb-", "wwn-", "ata-", "scsi-"):
@@ -369,6 +397,7 @@ class LinuxBackend(DriveBackend):
                 by_path=path_links[0] if path_links else None,
                 by_id=self._pick_by_id(by_id.get(name, [])),
                 crypt_path=crypt_path,
+                link_mbps=self._usb_speed(name),
             ))
         # Two bridges reporting the same serial would collide: fall back to the path.
         seen: dict[str, int] = {}
@@ -623,6 +652,21 @@ class LinuxBackend(DriveBackend):
             raise DriveError(f"{dev.dev_path} is mounted; it must be unmounted for a new master key")
         return self._helper("reencrypt", self._fsdev(dev), str(int(slot)), timeout=CRYPT_LONG_TIMEOUT,
                             cancel=cancel).strip()
+
+    def crypt_progress(self, dev: DeviceInfo) -> dict | None:
+        path = os.path.join(PROGRESS_DIR, os.path.basename(self._fsdev(dev)) + ".json")
+        try:
+            with open(path, "rb") as f:
+                mtime = os.fstat(f.fileno()).st_mtime
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 4096))
+                text = f.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        p = parse_crypt_progress(text)
+        if p is not None:
+            p["mtime"] = mtime
+        return p
 
     def crypto_erase(self, dev: DeviceInfo, uuid: str) -> str:
         if not _UUID_RE.match(uuid or ""):
