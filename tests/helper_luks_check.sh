@@ -240,6 +240,23 @@ must_fail 'do_keystore_forget_prev' "forget-prev while a disk lock is held"
 exec 6>&-
 pass "rotate / forget-prev refused while a disk is being encrypted or re-keyed"
 
+# ── a dead mount (drive pulled / moved while mounted) is detached, a live one is not ─
+MP="$T/mnt-dead"; mkdir -p "$MP"
+truncate -s 64M "$T/m.img"; mkfs.ext4 -q -F "$T/m.img"
+if L=$(losetup -f --show "$T/m.img" 2>/dev/null); then
+    mount -t ext4 "$L" "$MP"
+    ! mount_source_dead "$MP" || fail "a connected disk's mount looks dead"
+    maj=$(( 16#$(stat -c %t "$L") )); min=$(( 16#$(stat -c %T "$L") ))
+    mv "$L" "$L.hidden"                              # the device node goes, as when a USB disk is pulled
+    mount_source_dead "$MP" || { mv "$L.hidden" "$L"; fail "a pulled disk's mount is not seen as dead"; }
+    mv "$L.hidden" "$L"
+    umount "$MP"; losetup -d "$L"
+    pass "dead mounts of pulled plain drives are recognised (live ones are not)"
+else
+    echo "skip dead mount: no loop device"
+fi
+rm -f -- "$T/m.img"
+
 # ── crypto-erase ─────────────────────────────────────────────────────────
 must_fail 'do_crypto_erase "$B" wrong-uuid' "erase without the right confirmation"
 do_crypto_erase "$B" "$BU" >/dev/null
