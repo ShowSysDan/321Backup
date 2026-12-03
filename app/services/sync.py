@@ -13,9 +13,10 @@ A sync job (``run_sync``) works on exactly one drive:
      gone are deleted.
   4. ``plan_sync`` (pure) decides what to copy and what to prune.
   5. The planned nights are then handled ONE AT A TIME, newest first:
-       a. a corrupt copy of the night is deleted (NIGHT_REPLACED) and, only
-          if the drive is short of space right now, the oldest planned
-          nights are pruned (NIGHT_PRUNED) — just in time, never ahead;
+       a. only if the drive is short of space right now: the night's own
+          corrupt copy is deleted (NIGHT_REPLACED), then the nights planned
+          for THIS copy are pruned (NIGHT_PRUNED; bad copies of nights headset
+          no longer has go first, then the oldest) — just in time, never ahead;
        b. the night is copied into ``<night>.partial`` (chunked copy, each
           file's SHA-256 checked against the source catalog), SHA256SUMS
           written, files and folders fsync'd;
@@ -40,6 +41,9 @@ A sync job (``run_sync``) works on exactly one drive:
      refuses symlinks, so a crafted SSD cannot redirect deletes or writes.
   8. Drive space and last_sync_* are recorded; a scrub job is queued when
      one is due (SCRUB_INTERVAL_DAYS).
+  9. If today's 02:00 refresh is still running (it may until REFRESH_MAX_RUNNING),
+     a WARNING says the drive is a night behind and ``refresh_followup`` polls
+     the refresh log and queues another sync once the run has finished.
 
 Drive layout: ``<mount>/321backup/nights/YYYY-MM-DD/`` holding the night's
 files plus ``SHA256SUMS`` and ``manifest.json``::
@@ -65,13 +69,14 @@ import re
 import shutil
 import socket
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 
 from app import db
 from app.models import Drive, DriveNight, SourceNight
-from app.services import drive_manager, integrity, pgtools, source
+from app.services import drive_manager, integrity, pgtools, source, usage
 from app.services.drives import get_backend
 from app.services.drives.base import DriveError
 from app.services.events import event
@@ -98,7 +103,8 @@ class Plan:
     """Result of ``plan_sync``.
 
     copy     nights to copy, newest first
-    prune    drive nights to delete first, oldest first
+    prune    drive nights to delete, in the order they go: bad copies first, then oldest first
+    prune_for  copy night → the prunes planned to make room for that copy (subset of ``prune``)
     skipped  (night, reason) for candidates that will not be copied
     reason   why the plan stopped early ("" when every candidate fits; "nothing new" when none)
     discard  nights whose existing bad (corrupt/partial) copy is deleted because it is re-copied
@@ -107,6 +113,7 @@ class Plan:
     """
     copy: list[date] = field(default_factory=list)
     prune: list[date] = field(default_factory=list)
+    prune_for: dict[date, list[date]] = field(default_factory=dict)
     skipped: list[tuple[date, str]] = field(default_factory=list)
     reason: str = ""
     discard: list[date] = field(default_factory=list)
@@ -123,7 +130,8 @@ def reserve_bytes(fs_total: int, reserve_pct) -> int:
 
 
 def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int],
-              candidates: dict[date, int], discard: dict[date, int] | None = None) -> Plan:
+              candidates: dict[date, int], discard: dict[date, int] | None = None,
+              bad: set[date] | None = None) -> Plan:
     """Decide which candidate nights to copy and which drive nights to prune.
 
     Arguments (all sizes in bytes):
@@ -138,6 +146,9 @@ def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int
       Such a night is treated as absent; when it is copied again its old bytes are freed
       first (it then appears in ``Plan.discard``). A bad copy that is not re-copied stays
       (it should be passed in ``on_drive`` so it can be pruned like any other night).
+    * ``bad`` — nights in ``on_drive`` whose copy is bad and will not be re-copied (e.g. a
+      corrupt copy of a night headset has rotated away). They are no backup (a restore
+      refuses them), so they are pruned before any good night, whatever their date.
 
     Rules:
 
@@ -149,7 +160,7 @@ def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int
       could only fit by deleting a newer one.
     * A night larger than the whole usable space (``fs_total - reserve``) is skipped
       and planning stops.
-    * Invariant: every pruned night is strictly older than every copied night. If a
+    * Invariant: every pruned GOOD night is strictly older than every copied night. If a
       candidate is not newer than a night already pruned for a newer candidate, planning
       stops there (copying it would trade a newer backup for an older one).
     * Every remaining older candidate is reported in ``skipped`` with a reason.
@@ -206,7 +217,9 @@ def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int
         plan.free_after = free
         return plan
 
-    prunable = sorted(on_drive)          # oldest first
+    bad = {b for b in (bad or ()) if b in on_drive}
+    # Bad copies first (they hold space but restore nothing), then good nights oldest first.
+    prunable = sorted(on_drive, key=lambda p: (p not in bad, p))
     pruned: list[date] = []
 
     def _stop(i: int, why: str, reason: str) -> None:
@@ -217,8 +230,9 @@ def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int
 
     for i, n in enumerate(cands):
         need = max(0, int(candidates[n]))
-        if pruned and max(pruned) >= n:
-            newest_pruned = max(pruned).isoformat()
+        good_pruned = [p for p in pruned if p not in bad]
+        if good_pruned and max(good_pruned) >= n:
+            newest_pruned = max(good_pruned).isoformat()
             _stop(i, f"older than {newest_pruned}, which is pruned to make room for newer nights",
                   f"{n.isoformat()} and older would only fit by keeping them instead of newer nights")
             break
@@ -228,7 +242,7 @@ def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int
             break
         trial_free = free + discard.get(n, 0)
         trial_pruned: list[date] = []
-        avail = [p for p in prunable if p < n and p not in pruned]
+        avail = [p for p in prunable if (p in bad or p < n) and p not in pruned]
         while trial_free - need < reserve and avail:
             p = avail.pop(0)
             trial_pruned.append(p)
@@ -237,6 +251,7 @@ def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int
             pruned.extend(trial_pruned)
             free = trial_free - need
             plan.copy.append(n)
+            plan.prune_for[n] = trial_pruned
             if n in discard:
                 plan.discard.append(n)
             continue
@@ -245,7 +260,7 @@ def plan_sync(fs_total: int, fs_free: int, reserve_pct, on_drive: dict[date, int
               f"no space for {n.isoformat()} ({short} bytes short after pruning every older night)")
         break
 
-    plan.prune = sorted(pruned)
+    plan.prune = sorted(pruned, key=lambda p: (p not in bad, p))
     plan.free_after = free
     return plan
 
@@ -824,6 +839,21 @@ def _source_gone(app, sn: SourceNight) -> str | None:
     return None
 
 
+def _partial_gone(ndir: str, name: str) -> bool:
+    """The nights folder is readable and holds no ``name`` (an I/O error is not "gone")."""
+    try:
+        os.lstat(ndir)
+    except OSError:
+        return False
+    try:
+        os.lstat(os.path.join(ndir, name))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 class _NoFit(Exception):
     """The newest eligible night cannot be placed on the drive."""
 
@@ -849,6 +879,8 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
     discard = {d: bad_on[d] for d in candidates if d in bad_on}
     on_drive = dict(ok_on)
     on_drive.update({d: v for d, v in bad_on.items() if d not in candidates})
+    # Bad copies that will not be re-copied restore nothing: prune them before good nights.
+    stale_bad = {d for d in bad_on if d not in candidates}
 
     # After a failed copy, scheduled/insert syncs must not keep deleting good nights to
     # make room for copies that keep failing (bad bay, cable, dying SSD). Only a manual
@@ -867,7 +899,7 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
     backend = get_backend(app)
     total, free = backend.statvfs(mp)
     pct = app.config.get("RESERVE_PERCENT", 10)
-    plan = plan_sync(total, free, pct, plan_on_drive, candidates, discard=discard)
+    plan = plan_sync(total, free, pct, plan_on_drive, candidates, discard=discard, bad=stale_bad)
     # A bad copy older than every good night on the drive is the first thing to delete
     # for room, never a good night (e.g. a night left half-deleted by a crash during a
     # prune). Re-plan with such copies prunable instead of re-copied when the first plan
@@ -880,7 +912,8 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
         on_drive.update({d: bad_on[d] for d in old_bad})
         plan_on_drive = on_drive
         candidates, discard = cands2, disc2
-        plan = plan_sync(total, free, pct, plan_on_drive, candidates, discard=discard)
+        stale_bad = stale_bad | set(old_bad)
+        plan = plan_sync(total, free, pct, plan_on_drive, candidates, discard=discard, bad=stale_bad)
         ctx.info("bad cop" + ("y" if len(old_bad) == 1 else "ies") + " of "
                  + ", ".join(d.isoformat() for d in old_bad)
                  + " (older than every good night) are deleted first if room is needed")
@@ -915,7 +948,6 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
             dump_bytes += sum(v for k, v in sz.items() if k.endswith(".dump"))
     prog = _Progress(ctx, copy_bytes * 2 + dump_bytes)
     cancel_cb = throttled_cancel(ctx)
-    prune_queue = list(plan.prune)          # oldest first; every one is older than every copy
     cur_mp = mp
 
     def fail(d: date, msg: str, code: str, drive_fault: bool = True) -> None:
@@ -939,26 +971,36 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
         ns = d.isoformat()
         need = candidates[d]
         _, free_now = backend.statvfs(cur_mp)
-        while prune_queue and free_now - need < plan.reserve:
-            ctx.check_cancel()
-            p = prune_queue.pop(0)
-            row, path = entries[p]
-            drive_manager.mark_nights_touched(drive_id, [p], True, intent="delete")
-            why = ("oldest night pruned to make room" if row.status == "ok"
-                   else f"bad copy ({row.status}) older than every good night, deleted to make room")
-            _remove_night(ctx, drive, p, path, row, "NIGHT_PRUNED", "INFO", why)
-            drive_manager.mark_nights_touched(drive_id, [p], False)
-            out.pruned.append(p)
-            _, free_now = backend.statvfs(cur_mp)
         if d in plan.discard and free_now - need < plan.reserve:
-            # Only when there is no other way to make room: the bad copy goes before its
-            # replacement is verified. Otherwise it stays until the new copy has passed.
+            # The plan counts d's own bad copy as freed before any prune, so it goes
+            # first: deleting good nights while a useless copy keeps its space would
+            # lose them for nothing if this copy then fails. The bad copy is only
+            # removed early when space is short; otherwise it stays until the new
+            # copy has passed.
             row, path = entries[d]
             drive_manager.mark_nights_touched(drive_id, [d], True, intent="delete")
             _remove_night(ctx, drive, d, path, row, "NIGHT_REPLACED", "WARNING",
                           f"bad copy ({row.status}) removed to make room for a fresh copy")
             drive_manager.mark_nights_touched(drive_id, [d], False)
             out.replaced.append(d)
+            _, free_now = backend.statvfs(cur_mp)
+        # Only the prunes planned for THIS copy: those planned for later (older) copies
+        # must stay until those copies are actually reached.
+        own_prunes = list(plan.prune_for.get(d, ()))
+        while own_prunes and free_now - need < plan.reserve:
+            ctx.check_cancel()
+            p = own_prunes.pop(0)
+            row, path = entries[p]
+            drive_manager.mark_nights_touched(drive_id, [p], True, intent="delete")
+            if row.status == "ok":
+                why = "oldest night pruned to make room"
+            elif p in old_bad:
+                why = f"bad copy ({row.status}) older than every good night, deleted to make room"
+            else:
+                why = f"bad copy ({row.status}) of a night headset no longer has, deleted to make room"
+            _remove_night(ctx, drive, p, path, row, "NIGHT_PRUNED", "INFO", why)
+            drive_manager.mark_nights_touched(drive_id, [p], False)
+            out.pruned.append(p)
             _, free_now = backend.statvfs(cur_mp)
         if free_now - need < plan.reserve:
             why = (f"needs {_fmt_bytes(need)}, only {_fmt_bytes(free_now)} free with a "
@@ -970,28 +1012,39 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
             break
 
         drive_manager.mark_nights_touched(drive_id, [d], True)
+        pending = None
         try:
-            pending = _copy_night(ctx, src_by_night[d], ndir, prog, cancel_cb)
-        except _NightError as exc:          # the source changed or has no sums: not the drive's fault
-            fail(d, str(exc), "NIGHT_COPY_FAILED", drive_fault=False)
-            break
-        except (OSError, pgtools.PgToolError) as exc:
-            gone = _source_gone(app, src_by_night[d])
-            if gone:
-                fail(d, f"{ns}: {gone}; it was not copied", "NIGHT_COPY_FAILED", drive_fault=False)
-            elif isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
-                # A full drive is a planning problem, not a bad drive: no prune hold.
-                free_now = 0
-                try:
-                    _, free_now = backend.statvfs(cur_mp)
-                except Exception:
-                    pass
-                fail(d, f"{name} is full: {exc.strerror or exc} while copying {ns} ({_fmt_bytes(free_now)} free "
-                        f"now, {_fmt_bytes(need)} were expected to fit). The unfinished copy was removed; the next "
-                        "sync plans again with the real free space", "SYNC_NO_SPACE", drive_fault=False)
-            else:
-                fail(d, f"{ns}: copy failed: {exc}", "NIGHT_COPY_FAILED")
-            break
+            try:
+                pending = _copy_night(ctx, src_by_night[d], ndir, prog, cancel_cb)
+            except _NightError as exc:          # the source changed or has no sums: not the drive's fault
+                fail(d, str(exc), "NIGHT_COPY_FAILED", drive_fault=False)
+                break
+            except (OSError, pgtools.PgToolError) as exc:
+                gone = _source_gone(app, src_by_night[d])
+                if gone:
+                    fail(d, f"{ns}: {gone}; it was not copied", "NIGHT_COPY_FAILED", drive_fault=False)
+                elif isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EDQUOT):
+                    # A full drive is a planning problem, not a bad drive: no prune hold.
+                    free_now = 0
+                    try:
+                        _, free_now = backend.statvfs(cur_mp)
+                    except Exception:
+                        pass
+                    fail(d, f"{name} is full: {exc.strerror or exc} while copying {ns} ({_fmt_bytes(free_now)} "
+                            f"free now, {_fmt_bytes(need)} were expected to fit). The unfinished copy was removed; "
+                            "the next sync plans again with the real free space", "SYNC_NO_SPACE", drive_fault=False)
+                else:
+                    fail(d, f"{ns}: copy failed: {exc}", "NIGHT_COPY_FAILED")
+                break
+        finally:
+            # _copy_night removes its .partial on every failure (cancel included). With
+            # nothing left on the drive, a 'write' repair mark would only keep the drive
+            # from being offered to take until it is re-inserted. It stays whenever that
+            # cannot be proven: the drive was pulled or cannot be read (the .partial may
+            # still be on it).
+            if pending is None and _partial_gone(ndir, ns + PARTIAL_SUFFIX) and scrub_still_docked(app, drive) \
+                    and drive_manager.mount_alive(app, drive_id):
+                drive_manager.mark_nights_touched(drive_id, [d], False)
 
         partial = os.path.join(ndir, pending.name)
         try:
@@ -1024,6 +1077,115 @@ def _sync_mounted(ctx, drive: Drive, mp: str, eligible: list[SourceNight], out: 
                 drive_manager.mark_nights_touched(drive_id, [d], False)
 
 
+# ── Waiting for a refresh that overruns the daily sync ──────────────────
+
+REFRESH_WAIT_MINUTES = 15
+_refresh_waits: set[int] = set()        # drive ids with a follow-up sync pending
+_refresh_waits_day: dict[int, str] = {}  # drive id → the day it was armed (a lost one-shot expires)
+_refresh_waits_lock = threading.Lock()
+
+
+def _today_refresh_running(app, eligible: list[SourceNight]) -> str | None:
+    """Today's night (YYYY-MM-DD) when the 02:00 refresh is still writing it and it is newer
+    than every eligible night, before REFRESH_MAX_RUNNING (after that it is a dead run that
+    watchdog.refresh_problem reports); else None."""
+    from app.services import watchdog
+    now = watchdog._now()
+    if now.time() >= watchdog.REFRESH_MAX_RUNNING:
+        return None
+    today = now.date()
+    if eligible and eligible[0].night >= today:
+        return None
+    try:
+        status = source.refresh_log_statuses(app).get(today.isoformat())
+    except Exception:
+        logger.exception("could not read the refresh log")
+        return None
+    return today.isoformat() if status == "running" else None
+
+
+def _arm_refresh_wait(app, drive_id: int, delay_minutes: int = REFRESH_WAIT_MINUTES) -> bool:
+    from app.services import scheduler
+    run_at = datetime.now(timezone.utc) + timedelta(minutes=delay_minutes)
+    try:
+        scheduler.schedule_once(app, run_at, refresh_followup, [app, drive_id])
+        return True
+    except Exception as exc:
+        logger.warning("could not schedule the follow-up sync of drive %s: %s", drive_id, exc)
+        return False
+
+
+def wait_for_refresh(app, drive_id: int, name: str, night: str, ctx=None) -> None:
+    """The 02:00 refresh is still running: re-sync this drive once it has finished, so the
+    night is copied the same day instead of leaving the drive a night behind until the
+    next daily sync (or an offsite take)."""
+    with _refresh_waits_lock:
+        # A one-shot dropped by the scheduler (misfire, shutdown) never discards its entry:
+        # one armed on an earlier day no longer counts.
+        if drive_id in _refresh_waits and _refresh_waits_day.get(drive_id) == night:
+            return
+        _refresh_waits.add(drive_id)
+        _refresh_waits_day[drive_id] = night
+    armed = _arm_refresh_wait(app, drive_id)
+    if not armed:
+        with _refresh_waits_lock:
+            _refresh_waits.discard(drive_id)
+    msg = (f"{name} is a night behind: today's 02:00 refresh ({night}) is still running, so {night} "
+           "could not be copied yet; " + (f"{name} is synced again once the refresh has finished "
+                                          f"(re-checking every {REFRESH_WAIT_MINUTES} min)" if armed else
+                                          "no follow-up sync could be scheduled: run Sync once it has finished"))
+    if ctx is not None:
+        ctx.warn(msg)
+    event("WARNING", "SYNC_WAITING_FOR_REFRESH", msg, drive=name, night=night)
+
+
+def refresh_followup(app, drive_id: int) -> None:
+    """Scheduled after a sync found today's refresh still running: keep polling the
+    refresh log (cheap) while it runs, then queue a sync of the drive. The drive's
+    _refresh_waits entry is dropped on every exit except a successful re-arm (an
+    exception here is swallowed by the scheduler and must not disable the follow-up)."""
+    rearmed = False
+    try:
+        rearmed = _refresh_followup(app, int(drive_id))
+    finally:
+        if not rearmed:
+            with _refresh_waits_lock:
+                _refresh_waits.discard(int(drive_id))
+
+
+def _refresh_followup(app, drive_id: int) -> bool:
+    from app.services import drive_manager, jobs, watchdog
+    drive = db.session.get(Drive, int(drive_id))
+    name = drive.name if drive is not None else f"drive {drive_id}"
+    now = watchdog._now()
+    today = now.date().isoformat()
+    try:
+        status = source.refresh_log_statuses(app).get(today)
+    except Exception:
+        logger.exception("could not read the refresh log")
+        status = None
+    if status == "running" and now.time() < watchdog.REFRESH_MAX_RUNNING:
+        if _arm_refresh_wait(app, drive_id):
+            return True
+    with _refresh_waits_lock:
+        _refresh_waits.discard(drive_id)
+    if status == "running":
+        event("WARNING", "SYNC_BEHIND",
+              f"{name} stays a night behind: today's 02:00 refresh ({today}) has still not finished, "
+              f"so {today} was not copied", drive=name, night=today)
+        return False
+    if drive is None or not drive.present or drive_manager.is_ambiguous(drive):
+        event("WARNING", "SYNC_BEHIND",
+              f"{name} was not synced after today's refresh finished: it is no longer in the dock "
+              f"(or its identity is in doubt); it may not hold {today}", drive=name, night=today)
+        return False
+    # A sync already running may have scanned before the night was done: queue a new one.
+    jobs.submit("sync", "sync.run_sync", drive_id=drive.id, params={"drive_id": drive.id},
+                trigger="schedule", dedupe="queued")
+    logger.info("today's refresh finished; sync of %s queued", name)
+    return False
+
+
 def run_sync(ctx, drive_id) -> str:
     """Job handler: copy every new eligible night onto one drive (see module docstring)."""
     app = ctx.app
@@ -1033,6 +1195,12 @@ def run_sync(ctx, drive_id) -> str:
     if not drive.present:
         raise JobSkipped(f"drive {drive.name} is not in the dock")
     name = drive.name
+    job = ctx.job
+    trigger = job.trigger if job is not None else None
+    usage.start_streak(drive.id, trigger)
+    if trigger == "retry":
+        ctx.info(f"automatic retry {drive.sync_retry_count or '?'} of an unfinished sync "
+                 f"(last problem: {drive.sync_retry_reason or 'unknown'})")
 
     ctx.info("checking source nights on headset")
     source.scan(app, ctx=ctx)
@@ -1046,6 +1214,7 @@ def run_sync(ctx, drive_id) -> str:
     out = _Outcome()
     status = "failed"
     result_exc: BaseException | None = None
+    retryable = True            # another try can fix it (see usage.after_sync)
     try:
         with drive_manager.mounted(app, drive, cancel_cb=ctx.check_cancel) as mp:
             try:
@@ -1065,7 +1234,8 @@ def run_sync(ctx, drive_id) -> str:
     except JobCancelled as exc:
         status, result_exc = None, exc
     except _NoFit as exc:
-        status, result_exc = "failed", RuntimeError(str(exc))
+        # The plan, not the drive: the same nights would not fit on a retry either.
+        status, result_exc, retryable = "failed", RuntimeError(str(exc)), False
         event("ERROR", "SYNC_NO_SPACE", str(exc), drive=name)
     except Exception as exc:
         status, result_exc = "failed", exc
@@ -1081,8 +1251,23 @@ def run_sync(ctx, drive_id) -> str:
         drive.last_sync_at = datetime.utcnow()
         drive.last_sync_status = status
         db.session.commit()
+    try:
+        reason = (out.failures[0] if out.failures else
+                  (f"{result_exc}" if result_exc is not None and status != "skipped" else status or ""))
+        usage.after_sync(app, int(drive_id), status, retryable=retryable, reason=str(reason)[:1000],
+                         trigger=trigger)
+    except Exception:
+        db.session.rollback()
+        logger.exception("could not plan the sync retry of drive %s", name)
     if status is not None:
         _maybe_submit_scrub(ctx, int(drive_id))
+        try:
+            running = _today_refresh_running(app, eligible)
+            if running:
+                wait_for_refresh(app, int(drive_id), name, running, ctx=ctx)
+        except Exception:
+            db.session.rollback()
+            logger.exception("could not arrange the follow-up sync of drive %s", name)
     if result_exc is not None:
         raise result_exc
 

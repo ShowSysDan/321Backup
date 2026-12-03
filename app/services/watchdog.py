@@ -18,7 +18,8 @@ Watchdog thread (every WATCHDOG_SECONDS):
   * restarts the scheduler if it stopped or its dock poll has not run for a long
     time (ERROR event, and a DOWN push to Uptime Kuma: the heartbeat lives in the
     scheduler, so Kuma would otherwise only notice by its push timeout);
-  * warns once about a job running longer than JOB_STUCK_HOURS.
+  * warns once about a job running longer than JOB_STUCK_HOURS (LONG_JOB_HOURS for
+    encrypting or re-keying a drive, which rewrites the whole device).
 
 refresh_problem(app) reads the refresh log: after REFRESH_EXPECTED_BY (03:15
 local) today's 02:00 run must have started, and after REFRESH_MAX_RUNNING
@@ -45,6 +46,9 @@ LAST_DAILY_KEY = "last_daily_sync_at"
 _thread: threading.Thread | None = None
 _stop = threading.Event()
 _stuck_reported: set[int] = set()
+_sched_acted_at: float | None = None   # monotonic time of the last scheduler restart for a problem
+LONG_JOB_KINDS = ("encrypt", "rekey")  # read and rewrite the whole drive: hours, legitimately
+LONG_JOB_HOURS = 48                    # the helper's own limit for them (CRYPT_LONG_TIMEOUT)
 _now = datetime.now                # host local time (tests pin it)
 
 
@@ -188,6 +192,8 @@ def startup_recovery(app, stale_jobs=()) -> None:
 
 def check_once(app) -> list[str]:
     """One watchdog pass. Returns what it found (for tests and the log)."""
+    global _sched_acted_at
+    import time
     from app.services import jobs, kuma, scheduler
     from app.services.events import event
 
@@ -197,7 +203,15 @@ def check_once(app) -> list[str]:
         found.append(msg)
         event("ERROR", "WATCHDOG_WORKER_RESTARTED", msg)
     problem = scheduler.problem()
-    if problem:
+    if not problem:
+        _sched_acted_at = None
+    elif (problem.startswith(scheduler.POLL_STALL_PROBLEM) and _sched_acted_at is not None
+          and time.monotonic() - _sched_acted_at < POLL_STALL_SECONDS):
+        # A hung dock poll outlives a scheduler restart (it holds the poll lock): it stays
+        # a health problem, but is restarted and reported again only every POLL_STALL_SECONDS.
+        found.append(problem)
+    else:
+        _sched_acted_at = time.monotonic()
         found.append(problem)
         event("ERROR", "WATCHDOG_SCHEDULER", f"{problem}; restarting it")
         try:
@@ -232,10 +246,18 @@ def stuck_job_hours(app) -> int:
 
 
 def stuck_jobs(app) -> list:
-    """Jobs running longer than JOB_STUCK_HOURS."""
+    """Jobs running longer than JOB_STUCK_HOURS; encrypting or re-keying a drive reads and
+    rewrites all of it (hours on a large drive over USB), so those get LONG_JOB_HOURS."""
+    from app import db
     from app.models import Job
-    limit = datetime.utcnow() - timedelta(hours=stuck_job_hours(app))
-    return Job.query.filter(Job.status == "running", Job.started_at.isnot(None), Job.started_at < limit).all()
+    now = datetime.utcnow()
+    hours = stuck_job_hours(app)
+    normal = now - timedelta(hours=hours)
+    long_ = now - timedelta(hours=max(LONG_JOB_HOURS, hours))
+    return Job.query.filter(
+        Job.status == "running", Job.started_at.isnot(None),
+        db.or_(db.and_(Job.kind.notin_(LONG_JOB_KINDS), Job.started_at < normal),
+               db.and_(Job.kind.in_(LONG_JOB_KINDS), Job.started_at < long_))).all()
 
 
 def _stuck_jobs(app) -> list[str]:
@@ -246,8 +268,14 @@ def _stuck_jobs(app) -> list[str]:
             continue
         _stuck_reported.add(j.id)
         msg = (f"{j.kind} job #{j.id}" + (f" on {j.drive.name}" if j.drive else "")
-               + f" has been running since {j.started_at:%Y-%m-%d %H:%M} UTC; it may be hung "
-               "(a dead USB device or a stuck pg_restore). Cancel it on its job page, or restart 321backup")
+               + f" has been running since {j.started_at:%Y-%m-%d %H:%M} UTC; it may be hung ")
+        if j.kind in LONG_JOB_KINDS:
+            # Killing cryptsetup mid-way loses hours of progress: never suggest a restart.
+            msg += ("(a dead USB device). Check the drive's activity light and the job log before "
+                    "cancelling it; do not restart 321backup while it runs")
+        else:
+            msg += ("(a dead USB device or a stuck pg_restore). Cancel it on its job page, "
+                    "or restart 321backup")
         out.append(msg)
         event("WARNING", "JOB_STUCK", msg, job=j.id)
     return out
@@ -256,7 +284,10 @@ def _stuck_jobs(app) -> list[str]:
 def _loop(app) -> None:
     while not _stop.wait(WATCHDOG_SECONDS):
         try:
-            check_once(app)
+            # event() needs an app context to store its row (else it reaches syslog only);
+            # a fresh one per pass also drops the session each time.
+            with app.app_context():
+                check_once(app)
         except Exception:
             logger.exception("watchdog pass failed")
 

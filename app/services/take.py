@@ -3,7 +3,8 @@
 
 A drive qualifies when it is a registered 321Backup drive in the dock, its identity
 is not in question, SMART does not say it is failing (health.py), it is safe to
-remove (no job using or waiting for it, not mounted), it needs no repair, its last
+remove (no job using or waiting for it, not mounted), no encryption or new master key
+is pending on it (until one finishes only headset's key opens it), it needs no repair, its last
 sync did not fail, pruning is not paused (prune_hold), and its newest night copy is
 good. A chosen drive with another SMART error gets a warning.
 
@@ -35,7 +36,8 @@ def _newest_source_night():
 
 def _job_text(job) -> str:
     return {"sync": "a copy", "scrub": "a verify", "repair": "a repair", "fsck": "a filesystem check",
-            "verify_restore": "a verify restore", "restore": "a restore"}.get(job.kind, f"a {job.kind} job")
+            "verify_restore": "a verify restore", "restore": "a restore", "keys": "a key check",
+            "encrypt": "an encryption", "rekey": "a new master key", "erase": "a crypto-erase"}.get(job.kind, f"a {job.kind} job")
 
 
 def _int(app, key: str, default: int) -> int:
@@ -78,6 +80,14 @@ def _check(app, drive, dev: dict | None, source_newest, mounted: bool, busy_ids:
         return no("not on the pinned dock")
     if kind != "drive":
         return no("not recognised as this drive")
+    if drive.crypt_pending == "encrypt_req":
+        return no("its encryption is scheduled and starts in the dock; wait for it (or cancel it on its page)", True)
+    if drive.crypt_pending:
+        # cryptsetup puts only headset's key on the new master key until it has finished:
+        # the paper recovery passphrase cannot open an off-site copy in this state.
+        what = "encryption" if drive.crypt_pending == "encrypt" else "new master key"
+        return no(f"its {what} has not finished — only headset's key opens it until then; "
+                  "it resumes in the dock", True)
     if drive.smart_passed is False and app.config.get("SMART_ENABLED", True):
         return no("SMART says this SSD is failing — replace this drive; do not rely on it as the off-site copy")
     stale = bool(source_newest and (newest_ok is None or newest_ok < source_newest))

@@ -265,6 +265,10 @@ JOB_STATE = {
     "repair": "repairing (fsck)",
     "initialize": "initializing",
     "eject": "ejecting",
+    "keys": "checking keys",
+    "encrypt": "encrypting",
+    "rekey": "new master key",
+    "erase": "crypto-erasing",
 }
 
 KIND_TEXT = {

@@ -101,6 +101,21 @@ class Drive(db.Model):
     smart_error = db.Column(db.Text)                 # why the last reading failed (cleared by a good one)
     smart_error_at = db.Column(db.DateTime)
     smart_selftest_at = db.Column(db.DateTime)       # last short self-test started from 321Backup
+    # Presence history (app/services/usage.py; one DriveVisit row per stay in the dock).
+    removed_at = db.Column(db.DateTime)              # when it last left the dock (None while in it)
+    away_alerted_at = db.Column(db.DateTime)         # DRIVE_AWAY_LONG sent for the current absence
+    # Automatic retry of a partial/failed sync (sync._after_sync, usage.retry_due).
+    sync_retry_count = db.Column(db.Integer, default=0)  # retries used in the current streak
+    sync_retry_at = db.Column(db.DateTime)           # next automatic retry (None = none planned)
+    sync_retry_reason = db.Column(db.Text)           # why the last sync did not finish
+    # Encryption (app/services/drive_keys.py). No secret is ever stored here.
+    encrypted = db.Column(db.Boolean)                # LUKS2 container (None = not seen yet)
+    key_state = db.Column(db.Text)                   # JSON: key slots found at the last key check
+    key_checked_at = db.Column(db.DateTime)
+    crypt_pending = db.Column(db.String(16))         # "encrypt" | "rekey": run (or resume) on insert; "encrypt_req": requested, not started (cancellable)
+    crypt_error = db.Column(db.Text)                 # last key / encryption failure (cleared by success)
+    master_key_at = db.Column(db.DateTime)           # when its data key (master key) was last made
+    header_backup_at = db.Column(db.DateTime)
 
     nights = db.relationship(
         "DriveNight", back_populates="drive", cascade="all, delete-orphan",
@@ -162,6 +177,13 @@ class Drive(db.Model):
             "last_fsck_at": _iso(self.last_fsck_at),
             "inserted_at": _iso(self.inserted_at),
             "smart": self.smart_dict(),
+            "removed_at": _iso(self.removed_at),
+            "sync_retry": {"count": self.sync_retry_count or 0, "at": _iso(self.sync_retry_at),
+                           "reason": self.sync_retry_reason or None},
+            "encrypted": self.encrypted,
+            "crypt_pending": self.crypt_pending or None,
+            "crypt_error": self.crypt_error or None,
+            "key_checked_at": _iso(self.key_checked_at),
             "night_count": len([n for n in self.nights if n.status == "ok"]),
             "newest_night": _date(max((n.night for n in self.nights if n.status == "ok"), default=None)),
             "oldest_night": _date(min((n.night for n in self.nights if n.status == "ok"), default=None)),
@@ -169,6 +191,40 @@ class Drive(db.Model):
         if include_nights:
             d["nights"] = [n.to_dict() for n in self.nights]
         return d
+
+
+class DriveVisit(db.Model):
+    """One stay of a drive in the dock: from insert to removal (removed_at None = still in).
+    ``away_before_s`` is how long it was out of the dock before this insert (None for its
+    first visit or when the previous removal is not known)."""
+    __tablename__ = "drive_visits"
+    __table_args__ = (db.Index("ix_drive_visits_drive_in", "drive_id", "inserted_at"),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    drive_id = db.Column(db.Integer, db.ForeignKey("drives.id", ondelete="CASCADE"), nullable=False)
+    inserted_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    removed_at = db.Column(db.DateTime)
+    bay = db.Column(db.String(32))
+    away_before_s = db.Column(db.Integer)
+    removal = db.Column(db.String(16))               # safe | unsafe (None while in the dock)
+    removal_detail = db.Column(db.Text)
+
+    drive = db.relationship("Drive", backref=db.backref("visits", cascade="all, delete-orphan",
+                                                        passive_deletes=True, lazy="dynamic"))
+
+    def to_dict(self) -> dict:
+        end = self.removed_at or datetime.utcnow()
+        return {
+            "id": self.id,
+            "drive_id": self.drive_id,
+            "inserted_at": _iso(self.inserted_at),
+            "removed_at": _iso(self.removed_at),
+            "in_dock_s": max(0, int((end - self.inserted_at).total_seconds())) if self.inserted_at else None,
+            "bay": self.bay,
+            "away_before_s": self.away_before_s,
+            "removal": self.removal,
+            "removal_detail": self.removal_detail or "",
+        }
 
 
 class DriveNight(db.Model):
@@ -301,6 +357,8 @@ class SourceNight(db.Model):
 
 class Job(db.Model):
     __tablename__ = "jobs"
+    # Per-drive lookups (status readout, health, usage, Kuma) run on every refresh.
+    __table_args__ = (db.Index("ix_jobs_drive_id", "drive_id", "id"),)
 
     id = db.Column(db.Integer, primary_key=True)
     kind = db.Column(db.String(32), nullable=False, index=True)

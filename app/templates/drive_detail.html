@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% from "_macros.html" import status_badge, ts, smart_badge %}
+{% from "_macros.html" import status_badge, ts, smart_badge, record_badges, retry_note, lock_badge %}
 {% block title %}{{ drive.name }} — 321Backup{% endblock %}
 
 {% block content %}
@@ -18,10 +18,13 @@
     <span class="badge bg-success"><i class="bi bi-hdd-rack me-1"></i>in dock</span>
     {% if drive.safe_to_remove %}<span class="badge bg-success">safe to remove</span>
     {% else %}<span class="badge bg-danger">in use — do not remove</span>{% endif %}
+    {% if drive.usage and drive.usage.in_dock_s is not none %}<span class="small text-secondary">in the dock for {{ drive.usage.in_dock_s | fmt_span }}</span>{% endif %}
   {% else %}
-    <span class="badge bg-secondary"><i class="bi bi-geo-alt me-1"></i>offsite</span>
+    <span class="badge {{ 'bg-warning text-dark' if drive.long_away else 'bg-secondary' }}"><i class="bi bi-geo-alt me-1"></i>offsite{% if drive.away_s is not none %} · out {{ drive.away_s | fmt_span }}{% endif %}</span>
+    {% if drive.long_away %}<span class="badge bg-warning text-dark">not seen in a while</span>{% endif %}
   {% endif %}
   {{ smart_badge(drive.smart) }}
+  {{ lock_badge(drive) }}
   <div class="ms-auto d-flex flex-wrap gap-1">
     <button class="btn btn-sm btn-outline-secondary btn-edit" data-drive-id="{{ drive.id }}"
             data-name="{{ drive.name }}" data-notes="{{ drive.notes }}"><i class="bi bi-pencil me-1"></i>Edit</button>
@@ -73,7 +76,8 @@
           <dt class="col-5 text-secondary fw-normal">Free</dt><dd class="col-7 tabular">{{ drive.free_bytes | fmt_bytes }}</dd>
           <dt class="col-5 text-secondary fw-normal">Reserve</dt><dd class="col-7 tabular">{{ drive.reserve_bytes | fmt_bytes }} ({{ drive.reserve_percent }}%)</dd>
           <dt class="col-5 text-secondary fw-normal">Good nights</dt><dd class="col-7 tabular">{{ drive.night_count }}</dd>
-          <dt class="col-5 text-secondary fw-normal">Last sync</dt><dd class="col-7">{{ ts(drive.last_sync_at) }} {% if drive.last_sync_status %}{{ status_badge(drive.last_sync_status) }}{% endif %}</dd>
+          <dt class="col-5 text-secondary fw-normal">Last sync</dt><dd class="col-7">{{ ts(drive.last_sync_at) }} {% if drive.last_sync_status %}{{ status_badge(drive.last_sync_status) }}{% endif %}{{ retry_note(drive) }}
+            {% if drive.sync_retry and drive.sync_retry.reason and drive.last_sync_status in ('partial', 'failed') %}<div class="small text-secondary text-break">{{ drive.sync_retry.reason[:300] }}</div>{% endif %}</dd>
           <dt class="col-5 text-secondary fw-normal">Last verify</dt><dd class="col-7">{{ ts(drive.last_scrub_at) }}</dd>
         </dl>
         {% if drive.unsafe_removal_at %}
@@ -144,6 +148,103 @@
   </div>
 </div>
 
+{% set u = drive.usage %}
+{% if u %}
+<div class="row g-3 mb-3">
+  <div class="col-lg-5">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-award me-1"></i><strong>Track record</strong></div>
+      <div class="card-body small">
+        <div class="mb-2">{{ record_badges(u) }}</div>
+        <dl class="row mb-0">
+          <dt class="col-6 text-secondary fw-normal">{% if drive.present %}In the dock since{% else %}Out of the dock since{% endif %}</dt>
+          <dd class="col-6">{% if drive.present %}{{ ts(u.in_dock_since) }}{% else %}{{ ts(u.away_since) }}{% if u.away_s is not none %}<div class="text-secondary">{{ u.away_s | fmt_span }}</div>{% endif %}{% endif %}</dd>
+          <dt class="col-6 text-secondary fw-normal">Times in the dock</dt><dd class="col-6 tabular">{{ u.visits }}</dd>
+          <dt class="col-6 text-secondary fw-normal">Typical trip offsite</dt><dd class="col-6">{{ u.avg_trip_s | fmt_span }}{% if u.longest_trip_s %} <span class="text-secondary">(longest {{ u.longest_trip_s | fmt_span }})</span>{% endif %}</dd>
+          <dt class="col-6 text-secondary fw-normal">Pulled while in use</dt><dd class="col-6 tabular">{{ u.unsafe_removals }}</dd>
+          <dt class="col-6 text-secondary fw-normal">Syncs</dt><dd class="col-6 tabular">{{ u.syncs.ok }} ok · {{ u.syncs.failed }} failed</dd>
+          <dt class="col-6 text-secondary fw-normal">File verifies</dt><dd class="col-6 tabular">{{ u.scrubs.ok }} ok · {{ u.scrubs.failed }} failed</dd>
+          {% for key, label, hint in [('test', 'Verify restores (test)', 'weekly or manual verify restore'),
+                                      ('drill', 'Recovery drills', 'recovery restore in suffix mode: nothing replaced'),
+                                      ('real', 'Real recoveries', 'recovery restore in replace mode')] %}
+          {% set r = u.recovery[key] %}
+          <dt class="col-6 text-secondary fw-normal" title="{{ hint }}">{{ label }}</dt>
+          <dd class="col-6">
+            {% if r.ok or r.failed %}
+              <span class="tabular">{{ r.ok }} ok · {{ r.failed }} failed</span>
+              {% if r.last_ok %}<div class="text-secondary">last good {{ ts(r.last_ok, ago=true) }}{% if r.last_ok_job %} (<a href="{{ url_for('main.job_detail', job_id=r.last_ok_job) }}">#{{ r.last_ok_job }}</a>){% endif %}</div>{% endif %}
+            {% else %}<span class="text-secondary">never</span>{% endif %}
+          </dd>
+          {% endfor %}
+        </dl>
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-7">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-exclamation-triangle me-1"></i><strong>Problems with this drive</strong>
+        <span class="small text-secondary ms-1">{{ u.failed_jobs }} failed job(s) in total, {{ u.failed_jobs_30d }} in the last 30 days</span></div>
+      <div class="card-body p-0">
+        <div class="table-responsive">
+          <table class="table table-sm mb-0 align-middle">
+            <tbody>
+            {% for f in u.recent_failures %}
+              <tr>
+                <td><a href="{{ url_for('main.job_detail', job_id=f.job_id) }}">#{{ f.job_id }}</a></td>
+                <td class="small">{{ f.kind }}<div class="text-secondary">{{ f.trigger }}</div></td>
+                <td class="small text-nowrap">{{ ts(f.at, ago=true) }}</td>
+                <td class="small text-break">{{ f.summary[:240] }}</td>
+              </tr>
+            {% else %}
+              <tr><td class="text-secondary small p-3"><i class="bi bi-check-circle text-success me-1"></i>No failed jobs on this drive.</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card tile mb-3">
+  <div class="card-header"><i class="bi bi-clock-history me-1"></i><strong>In and out of the dock</strong>
+    <span class="small text-secondary ms-1">newest first</span></div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-sm table-hover align-middle mb-0">
+        <thead><tr><th>Inserted</th><th>Away before</th><th>Removed</th><th>In the dock</th><th class="d-none d-sm-table-cell">Bay</th><th>Removal</th></tr></thead>
+        <tbody>
+        {% for v in visits %}
+          <tr>
+            <td class="small">{{ ts(v.inserted_at) }}</td>
+            <td class="small">{{ v.away_before_s | fmt_span if v.away_before_s is not none else '—' }}</td>
+            <td class="small">{% if v.removed_at %}{{ ts(v.removed_at) }}{% else %}<span class="text-success">still in the dock</span>{% endif %}</td>
+            <td class="small">{{ v.in_dock_s | fmt_span }}</td>
+            <td class="small d-none d-sm-table-cell">{{ v.bay or '—' }}</td>
+            <td class="small">{% if v.removal == 'unsafe' %}<span class="badge bg-danger" title="{{ v.removal_detail }}">while in use</span>{% elif v.removal == 'safe' %}<span class="badge bg-success">safe</span>{% else %}—{% endif %}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6" class="text-secondary text-center py-3">No history yet: it starts with the next insert or removal.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+{% endif %}
+
+<div class="card tile mb-3" id="keys-card" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}"
+     data-present="{{ '1' if drive.present else '' }}">
+  <div class="card-header d-flex flex-wrap align-items-center gap-2">
+    <span><i class="bi bi-key me-1"></i><strong>Encryption &amp; keys</strong></span>
+    <span id="keys-state"></span>
+    <a class="small ms-auto" href="{{ url_for('main.keys') }}">Keys page</a>
+  </div>
+  <div class="card-body small" id="keys-body">
+    <div class="loader-overlay"><span class="spinner-border spinner-border-sm me-2"></span>Loading keys…</div>
+  </div>
+</div>
+
 <div class="card tile mb-3" id="health-card" data-drive-id="{{ drive.id }}" data-drive-name="{{ drive.name }}">
   <div class="card-header d-flex flex-wrap align-items-center gap-2">
     <span><i class="bi bi-heart-pulse me-1"></i><strong>Health (SMART)</strong></span>
@@ -192,9 +293,11 @@
 </div>
 
 {% include "_drive_edit_modal.html" %}
+{% include "_passphrase_modal.html" %}
 {% endblock %}
 
 {% block extra_js %}
 <script src="{{ url_for('static', filename='js/drives.js') }}"></script>
 <script src="{{ url_for('static', filename='js/health.js') }}"></script>
+<script src="{{ url_for('static', filename='js/keys.js') }}"></script>
 {% endblock %}

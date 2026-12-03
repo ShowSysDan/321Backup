@@ -74,6 +74,13 @@ class DeviceInfo:
     vendor: str = ""            # lsblk VENDOR (USB bridge / SSD vendor)
     by_path: str | None = None  # /dev/disk/by-path link name of the disk (sim: the "bay" file)
     by_id: str | None = None    # /dev/disk/by-id link name of the disk (prefers usb-*/wwn-*)
+    crypt_path: str | None = None  # the opened LUKS mapping (/dev/mapper/321b-<uuid>) while unlocked
+
+    @property
+    def encrypted(self) -> bool:
+        """The partition is a LUKS2 container (its fs_uuid/fs_label are the container's,
+        which 321Backup makes equal to those of the ext4 inside)."""
+        return (self.fs_type or "").lower() == "crypto_luks"
 
     @property
     def is_321(self) -> bool:
@@ -96,6 +103,7 @@ class DeviceInfo:
     def to_dict(self) -> dict:
         d = asdict(self)
         d["is_321"] = self.is_321
+        d["encrypted"] = self.encrypted
         return d
 
 
@@ -121,9 +129,12 @@ class DriveBackend(ABC):
         """Unmount whatever is mounted at mount_path (used when the device itself vanished)."""
 
     @abstractmethod
-    def initialize(self, dev: DeviceInfo, name: str, erase_foreign: bool = False) -> None:
+    def initialize(self, dev: DeviceInfo, name: str, erase_foreign: bool = False,
+                   encrypt: bool = False) -> None:
         """DESTROY everything on dev: one GPT partition, ext4 labelled 321B-<name>,
-        root owned by the service user. Leaves the drive unmounted.
+        root owned by the service user. Leaves the drive unmounted. With ``encrypt`` the
+        partition is a LUKS2 container (headset's key + the recovery passphrase) holding
+        that ext4, with the same UUID and label.
 
         Without ``erase_foreign`` the device must really be empty (no signature, first
         and last MiB zero, checked as root by the helper); the app only passes True
@@ -159,6 +170,75 @@ class DriveBackend(ABC):
         """Start the drive's own short self-test (runs inside the SSD, changes no data).
         Returns smartctl's message. Raises DriveError when it could not be started."""
         raise DriveError(f"SMART self-tests are not available with the {self.name} backend")
+
+    # ── encryption (LUKS2) ────────────────────────────────────────────────
+    # Secrets never pass through these calls except a passphrase the person just typed
+    # or the app just generated (``passphrase``). "headset", "prev" and "recovery" name
+    # the keys stored on headset (root-only); the backend uses them itself.
+
+    def _no_crypto(self):
+        raise DriveError(f"encryption is not available with the {self.name} backend")
+
+    def keystore_status(self) -> dict:
+        """{"cryptsetup": version, "headset"|"prev"|"recovery": {"id","created"} | None,
+        "problem": str}. No secrets."""
+        self._no_crypto()
+
+    def keystore_init(self) -> str:
+        self._no_crypto()
+
+    def keystore_rotate(self) -> str:
+        self._no_crypto()
+
+    def keystore_forget_prev(self) -> str:
+        self._no_crypto()
+
+    def recovery_set(self, passphrase: str, rid: str) -> str:
+        self._no_crypto()
+
+    def luks_dump(self, dev: DeviceInfo) -> dict:
+        """{"uuid", "label", "keyslots": [slot numbers], "tokens": {id: token},
+        "reencrypt": bool}."""
+        self._no_crypto()
+
+    def luks_test(self, dev: DeviceInfo, secret: str, passphrase: str | None = None,
+                  slot: int | None = None) -> int | None:
+        """The key slot ``secret`` ("headset" | "prev" | "recovery" | "stdin" with
+        ``passphrase``) opens, or None."""
+        self._no_crypto()
+
+    def luks_add(self, dev: DeviceInfo, auth: str, new: str, role: str, tag: str, label: str = "",
+                 passphrase: str | None = None) -> int:
+        """Add a key slot for ``new`` ("headset" | "recovery" | "stdin"), authorised by
+        ``auth``; record a 321backup token (role, tag, label). Returns the slot."""
+        self._no_crypto()
+
+    def luks_kill(self, dev: DeviceInfo, slot: int) -> None:
+        """Remove one key slot. Refused when headset's key and the recovery passphrase
+        would no longer open the drive."""
+        self._no_crypto()
+
+    def luks_retag(self, dev: DeviceInfo, slot: int, role: str, tag: str, label: str = "") -> None:
+        self._no_crypto()
+
+    def header_backup(self, dev: DeviceInfo) -> str:
+        self._no_crypto()
+
+    def encrypt(self, dev: DeviceInfo, cancel=None) -> str:
+        """Encrypt the 321B ext4 filesystem IN PLACE (or resume an interrupted encryption);
+        both stored keys are on it afterwards. Keeps the UUID and label. ``cancel`` is a
+        zero-argument callable that is true once the job was cancelled: the encryption then
+        stops at a safe point, stays pending (resumable) and DriveError is raised."""
+        self._no_crypto()
+
+    def reencrypt(self, dev: DeviceInfo, slot: int, cancel=None) -> str:
+        """New master key (or resume): only headset's slot ``slot`` survives; the recovery
+        passphrase is added again. ``cancel``: as for encrypt()."""
+        self._no_crypto()
+
+    def crypto_erase(self, dev: DeviceInfo, uuid: str) -> str:
+        """Destroy every key slot and the header backup: the data is gone for good."""
+        self._no_crypto()
 
     def statvfs(self, mount_path: str) -> tuple[int, int]:
         """(fs_total_bytes, fs_free_bytes) for the filesystem mounted at mount_path.

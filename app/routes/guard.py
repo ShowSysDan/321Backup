@@ -8,7 +8,8 @@ changes settings:
      name in ``Host``. Only names in TRUSTED_HOSTS are served (400 otherwise).
      TRUSTED_HOSTS (env, comma-separated; ``*`` disables the check) defaults to
      localhost, 127.0.0.1, ::1, this machine's host name / FQDN and its own IP
-     addresses.
+     addresses. Those are looked up again (at most once a minute) when an
+     unknown Host arrives, so a new DHCP address works without a restart.
   2. JSON-only writes. Every POST/PUT/PATCH/DELETE under /api must send
      ``Content-Type: application/json``: a cross-origin form cannot send that
      without a CORS preflight, which we never answer. Same rule as Leash.
@@ -25,6 +26,8 @@ import ipaddress
 import logging
 import os
 import socket
+import threading
+import time
 from urllib.parse import urlsplit
 
 from flask import jsonify, request
@@ -32,6 +35,8 @@ from flask import jsonify, request
 logger = logging.getLogger(__name__)
 
 _STATE_CHANGING = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+LOCAL_REFRESH_SECONDS = 60
+_MAX_LOGGED_HOSTS = 50
 
 
 def _local_addresses() -> set[str]:
@@ -58,6 +63,14 @@ def _local_addresses() -> set[str]:
 
 def trusted_hosts(app) -> set[str] | None:
     """The allowlist (lower-case host names / IPs), or None when the check is disabled."""
+    items = _configured_hosts(app)
+    if items is None:
+        return None
+    return items | _local_addresses()
+
+
+def _configured_hosts(app) -> set[str] | None:
+    """TRUSTED_HOSTS as a set (None for ``*``)."""
     raw = app.config.get("TRUSTED_HOSTS")
     if raw is None:
         raw = os.environ.get("TRUSTED_HOSTS", "")
@@ -68,7 +81,7 @@ def trusted_hosts(app) -> set[str] | None:
     items = [i.strip().lower() for i in items if i.strip()]
     if "*" in items:
         return None
-    return set(items) | _local_addresses()
+    return set(items)
 
 
 def _host_only(value: str) -> str:
@@ -93,17 +106,56 @@ def _url_host(url: str) -> str | None:
         return None
 
 
+class _Trusted:
+    """The allowlist, with this machine's own names and addresses re-read lazily: the
+    service runs for months and its DHCP address can change. An unknown host costs at
+    most one lookup per LOCAL_REFRESH_SECONDS, whoever sends it."""
+
+    def __init__(self, configured: set[str]):
+        self.configured = configured
+        self.hosts = configured | _local_addresses()
+        self.checked = time.monotonic()
+        self.lock = threading.Lock()
+        self.logged: set[str] = set()
+
+    def __contains__(self, host) -> bool:
+        if host in self.hosts:
+            return True
+        with self.lock:
+            now = time.monotonic()
+            if now - self.checked >= LOCAL_REFRESH_SECONDS:
+                self.checked = now
+                # Only grows: a lookup during a DNS hiccup returns fewer names, and that
+                # must not lock out users of a name that worked a minute ago.
+                hosts = self.hosts | self.configured | _local_addresses()
+                if hosts != self.hosts:
+                    logger.info("guard: this machine has new addresses; trusted hosts now %s",
+                                ", ".join(sorted(hosts)))
+                self.hosts = hosts
+            return host in self.hosts
+
+    def rejected(self, host: str) -> None:
+        with self.lock:
+            if host in self.logged or len(self.logged) >= _MAX_LOGGED_HOSTS:
+                return
+            self.logged.add(host)
+        logger.warning("guard: refused untrusted Host %r (not in TRUSTED_HOSTS or this machine's addresses)",
+                       host[:100])
+
+
 def init_guard(app) -> None:
-    allowed = trusted_hosts(app)
+    configured = _configured_hosts(app)
+    allowed = None if configured is None else _Trusted(configured)
     if allowed is None:
         logger.warning("guard: TRUSTED_HOSTS=* — Host header check disabled")
     else:
-        logger.info("guard: trusted hosts %s", ", ".join(sorted(allowed)))
+        logger.info("guard: trusted hosts %s", ", ".join(sorted(allowed.hosts)))
 
     @app.before_request
     def _guard():
         path = request.path or ""
         if allowed is not None and _host_only(request.host) not in allowed:
+            allowed.rejected(_host_only(request.host))
             return jsonify({"error": "Untrusted Host header; add this name to TRUSTED_HOSTS in .env"}), 400
         if not path.startswith("/api/"):
             return None

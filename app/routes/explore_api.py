@@ -39,7 +39,10 @@ logger = logging.getLogger(__name__)
 
 explore_bp = Blueprint("explore", __name__)
 
-TOC_CACHE_SIZE = 64
+TOC_CACHE_SIZE = 16
+# A parsed TOC costs about 375 bytes per entry: bound the cache by entries as well, so a
+# few very large schemas cannot keep hundreds of MB alive for the life of the process.
+TOC_CACHE_MAX_ENTRIES = 200_000
 _toc_cache: "OrderedDict[tuple, dict]" = OrderedDict()
 _cache_lock = threading.Lock()
 _FILENAME_BAD = re.compile(r"[^A-Za-z0-9._-]+")
@@ -129,8 +132,12 @@ def cached_toc(app, dump_path: str) -> dict:
     result = pgtools.toc(app, real)
     with _cache_lock:
         _toc_cache[key] = result
-        while len(_toc_cache) > TOC_CACHE_SIZE:
-            _toc_cache.popitem(last=False)
+        _toc_cache.move_to_end(key)
+        total = sum(len(v.get("entries") or ()) for v in _toc_cache.values())
+        # The newest result is always kept, so the current request still benefits.
+        while len(_toc_cache) > 1 and (len(_toc_cache) > TOC_CACHE_SIZE or total > TOC_CACHE_MAX_ENTRIES):
+            _, old = _toc_cache.popitem(last=False)
+            total -= len(old.get("entries") or ())
     return result
 
 
@@ -188,10 +195,14 @@ def _explore_error(exc: _ExploreError):
 
 # At most this many pg_restore processes run for the explorer at once (headset has
 # 4 GB RAM and gunicorn 8 threads); more requests get 429. A CSV export holds its
-# slot (and the drive mount) until it has finished, but never longer than
+# slot (and the drive mount) until it has finished, but never longer than about
 # CSV_MAX_SECONDS: a slow or stalled reader cannot keep an SSD mounted all day.
+# gunicorn's gthread worker writes the response with a blocking socket and no timeout,
+# so the limit has to be on the socket itself (a check between chunks never runs while
+# a write to a reader that stopped reading is blocked).
 EXPLORE_SLOTS = 2
 CSV_MAX_SECONDS = 1800
+CSV_SEND_TIMEOUT = 120         # one write that makes no progress for this long ends the download
 _slots = threading.BoundedSemaphore(EXPLORE_SLOTS)
 
 
@@ -358,15 +369,32 @@ def csv_export():
         release()
         raise
 
+    sock = request.environ.get("gunicorn.socket")
+    deadline = time.monotonic() + CSV_MAX_SECONDS
+
+    def arm() -> None:
+        """Bound the next write: a blocked send raises socket.timeout, gunicorn closes this
+        generator (→ release()) and drops the connection. Reset by gunicorn for the next
+        request on a kept-alive connection."""
+        left = deadline - time.monotonic()
+        if left <= 0:
+            logger.warning("CSV export of %s.%s stopped after %d s", schema, table, CSV_MAX_SECONDS)
+            # Raise, not return: a cleanly ended response would look like a complete CSV.
+            # gunicorn then never sends the final chunk and the browser reports a failed download.
+            raise RuntimeError(f"CSV export exceeded {CSV_MAX_SECONDS} s; the download was cut off")
+        if sock is not None:
+            try:
+                sock.settimeout(max(1.0, min(CSV_SEND_TIMEOUT, left)))
+            except OSError:
+                pass
+
     def stream():
-        started = time.monotonic()
         try:
             if first:
+                arm()
                 yield first
             for chunk in gen:
-                if time.monotonic() - started > CSV_MAX_SECONDS:
-                    logger.warning("CSV export of %s.%s stopped after %d s", schema, table, CSV_MAX_SECONDS)
-                    break
+                arm()
                 yield chunk
         finally:
             release()

@@ -54,6 +54,7 @@ working while the test cluster is broken or being rebuilt.
 * [Daily operation](#daily-operation)
 * [Finding a drive: Identify and Which drive do I take?](#finding-a-drive-identify-and-which-drive-do-i-take)
 * [Drive health (SMART)](#drive-health-smart)
+* [Encryption and keys](#encryption-and-keys)
 * [Status readout over SSH](#status-readout-over-ssh)
 * [Patch the 02:00 refresh script](#patch-the-0200-refresh-script)
 * [Weekly verify restore](#weekly-verify-restore)
@@ -77,7 +78,9 @@ working while the test cluster is broken or being rebuilt.
   with `sudo` rights for your account.
 * Python 3.10 or newer with `python3-venv`.
 * `util-linux`, `e2fsprogs` (`mkfs.ext4`, `e2fsck`, `debugfs`), `gdisk` (or `parted`),
-  `udev`, `smartmontools` 7.x (`smartctl`, for [drive health](#drive-health-smart)). `acl` (`setfacl`) is recommended: `install.sh` uses it to give you read access
+  `udev`, `smartmontools` 7.x (`smartctl`, for [drive health](#drive-health-smart)), and
+  `cryptsetup-bin` 2.4 or newer (for [encrypted drives](#encryption-and-keys); Debian 13
+  ships 2.7). `acl` (`setfacl`) is recommended: `install.sh` uses it to give you read access
   to the dumps.
 * PostgreSQL 17 with the local test cluster (client programs in
   `/usr/lib/postgresql/17/bin`), and peer authentication for local socket connections
@@ -86,7 +89,7 @@ working while the test cluster is broken or being rebuilt.
 * The Blackmagic dock on a USB port, and one or more SSDs for it.
 
 ```bash
-sudo apt install python3 python3-venv sudo util-linux e2fsprogs gdisk udev smartmontools acl git
+sudo apt install python3 python3-venv sudo util-linux e2fsprogs gdisk udev smartmontools cryptsetup-bin acl git
 ```
 
 ---
@@ -289,6 +292,24 @@ repaired automatically; see [Troubleshooting](#troubleshooting).
 
 Jobs run **one at a time**. A job queued behind a long copy is waiting, not stuck.
 
+**Where each drive has been.** Every insert and removal is recorded. The event says how
+long the drive was away or in the dock (`DRIVE_INSERTED drive=Blue-1 away_s=281520 Blue-1
+inserted (bay 2) after 3 days 6 hours away`). The **Drives** page shows how long each drive
+has been out, and marks a drive **not seen in a while** once it has been away longer than
+`DRIVE_AWAY_WARN_DAYS` (14; one WARNING `DRIVE_AWAY_LONG` per absence). Each drive's page
+has its **track record**: syncs and file checks, verify restores (test), recovery drills
+(suffix restores, nothing replaced) and real recoveries (replace restores) it was the
+source of, its failed jobs, and an **In and out of the dock** table.
+
+**Unfinished syncs are retried.** A sync that ends `partial` or `failed` (a copy or verify
+failed, a night changed on headset, the drive could not be mounted) is tried again
+automatically after 2, 4, 8, … minutes (at most 60 between tries) until the drive is up
+to date, up to `SYNC_RETRY_MAX` (10) times in a row. Syslog gets WARNING
+`SYNC_RETRY_SCHEDULED` for each retry, INFO `SYNC_RECOVERED` when it catches up and ERROR
+`SYNC_RETRY_GAVE_UP` (plus a banner) when it stops trying. The next daily sync, a
+re-insert or **Sync now** starts a new round. A night that simply does not fit is not
+retried: that needs more room, not another try.
+
 More detail (status meanings, Kuma messages, manual repairs):
 [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
@@ -450,6 +471,119 @@ only the short self-test.
 forecast), `POST /api/drives/<id>/health/read`, `POST /api/drives/<id>/health/selftest`,
 `POST /api/devices/health/read` (`{"device_key": ...}`, any dock disk); `/api/devices`
 and `/api/status` carry a `smart` summary per device.
+
+---
+
+## Encryption and keys
+
+The SSDs leave the building, so 321Backup encrypts them (LUKS2, AES-XTS, the Linux
+standard). A drive that is lost or stolen is unreadable without a key. Everything is done
+on the **Keys** page and on each drive's page.
+
+### The keys
+
+| Key | What it is | Where it lives | Used for |
+|-----|------------|----------------|----------|
+| **headset's key** | 64 random bytes | `/etc/321backup/keys/headset.key`, root only (0400). The web app never sees it. | every copy, verify and restore, automatically |
+| **recovery passphrase** | `XXXX-XXXX-XXXX-XXXX-XXXX-XXXX` (120 bits), one for all drives | on paper, with you; also root-only on headset | opening a drive **without headset** (any Linux computer) |
+| **personal key** (optional) | a passphrase for one drive | on paper | handing one drive to someone |
+
+Each key sits in its own *key slot* on the drive. The slots all unlock the same
+**master key**, which is what really encrypts the data. That is why a key can be added,
+replaced or removed in a second without rewriting the drive.
+
+### Setting it up
+
+1. `install.sh` checks that `cryptsetup` is installed and creates headset's key.
+2. Open **Keys** → **Make the recovery passphrase**. Write it down, then type its last
+   group to confirm. It is shown **once**.
+3. New SSDs are now initialized encrypted (setting `ENCRYPT_NEW_DRIVES`, on by default).
+   Existing drives: **Encrypt in place** on the drive's page. The backups stay on the
+   drive. The whole SSD is read and rewritten, which takes hours for a large one, and
+   nothing else uses the drive meanwhile. If it is interrupted (power, unplugged), it
+   resumes the next time the drive is in the dock. The drive keeps its name, its UUID and
+   its mount folder.
+
+A drive is never encrypted unless the recovery passphrase is set, so a drive never
+depends on headset alone.
+
+### What happens on every insert
+
+Before the copy, a **key check** runs on each encrypted drive. It:
+
+* adds headset's current key and the current recovery passphrase if either is missing,
+* removes keys that were replaced,
+* saves a header backup to `/etc/321backup/luks-headers/<uuid>.img` (root only),
+* records the slots (no secrets) shown on the drive page and on Keys.
+
+### Changing keys
+
+* **New recovery passphrase** (lost the paper, or someone left): drives in the dock get it
+  at once, the others when they come back. The old passphrase is removed from each drive
+  at that moment, so keep the old paper copy until every drive has been back (Keys shows
+  which ones still need updating).
+* **Replace headset's key**: the same, but automatic. The previous key is kept so that
+  drives that are away can be moved to the new one when they come back. Delete it on
+  Keys when every drive has the new key.
+* **Personal key**: drive page → *Add personal key*. It is shown once. *Remove* deletes
+  it from the drive.
+* **New master key** (drive page): every block is decrypted and encrypted again with a new
+  master key, in place (hours, resumable, the backups stay). You only need it if an old
+  copy of the drive's header with a key you no longer trust may exist. **Personal keys
+  are removed**; headset's key and the recovery passphrase are added back.
+* **Crypto-erase** (drive page): every key slot is destroyed in seconds. The data on the
+  SSD can never be read again. Use it before retiring or handing over a drive.
+  Crypto-erase and the new master key ask you to type the drive's name.
+* **Cancel**: an encryption or new master key in progress can be cancelled on its job
+  page. It stops at a safe point and resumes when started again or next docked (a
+  filesystem shrink at the start of an encryption is always finished first). An
+  encryption requested for a drive that is away can be cancelled before it starts.
+* **Until a new master key or an encryption has finished, only headset's key opens the
+  drive** (cryptsetup cannot carry the recovery passphrase through it). Such a drive is
+  marked *re-keying* / *encrypting* and is never suggested in *Which drive do I take?*.
+  Let it finish (dock it) before taking it offsite.
+* Passphrase slots use argon2id with 256 MiB of memory. Slots made by an earlier version
+  use 1 GiB; they still work, and are replaced with 256 MiB ones when added again.
+
+**Test a passphrase** on Keys tells you which slot of a docked drive a passphrase opens.
+Nothing is changed.
+
+### Opening a drive without headset
+
+On any Linux computer with `cryptsetup`:
+
+```bash
+sudo cryptsetup open /dev/sdX1 backup
+```
+
+```bash
+sudo mount -o ro /dev/mapper/backup /mnt
+```
+
+Type the recovery passphrase (or a personal key) when asked. The nights are under
+`/mnt/321backup/nights/`. When you are done:
+
+```bash
+sudo umount /mnt && sudo cryptsetup close backup
+```
+
+### Good to know
+
+* **There is no login.** Anyone who can open the web UI can add a key to a drive, replace
+  keys or crypto-erase a drive. Passphrases shown on the page travel over plain HTTP.
+  Limit port 5321 (see [Security notes](#security-notes)), and close the page once the
+  passphrase is on paper.
+* Passphrases the app generates exist only in the response and, until you confirm them,
+  in memory (15 minutes at most). They are never logged, written to the database, sent
+  to syslog or put into events.
+* The recovery passphrase is also stored root-only on headset, so drives that were away
+  get a new one automatically. This adds no exposure: root on headset can already open
+  every drive with headset's key.
+* A drive whose keys none of the stored keys open (for example one encrypted elsewhere)
+  is reported (ERROR `DRIVE_KEYS_PROBLEM`) and not used.
+* Events: `KEYS_RECOVERY_CHANGED`, `KEYS_HEADSET_ROTATED`, `KEYS_PREV_FORGOTTEN`,
+  `DRIVE_KEYS_UPDATED`, `DRIVE_KEY_ADDED`, `DRIVE_KEY_REMOVED`, `DRIVE_ENCRYPTED`,
+  `DRIVE_REKEYED`, `DRIVE_CRYPTO_ERASED`, `DRIVE_KEYS_PROBLEM`.
 
 ---
 
@@ -929,6 +1063,9 @@ the original. To go back to the original anyway:
   sudoers line. The helper checks every argument, only acts on USB disks (and only on
   the pinned dock if a pin is set), only mounts `321B-*` ext4 filesystems at
   `/mnt/321backup/<uuid>`, and logs every action (`journalctl -t 321backup-helper`).
+* **Drive keys** stay root-only in `/etc/321backup/keys`. The web app asks the helper to
+  use them and never reads them. Without a login, though, anyone who can reach the web UI
+  can add keys to a drive or crypto-erase it ([Encryption and keys](#encryption-and-keys)).
 * Anyone who can log in as that user can use the helper and the PostgreSQL superuser
   role on the test cluster. Treat the account accordingly.
 * **Trade-off of running as your own account.** Because there is no login, any flaw that
@@ -956,9 +1093,10 @@ stored in the app database. Defaults in brackets.
 | Group | Settings |
 |---|---|
 | Source | `SOURCE_ROOT` [.env] (/home/pgbackups) · `REFRESH_LOG` [.env] (/var/log/pg-refresh.log) · `REQUIRE_REFRESH_DONE` (on: copy only nights logged `=== refresh done` with no `ERROR:`) · `PG_BIN_DIR` [.env] (/usr/lib/postgresql/17/bin) |
-| Drives | `DRIVE_BACKEND` [.env] (linux) · `SIM_DRIVE_ROOT` [.env] · `MOUNT_ROOT` [.env] (/mnt/321backup, fixed for linux) · `DRIVE_TRANSPORTS` [.env] (usb only) · `DRIVE_EXCLUDE` [.env] · `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (dock pin, in helper.conf) · `DRIVE_POLL_SECONDS` (10) · `INSERT_SETTLE_SECONDS` (30) · `RESERVE_PERCENT` (10) · `IDENTIFY_SECONDS` (30, 1–300) · `IDENTIFY_ON_MS` (500, 100–5000) · `IDENTIFY_OFF_MS` (3000, 100–5000) · `FULL_READ_VERIFY` [.env] (on; a banner shows while it is off) |
+| Drives | `DRIVE_BACKEND` [.env] (linux) · `SIM_DRIVE_ROOT` [.env] · `MOUNT_ROOT` [.env] (/mnt/321backup, fixed for linux) · `DRIVE_TRANSPORTS` [.env] (usb only) · `DRIVE_EXCLUDE` [.env] · `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (dock pin, in helper.conf) · `DRIVE_POLL_SECONDS` (10) · `INSERT_SETTLE_SECONDS` (30) · `RESERVE_PERCENT` (10) · `DRIVE_AWAY_WARN_DAYS` (14, 0 = off) · `IDENTIFY_SECONDS` (30, 1–300) · `IDENTIFY_ON_MS` (500, 100–5000) · `IDENTIFY_OFF_MS` (3000, 100–5000) · `FULL_READ_VERIFY` [.env] (on; a banner shows while it is off) |
 | Drive health | `SMART_ENABLED` (on) · `SMART_DAILY_TIME` (06:15) · `SMART_TEMP_WARN_C` (60, 30–90) · `SMART_WEAR_WARN_PCT` (80, 1–99; 95 % is always an error) · `SMART_RATED_TBW` (0 = by model; 870 EVO 500GB: 300) |
-| Schedule | `DAILY_SYNC_TIME` (03:30) · `SYNC_ON_INSERT` (on) · `JOB_STUCK_HOURS` (6) · `SCRUB_INTERVAL_DAYS` (30) |
+| Encryption | `ENCRYPT_NEW_DRIVES` (on; only once a recovery passphrase is set) |
+| Schedule | `DAILY_SYNC_TIME` (03:30) · `SYNC_ON_INSERT` (on) · `SYNC_RETRY_ENABLED` (on) · `SYNC_RETRY_MAX` (10) · `SYNC_RETRY_MINUTES` (2) · `JOB_STUCK_HOURS` (6) · `SCRUB_INTERVAL_DAYS` (30) |
 | Verify Restore | `VERIFY_ENABLED` (on) · `VERIFY_DAY` (sun) · `VERIFY_TIME` (23:00) · `VERIFY_MAX_AGE_HOURS` (24) · `VERIFY_MODE` (sidebyside) · `VERIFY_KEEP_DBS` (off) · `VERIFY_SIZE_TOLERANCE_PCT` (10) · `RESTORE_JOBS` (2) · `LOCAL_PG_HOST` [.env] (empty = Unix socket) · `LOCAL_PG_PORT` [.env] (5432) · `LOCAL_PG_USER` [.env] (set to your user by install.sh; empty = the service user's name) · `HOLD_FLAG_PATH` [.env] (/var/lib/321backup/hold-refresh) |
 | Syslog | `SYSLOG_ENABLED` (on) · `SYSLOG_HOST` [.env] (10.201.2.102) · `SYSLOG_PORT` [.env] (514) · `SYSLOG_PROTOCOL` (udp) · `SYSLOG_FACILITY` (local0) · `SYSLOG_TAG` (321backup) · `SYSLOG_FORMAT` (rfc5424) |
 | Uptime Kuma | `KUMA_PUSH_URL` [.env] (empty = off) · `KUMA_HEARTBEAT_MINUTES` (5) · `KUMA_STALE_HOURS` (30) |

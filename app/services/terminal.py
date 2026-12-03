@@ -62,6 +62,7 @@ CHANNELS_PER_CONNECTION = 2          # sessions (channels) on one connection at 
 PAUSE_SECONDS = 60                   # a paused log panel resumes by itself after this
 LISTEN_RETRY_SECONDS = 120           # port in use at start (a gunicorn reload): keep trying this long
 RESTART_SECONDS = 300                # the watchdog restarts a readout that is off at most this often
+REPORT_AGAIN_SECONDS = 86400         # the same start failure is persisted as an event at most this often
 LOG_EVERY_SECONDS = 60               # per-client warnings are logged at most this often
 ACCEPT_ENV = ("LANG", "LC_ALL", "LC_CTYPE")
 ASCII_TERMS = frozenset({"dumb", "vt52", "vt100", "vt102", "vt220", "unknown"})
@@ -150,6 +151,7 @@ class StatusServer:
         self.listen_retry_seconds = max(0.0, float(listen_retry_seconds))
         self.per_ip = max(1, int(per_ip))
         self.retrying = False           # the port was in use; trying again (listen_retry_seconds)
+        self._repeat = False            # this start failed the same way as one already reported
         self.was_running = False
         self.stopping = False
         self._retry_task = None
@@ -255,9 +257,20 @@ class StatusServer:
             self.port = None
 
     def _fail(self, message: str, retry: bool = False, quiet: bool = False) -> bool:
+        global _reported
         self.error = message
         if quiet:                       # a retry: reported once already
             return False
+        # Each watchdog restart is a new StatusServer: without this, a port that stays taken
+        # would persist an ERROR event every RESTART_SECONDS and push real events out of the
+        # trimmed event table. The alert banner (problem()) shows the ongoing condition.
+        now = time.monotonic()
+        if (_reported is not None and _reported[0] == message
+                and now - _reported[1] < REPORT_AGAIN_SECONDS):
+            self._repeat = True
+            logger.info("status readout over SSH is still off: %s", message)
+            return False
+        _reported = (message, now)
         if retry:
             message += f"; trying again for {int(self.listen_retry_seconds)} s"
         logger.error("status readout over SSH is OFF: %s (the rest of 321Backup keeps running)", message)
@@ -278,8 +291,9 @@ class StatusServer:
                 self._event_sync("INFO", "TERMINAL_LISTENING",
                                  f"status readout over SSH is listening again on port {self.port}", True)
                 return True
-        logger.error("status readout over SSH is OFF: %s (gave up after %d s)", self.error,
-                     int(self.listen_retry_seconds))
+        logger.log(logging.INFO if self._repeat else logging.ERROR,
+                   "status readout over SSH is OFF: %s (gave up after %d s)", self.error,
+                   int(self.listen_retry_seconds))
         return False
 
     async def _listen(self, quiet: bool = False) -> bool:
@@ -333,6 +347,7 @@ class StatusServer:
         self._session_cls, self._busy_cls = session_cls, busy_cls
         self.port = self._acceptor.get_port()
         self.error = None
+        _clear_reported()               # a later failure is news again
         self.was_running = True
         self._start_refresh()
         logger.info("status readout over SSH on %s:%d (no password, read-only) - connect with: "
@@ -872,6 +887,12 @@ _lock = threading.Lock()
 _atexit = False
 _wanted = None                  # the app, while the readout should be running (TERMINAL_SSH_PORT > 0)
 _last_attempt = 0.0
+_reported: tuple | None = None  # (message, monotonic time) of the last persisted start failure
+
+
+def _clear_reported() -> None:
+    global _reported
+    _reported = None
 
 
 def host_key_path(app) -> str:
@@ -924,6 +945,7 @@ def stop() -> None:
     with _lock:
         srv, _server = _server, None
         _wanted = None
+        _clear_reported()
     if srv is not None:
         srv.stop()
 

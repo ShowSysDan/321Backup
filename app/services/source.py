@@ -118,10 +118,28 @@ def parse_refresh_log_text(text: str) -> dict[str, str]:
     return result
 
 
+# path → ((st_ino, st_size, st_mtime_ns, st_ctime_ns), parsed). The log is read on every
+# page render, health check and SSH readout refresh; it only changes a few times a night.
+_log_cache: dict[str, tuple[tuple, dict[str, str]]] = {}
+
+
 def parse_refresh_log(path: str) -> dict[str, str]:
-    """Parse the refresh log at ``path`` (plain or gzip). Missing/unreadable → {}."""
+    """Parse the refresh log at ``path`` (plain or gzip). Missing/unreadable → {}.
+    The result is cached until the file's inode, size or mtime changes."""
+    try:
+        st = os.stat(path)
+        key = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    except OSError:
+        _log_cache.pop(path, None)
+        return {}
+    hit = _log_cache.get(path)
+    if hit is not None and hit[0] == key:
+        return dict(hit[1])
     text = _read_log_text(path)
-    return parse_refresh_log_text(text) if text else {}
+    res = parse_refresh_log_text(text) if text else {}
+    if text is not None:            # an unreadable file is retried on the next call
+        _log_cache[path] = (key, res)
+    return dict(res)
 
 
 def refresh_log_statuses(app) -> dict[str, str]:

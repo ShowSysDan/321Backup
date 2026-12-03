@@ -1,0 +1,160 @@
+{% extends "base.html" %}
+{% from "_macros.html" import ts %}
+{% block title %}Keys — 321Backup{% endblock %}
+
+{% set st = keys.keystore or {} %}
+{% block content %}
+<div class="d-flex flex-wrap align-items-center gap-2 mb-3">
+  <h2 class="mb-0 me-2"><i class="bi bi-key me-2 text-warning"></i>Keys</h2>
+  {% if keys.ready %}<span class="badge bg-success"><i class="bi bi-lock-fill me-1"></i>encryption ready</span>
+  {% else %}<span class="badge bg-warning text-dark">encryption not set up</span>{% endif %}
+  {% if st.cryptsetup %}<span class="small text-secondary">cryptsetup {{ st.cryptsetup }}</span>{% endif %}
+</div>
+
+<div class="alert alert-warning d-flex gap-2 small" role="alert">
+  <i class="bi bi-exclamation-triangle-fill flex-shrink-0 mt-1"></i>
+  <div>
+    <strong>There is no login on 321Backup.</strong> Anyone who can open this page on the network can add a key to a
+    drive, replace keys or <strong>erase a drive for good</strong>. Passphrases shown here travel over plain HTTP:
+    open this page only from a trusted network, and never leave a passphrase on screen.
+  </div>
+</div>
+{% if st.unavailable %}
+<div class="alert alert-danger small py-2"><i class="bi bi-x-octagon me-1"></i>The key store could not be read
+  ({{ st.problem }}). The keys below are <strong>unknown</strong>, not missing: reload this page in a minute.</div>
+{% elif st.problem %}
+<div class="alert alert-danger small py-2"><i class="bi bi-x-octagon me-1"></i>{{ st.problem }}</div>
+{% endif %}
+
+<div class="alert alert-secondary small" role="note">
+  <div class="fw-semibold mb-1"><i class="bi bi-info-circle me-1"></i>How it works</div>
+  Each encrypted SSD can be opened by <strong>headset's key</strong> (a random key that never leaves this computer, used
+  for every copy, verify and restore) and by the <strong>recovery passphrase</strong> (one passphrase for all drives that
+  you keep on paper: it opens any drive on any Linux computer with <code>cryptsetup open</code>, even if headset is
+  gone). A drive pulled from the dock is just scrambled data without one of them. You can add a <strong>personal
+  key</strong> to a single drive on its page. Keys are checked every time a drive comes back to the dock: a new
+  headset key or recovery passphrase is added, replaced ones are removed.
+</div>
+
+<div class="row g-3 mb-3">
+  <div class="col-lg-6">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-cpu me-1"></i><strong>Headset's key</strong></div>
+      <div class="card-body small">
+        {% if st.headset %}
+          <div>Key <code>{{ st.headset.id }}</code>, created {{ ts(st.headset.created) }}. Stored root-only in
+            <code>/etc/321backup/keys</code>; the web app never sees it.</div>
+          {% if st.prev %}
+          <div class="mt-2 text-warning-emphasis"><i class="bi bi-hourglass-split me-1"></i>The previous key
+            <code>{{ st.prev.id }}</code> is kept until every drive has the new one.
+            {% if keys.prev_outstanding %}Still waiting for: <strong>{{ keys.prev_outstanding | join(', ') }}</strong>.
+            {% else %}Every drive has the new key: it can be deleted.{% endif %}</div>
+          {% endif %}
+          <div class="d-flex flex-wrap gap-2 mt-3">
+            <button class="btn btn-sm btn-outline-warning" id="btn-rotate" {% if st.prev or not st.recovery %}disabled{% endif %}
+                    title="{% if not st.recovery %}Set a recovery passphrase first{% elif st.prev %}Delete the previous key first{% else %}Make a new key; drives get it when they are in the dock{% endif %}">
+              <i class="bi bi-arrow-repeat me-1"></i>Replace headset's key</button>
+            {% if st.prev %}
+            <button class="btn btn-sm btn-outline-danger" id="btn-forget-prev"
+                    data-outstanding="{{ keys.prev_outstanding | join(', ') }}">
+              <i class="bi bi-trash me-1"></i>Delete the previous key</button>
+            {% endif %}
+          </div>
+          <div class="form-text">Replace it if you think headset's disk or a backup of it was exposed. Drives that are
+            away keep working: they get the new key through the previous one (or the recovery passphrase) when they
+            come back.</div>
+        {% else %}
+          <p class="mb-2">No key yet. The installer normally creates it.</p>
+          <button class="btn btn-sm btn-primary" id="btn-init"><i class="bi bi-plus-lg me-1"></i>Create headset's key</button>
+        {% endif %}
+      </div>
+    </div>
+  </div>
+  <div class="col-lg-6">
+    <div class="card tile h-100">
+      <div class="card-header"><i class="bi bi-journal-text me-1"></i><strong>Recovery passphrase</strong></div>
+      <div class="card-body small">
+        {% if st.recovery %}
+          <div>Passphrase <code>{{ st.recovery.id }}</code>, set {{ ts(st.recovery.created) }}. It is never shown
+            again: if the paper copy is lost, make a new one (drives in the dock get it now, the others when they come
+            back; the old one keeps opening drives that have not been back yet).</div>
+        {% else %}
+          <div class="text-warning-emphasis">Not set. Drives are not encrypted until there is one, so that a drive
+            never depends on headset alone.</div>
+        {% endif %}
+        <div class="d-flex flex-wrap gap-2 mt-3">
+          <button class="btn btn-sm {{ 'btn-outline-warning' if st.recovery else 'btn-primary' }}" id="btn-recovery-new"
+                  {% if not st.headset %}disabled title="Create headset's key first"{% endif %}>
+            <i class="bi bi-stars me-1"></i>{{ 'Make a new recovery passphrase' if st.recovery else 'Make the recovery passphrase' }}</button>
+          <button class="btn btn-sm btn-outline-secondary" id="btn-recovery-adopt" {% if not st.headset %}disabled{% endif %}
+                  title="You already have a 321Backup recovery passphrase on paper (for example after headset was rebuilt)">
+            <i class="bi bi-keyboard me-1"></i>Enter an existing one</button>
+        </div>
+        <div class="form-text">It is also stored root-only on headset, so drives that were offsite get it when they come
+          back. Anyone with root on headset can already open every drive with headset's key, so this adds no new
+          exposure.</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="card tile mb-3">
+  <div class="card-header d-flex flex-wrap align-items-center gap-2">
+    <span><i class="bi bi-device-ssd me-1"></i><strong>Drives</strong></span>
+    <span class="small text-secondary">{% if keys.encrypt_new %}new drives are encrypted{% else %}new drives are not encrypted (Settings → Encryption){% endif %}</span>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-sm table-hover align-middle mb-0">
+        <thead><tr><th>Drive</th><th>Where</th><th>Keys</th><th class="d-none d-md-table-cell">Key slots</th><th class="d-none d-sm-table-cell">Checked</th><th class="d-none d-lg-table-cell">Master key made</th></tr></thead>
+        <tbody>
+        {% for d in keys.drives %}
+          {% set cls = {'ok': 'bg-success', 'update': 'bg-warning text-dark', 'problem': 'bg-danger', 'pending': 'bg-warning text-dark', 'scheduled': 'bg-secondary', 'unchecked': 'bg-secondary', 'off': 'bg-secondary'}[d.state] %}
+          <tr>
+            <td><a href="{{ url_for('main.drive_detail', drive_id=d.id) }}">{{ d.name }}</a></td>
+            <td class="small">{{ 'in dock' if d.present else 'offsite' }}</td>
+            <td><span class="badge {{ cls }}">{% if d.state != 'off' %}<i class="bi bi-lock-fill me-1"></i>{% endif %}{{ d.text }}</span></td>
+            <td class="small d-none d-md-table-cell">
+              {% for s in d.slots %}<span class="badge text-bg-light border me-1" title="slot {{ s.slot }}">{{ {'headset': 'headset', 'recovery': 'recovery', 'extra': s.label or 'personal'}.get(s.role, 'unknown') }}{% if s.status in ('old', 'previous') %} (old){% endif %}</span>{% endfor %}
+            </td>
+            <td class="small d-none d-sm-table-cell">{{ ts(d.checked_at) }}</td>
+            <td class="small d-none d-lg-table-cell">{{ ts(d.master_key_at) }}</td>
+          </tr>
+        {% else %}
+          <tr><td colspan="6" class="text-secondary text-center py-3">No drives yet.</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<div class="card tile mb-3">
+  <div class="card-header"><i class="bi bi-question-circle me-1"></i><strong>Test a passphrase</strong></div>
+  <div class="card-body small">
+    <p class="mb-2">Check that a passphrase on paper really opens a drive in the dock. Nothing is changed or stored.</p>
+    <form id="test-form" class="row g-2 align-items-end" autocomplete="off">
+      <div class="col-sm-6">
+        <label class="form-label mb-1" for="test-pass">Passphrase</label>
+        <input type="password" class="form-control form-control-sm font-monospace" id="test-pass" autocomplete="off"
+               spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX">
+      </div>
+      <div class="col-sm-4">
+        <label class="form-label mb-1" for="test-drive">Drive</label>
+        <select class="form-select form-select-sm" id="test-drive">
+          {% for d in keys.drives if d.present and d.encrypted %}<option value="{{ d.id }}">{{ d.name }}</option>
+          {% else %}<option value="">no encrypted drive in the dock</option>{% endfor %}
+        </select>
+      </div>
+      <div class="col-sm-2"><button class="btn btn-sm btn-outline-primary w-100" type="submit">Test</button></div>
+    </form>
+    <div id="test-result" class="mt-2"></div>
+  </div>
+</div>
+
+{% include "_passphrase_modal.html" %}
+{% endblock %}
+
+{% block extra_js %}
+<script src="{{ url_for('static', filename='js/keys.js') }}"></script>
+{% endblock %}

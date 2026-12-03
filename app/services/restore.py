@@ -201,6 +201,44 @@ def drop_database(app, name: str) -> None:
                      params={"name": name})
 
 
+def leftover_verify_dbs(app, keep=()) -> list[str]:
+    """``*_321verify`` databases in the local cluster (copies a killed verify restore left
+    behind), minus ``keep`` (names a night really contains)."""
+    keep = set(keep)
+    rows = pgtools.run_sql(app, "postgres", "SELECT datname FROM pg_database WHERE NOT datistemplate;")
+    return sorted(r[0] for r in rows
+                  if r and r[0] and r[0].endswith(VERIFY_SUFFIX) and r[0] not in PROTECTED_DBS
+                  and r[0] not in keep and DB_NAME_RE.match(r[0]))
+
+
+def drop_leftover_verify_dbs(app, ctx=None, keep=()) -> list[str]:
+    """Drop the ``*_321verify`` copies an interrupted verify restore left behind (each a
+    full-size copy of a production database), unless VERIFY_KEEP_DBS. Call only while no
+    verify restore runs (the job worker runs one job at a time). Never raises."""
+    if _bool_cfg(app, "VERIFY_KEEP_DBS", False):
+        return []
+    try:
+        names = leftover_verify_dbs(app, keep)
+    except (RestoreError, pgtools.PgToolError) as exc:
+        logger.warning("could not list leftover verify databases: %s", exc)
+        return []
+    dropped = []
+    for name in names:
+        try:
+            drop_database(app, name)
+        except (RestoreError, pgtools.PgToolError) as exc:
+            logger.warning("could not drop leftover %s: %s", name, exc)
+            if ctx is not None:
+                ctx.warn(f"could not drop {name}, left behind by an interrupted verify restore: {exc}")
+            continue
+        dropped.append(name)
+        msg = f"dropped {name}, left behind by an interrupted verify restore"
+        if ctx is not None:
+            ctx.info(msg)
+        event("WARNING", "VERIFY_DB_DROPPED", msg, db=name)
+    return dropped
+
+
 def create_database(app, name: str) -> None:
     _valid_db(name)
     pgtools.exec_sql(app, "postgres", 'CREATE DATABASE :"name" TEMPLATE template0;',
@@ -1033,6 +1071,13 @@ def run_verify_restore(ctx, night=None, drive_id=None) -> str:
     running; a refresh window reached half way stops before the next database."""
     app = ctx.app
     want = _night_date(night) if night else None
+    # Copies left by an interrupted verify are full-size: drop them even when this run
+    # is skipped below (no SSD, refresh window, old night), not only once it restores.
+    if not _bool_cfg(app, "VERIFY_KEEP_DBS", False):
+        try:
+            drop_leftover_verify_dbs(app, ctx)
+        except Exception:
+            logger.exception("dropping leftover verify databases failed")
     if drive_id is None and Drive.query.filter(Drive.present.is_(True)).count() == 0:
         event("WARNING", "VERIFY_NO_DRIVE", "weekly verify restore skipped: no SSD in the dock")
         raise JobSkipped("no SSD in the dock: dock a synced SSD and run the verify from the Verify page")
@@ -1063,6 +1108,11 @@ def run_verify_restore(ctx, night=None, drive_id=None) -> str:
         if not bases:
             raise RestoreError(f"night {nd} on {drive.name} contains no .dump files")
         gstate = {"path": os.path.join(path, GLOBALS_NAME), "applied": False, "trusted": True}
+        # A verify killed mid-restore (OOM, service restart) skips its finally: drop what
+        # it left, including copies of databases no longer in the dumps, which no later
+        # verify would ever restore over. Real databases of this night are never touched.
+        if not keep:
+            drop_leftover_verify_dbs(app, ctx, keep=bases)
         if mode != "replace":
             targets = {b: target_name(b, VERIFY_SUFFIX) for b in bases}
             if len(set(targets.values())) != len(targets):
@@ -1230,9 +1280,22 @@ def run_restore(ctx, source: str, night, drive_id=None, databases=None, mode: st
                 gstate["applied"] = True
             ctx.progress(10)
 
+            # The start-of-job check does not cover a restore that runs (or was queued)
+            # into the 02:00 window: without a hold the refresh script honours, check
+            # again before each database, so _replace_restore never renames <db> aside
+            # while the refresh drops and recreates it.
+            guard = mode == "replace" and not (hold and hold_status(app)["script_patched"])
             done, problems = [], []
             for i, base in enumerate(bases):
                 ctx.check_cancel()
+                conflict = refresh_conflict(app) if guard else None
+                if conflict:
+                    msg = f"stopping before {base}: {conflict}; not restored: {', '.join(bases[i:])}"
+                    if not done and not problems:
+                        raise RestoreError(msg)
+                    ctx.error(msg)
+                    problems.extend(bases[i:])
+                    break
                 touched = True
                 try:
                     res = restore_database(app, ctx, path, base, targets[base], gstate)

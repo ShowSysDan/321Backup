@@ -2,6 +2,72 @@
 
 ## 0.3.0 — unreleased (in progress)
 
+### Encrypted drives and the Keys page
+- SSDs can be encrypted (LUKS2). Each drive opens with **headset's key** (root-only in
+  `/etc/321backup/keys`, used automatically) or the **recovery passphrase** (one for all
+  drives, on paper; opens a drive on any Linux computer). New drives are initialized
+  encrypted once a recovery passphrase is set (`ENCRYPT_NEW_DRIVES`). Existing drives
+  are **encrypted in place** with their backups kept, and an interrupted run resumes
+  when the drive is back. Name, UUID and mount folder do not change.
+- New **Keys** page: create headset's key, make or enter the recovery passphrase (shown
+  once, confirmed by typing its last group), replace headset's key (the previous one is
+  kept until every drive has moved), test a passphrase against a docked drive, and the
+  key state of every drive.
+- Drive page **Encryption & keys** card: key slots, personal keys (add/remove), check
+  keys now, **new master key** (in place, resumable; personal keys are removed) and
+  **crypto-erase**. The last two ask for the drive name.
+- A key check runs on every insert of an encrypted drive, before its copy: it adds
+  missing keys, removes replaced ones and saves a header backup
+  (`/etc/321backup/luks-headers`). Secrets never reach the database, logs or syslog.
+- New helper verbs (keystore-*, recovery-set, luks-*, header-backup, encrypt, reencrypt,
+  crypto-erase). probe/mount/umount/fsck/init handle encrypted drives. Long runs hold a
+  per-disk lock instead of the global one. `install.sh` checks for `cryptsetup` and
+  creates headset's key.
+
+### Reliability sweep (before going live)
+- **Memory:** recovery and personal key slots now use argon2id with 256 MiB (was the
+  cryptsetup default of 1 GiB, which could push the service into its memory cap and get
+  it killed mid-operation). Slots made earlier keep 1 GiB until they are added again.
+  systemd unit raised to `MemoryHigh=1536M`, `MemoryMax=2G`. The filesystem check and
+  shrink run outside the service's cgroup, so a restart cannot kill them half way.
+- **Encryption / new master key:** both can be cancelled (they stop at a cryptsetup
+  checkpoint and resume later); a requested encryption of an absent drive can be
+  cancelled before it starts. A drive mid re-key is never suggested to take (only
+  headset's key opens it until it finishes), and a pending operation is only cleared
+  once the recovery passphrase opens the drive again. A busy helper is no longer a
+  "key problem": the check is skipped and retried. Rotating or forgetting headset's key
+  is refused while any drive is being encrypted or re-keyed.
+- **Drives:** a late unmount can no longer unmount a newer mount of the same drive; a
+  drive pulled and put back while mounted is always treated as an unsafe removal (and
+  repaired), also when the failing job let go of the dead mount first; a busy helper is
+  not cached as "cannot read"; stale device-mapper mappings of pulled drives are closed.
+- **Jobs and scheduler:** start-up recovery runs on the job thread (not in gunicorn's
+  worker boot) and the dock poll and sync retries wait for it; a retry never runs before
+  the repair queued for that drive, but is not held back for ever by a failed one; a
+  scheduler restart keeps one-shot jobs; the watchdog restarts a stopped scheduler at
+  once (only a hung dock poll is throttled); encrypt / re-key jobs are reported stuck
+  only after 48 h and never with "restart 321backup" advice; DST-safe time zone lookup
+  with a warning when it has to fall back to a fixed offset.
+- **Data:** a sync that finds the 02:00 refresh still running re-syncs that drive once
+  it has finished (`SYNC_WAITING_FOR_REFRESH`, `SYNC_BEHIND`); leftover `*_321verify`
+  databases are dropped at every weekly verify, even a skipped one; manual sync/scrub
+  upgrade a queued scheduled one; old events, job logs and visits are pruned
+  (retention), with an index on the events table. Drive pages' lifetime visit counts
+  cover the retained history (2 years, at least the last 50 visits).
+- **Readout / logging:** a port the SSH status readout cannot bind is reported once a day, not every restart;
+  the syslog sender thread no longer leaks on settings changes; events written while
+  another connection holds the database are deferred instead of stalling for 30 s.
+
+### Drive usage and automatic sync retries
+- Each drive's stays in the dock are recorded: inserted / removed events say how long it
+  was away or in the dock ("after 3 days 6 hours away"). Drive pages show the history,
+  a track record (copies, test restores, drills and real recoveries, failures) and the
+  problems with that drive. A drive away longer than `DRIVE_AWAY_WARN_DAYS` (14) is
+  flagged (WARNING `DRIVE_AWAY_LONG`).
+- A sync that ends partial or failed is retried automatically with a growing wait
+  (`SYNC_RETRY_*`), reported to syslog (`SYNC_RETRY_SCHEDULED`, `SYNC_RECOVERED`,
+  `SYNC_RETRY_GAVE_UP`).
+
 ### Drive health (SMART)
 - 321Backup now reads each SSD's own health record (SMART) through the dock: when a
   registered drive is inserted or initialized, after every sync, every day at 06:15
@@ -148,7 +214,7 @@
   are shown. The first reading after initialize was skipped (the dock check had not
   listed the new drive yet); it is now tried again 20 s later, and an insert or after-sync
   reading of a busy drive (a scrub after the sync) every 30 minutes like the daily one.
-- systemd unit: `MemoryHigh=1G`, `MemoryMax=1536M`.
+- systemd unit: `MemoryHigh=1G`, `MemoryMax=1536M` (raised to 1536M / 2G in 0.3.0).
 - `APP_START` is stored in the event feed again (it reached only syslog).
 
 Upgrade with `git pull && sudo apt install smartmontools && sudo ./install.sh` (it
