@@ -12,6 +12,8 @@ import logging
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 
+from app.services.drives.base import USB3_MBPS
+
 logger = logging.getLogger(__name__)
 
 HOLD_ALERT_HOURS = 20          # a hold this old turns Kuma DOWN (the refresh is skipped every night)
@@ -86,6 +88,20 @@ def collect(app) -> list[Alert]:
             out.append(Alert("warning", f"{d.name} SMART warning",
                              f"{d.name}: {d.smart_summary or 'SMART reports a warning'}. "
                              "See \"Drive health\" in docs/OPERATIONS.md.", link, down=False))
+
+    # Only SSDs 321Backup uses or can use (not a USB stick elsewhere or a device outside
+    # the pinned dock, which are ignored anyway).
+    slow = [dev for dev in drive_manager.current_devices()
+            if dev.get("kind") in ("drive", "duplicate", "blank")
+            and dev.get("link_mbps") is not None and dev["link_mbps"] < USB3_MBPS]
+    if slow:
+        names = ", ".join(
+            (f"bay {d['bay']}" if d.get("bay") else d.get("dev_path") or d.get("key") or "?")
+            + (f" ({d['drive_name']})" if d.get("drive_name") else "") for d in slow)
+        out.append(Alert("warning", "SSD connected at USB 2 speed",
+                         f"{names}: the USB link runs at {min(d['link_mbps'] for d in slow)} Mbit/s (USB 2), so "
+                         "copies, scrubs and encryption run at only about 20-35 MB/s. Connect the dock to a USB 3 "
+                         "port (usually blue), with a USB 3 cable and no USB 2 hub in between.", "/", down=False))
 
     for dev in drive_manager.current_devices():
         kind = dev.get("kind")

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0 — 2026-12-03
+
+Upgrade: `git pull`, then `sudo ./install.sh` (new helper). An encryption or new master
+key already running keeps running without progress; the next one shows it.
+
+### Progress for encryption and new master key
+- Encrypting a drive and giving it a new master key now report real progress: the job
+  page, the jobs list, the dashboard and the SSH status readout show the percentage, GB
+  done, speed and the time left ("encrypting: 35% · 175 of 500 GB · 98 MB/s · about
+  1 h 10 min left"), and the job log gets a progress line every 10 minutes. Before the
+  encryption itself, the filesystem check and shrink are shown as such.
+- The helper passes on cryptsetup's own progress (`--progress-json`) through
+  `/run/321backup-helper.progress/<device>.json` (sizes, speed and time only; no keys).
+  With cryptsetup older than 2.5 the encryption runs without progress.
+
+### Slow USB links
+- Each docked SSD's USB link speed is read from the system. A drive connected at USB 2
+  speed (480 Mbit/s) gets a **USB 2** badge on its bay and a warning (not a health
+  DOWN): copies, scrubs and encryption run at only about 20-35 MB/s there. Use a USB 3
+  port (usually blue) and cable, with no USB 2 hub in between.
+
 ## 0.4.0 — 2026-12-03
 
 Upgrade: `git pull`, then `sudo apt install cryptsetup-bin` (needed for encryption) and

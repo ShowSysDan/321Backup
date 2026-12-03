@@ -48,7 +48,8 @@ import shutil
 import uuid
 from datetime import datetime, timezone
 
-from .base import DEFAULT_SIM_CAPACITY, DeviceInfo, DriveBackend, DriveError, fs_label_for, parse_marker_text
+from .base import (DEFAULT_SIM_CAPACITY, DeviceInfo, DriveBackend, DriveError, fs_label_for, parse_crypt_progress,
+                   parse_marker_text)
 
 _NAME_RE = re.compile(r"^[A-Za-z0-9_\-]{1,12}$")
 _FIXTURE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
@@ -79,6 +80,13 @@ def _read(path: str) -> str | None:
         with open(path, encoding="utf-8") as fh:
             return fh.read().strip()
     except OSError:
+        return None
+
+
+def _int_or_none(value) -> int | None:
+    try:
+        return int(value) if value else None
+    except ValueError:
         return None
 
 
@@ -157,6 +165,7 @@ class SimBackend(DriveBackend):
                 partitions=1 if fstype else 0,
                 vendor=_read(os.path.join(d, "vendor")) or "",
                 by_path=(_read(os.path.join(d, "bay")) or None),
+                link_mbps=_int_or_none(_read(os.path.join(d, "usb_speed"))),
             ))
         return out
 
@@ -556,6 +565,27 @@ class SimBackend(DriveBackend):
         if cancel is not None and cancel():
             raise DriveError("cancelled; it resumes when started again")
 
+    PROGRESS_FILE = "crypt_progress.json"
+
+    def _progress_half_way(self, d: str, dev: DeviceInfo) -> None:
+        """Like cryptsetup --progress-json half way through (read by crypt_progress)."""
+        size = self._capacity(d)
+        line = json.dumps({"device": dev.dev_path, "device_bytes": str(size // 2), "device_size": str(size),
+                           "speed": "100000000", "eta_ms": str(size // 2 // 100000), "time_ms": "1000"})
+        _write(os.path.join(d, self.PROGRESS_FILE), line + "\n")
+
+    def _progress_done(self, d: str) -> None:
+        try:
+            os.remove(os.path.join(d, self.PROGRESS_FILE))
+        except FileNotFoundError:
+            pass
+
+    def crypt_progress(self, dev: DeviceInfo) -> dict | None:
+        try:
+            return parse_crypt_progress(_read(os.path.join(self._dir(dev), self.PROGRESS_FILE)) or "")
+        except (DriveError, OSError):
+            return None
+
     def encrypt(self, dev: DeviceInfo, cancel=None) -> str:
         d = self._dir(dev)
         self._check_unmounted(d, dev)
@@ -586,7 +616,9 @@ class SimBackend(DriveBackend):
             _write(os.path.join(d, "fstype"), LUKS_TYPE)
             if self._interrupted(d):
                 raise DriveError("encrypting stopped half way (simulated); run it again to resume")
+        self._progress_half_way(d, dev)
         self._check_cancel(cancel)
+        self._progress_done(d)
         data = self._luks(d)
         data["reencrypt"] = None
         self._save_luks(d, data)              # the encryption itself has finished
@@ -615,7 +647,9 @@ class SimBackend(DriveBackend):
             raise DriveError(f"neither headset's key nor the previous one opens {dev.dev_path} to resume its re-key")
         if self._interrupted(d):
             raise DriveError("re-keying stopped half way (simulated); run it again to resume")
+        self._progress_half_way(d, dev)
         self._check_cancel(cancel)
+        self._progress_done(d)
         data = self._luks(d)
         data["reencrypt"] = None
         self._save_luks(d, data)              # the re-key itself has finished

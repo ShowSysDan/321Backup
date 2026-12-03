@@ -437,6 +437,82 @@ def _load(ctx, drive_id):
     return drive
 
 
+# ── progress of encrypt / re-key ─────────────────────────────────────────
+
+PROGRESS_READ_SECONDS = 5          # how often the helper's progress file is read
+PROGRESS_LOG_SECONDS = 600         # a progress line in the job log at most this often
+_PHASES = {"check": "checking the filesystem before shrinking it",
+           "shrink": "shrinking the filesystem by 32 MiB to make room for the encryption header",
+           "keys": "adding the keys and saving a header backup"}
+
+
+def fmt_duration_short(seconds) -> str:
+    s = max(0, int(seconds or 0))
+    h, m = divmod(s // 60, 60)
+    if h:
+        return f"{h} h {m:02d} min"
+    if m:
+        return f"{m} min"
+    return "under a minute"
+
+
+def progress_text(p: dict) -> str:
+    """'35% · 175 of 500 GB · 98 MB/s · about 1 h 10 min left' (or the phase)."""
+    if p.get("phase") != "crypt":
+        return _PHASES.get(p.get("phase"), p.get("phase") or "starting")
+    done, total = p["done_bytes"], p["total_bytes"]
+    parts = [f"{done * 100 // total}%", f"{done / 1e9:.0f} of {total / 1e9:.0f} GB"]
+    if p.get("speed"):
+        parts.append(f"{p['speed'] / 1e6:.0f} MB/s")
+    if p.get("eta_s") is not None and done < total:
+        parts.append(f"about {fmt_duration_short(p['eta_s'])} left")
+    return " · ".join(parts)
+
+
+class _CryptProgress:
+    """Polled with the cancel check (every few seconds) while the helper encrypts or
+    re-keys: reads its progress, moves the job's progress bar, keeps a live status line
+    and writes a log line now and then. Never raises (it must not stop the encryption)."""
+
+    def __init__(self, ctx, backend, dev, what: str):
+        self.ctx, self.backend, self.dev, self.what = ctx, backend, dev, what
+        self.read_at = 0.0
+        self.logged_at = time.monotonic()
+        self.started = time.time()
+        self.phase = None
+
+    def __call__(self) -> bool:
+        try:
+            if not self.ctx.cancel_requested():
+                self.tick()
+            return self.ctx.cancel_requested()
+        except Exception:
+            logger.exception("encryption progress / cancel check failed")
+            return False
+
+    def tick(self) -> None:
+        now = time.monotonic()
+        if now - self.read_at < PROGRESS_READ_SECONDS:
+            return
+        self.read_at = now
+        try:
+            p = self.backend.crypt_progress(self.dev)
+        except Exception:
+            logger.exception("reading the encryption progress failed")
+            return
+        if not p or (p.get("mtime") is not None and p["mtime"] < self.started - 2):
+            return          # nothing yet, or the file of an earlier run (not restarted yet)
+        text = progress_text(p)
+        if p["phase"] == "crypt":
+            # The bar keeps 1% for adding the keys afterwards.
+            self.ctx.progress(min(99, p["done_bytes"] * 100 // p["total_bytes"]))
+        self.ctx.status(f"{self.what}: {text}")
+        if p["phase"] != self.phase or now - self.logged_at >= PROGRESS_LOG_SECONDS:
+            self.phase = p["phase"]
+            self.logged_at = now
+            self.ctx.info(f"{self.what}: {text}")
+
+
 def _fail(drive, exc) -> None:
     from app.services.events import event
     msg = str(exc)[:1000]
@@ -528,7 +604,7 @@ def run_encrypt(ctx, drive_id) -> str:
         if drive.dirty_since is not None and not dev.encrypted:
             ctx.info("the drive was not cleanly unmounted last time: the helper checks it (e2fsck) first")
         try:
-            out = backend.encrypt(dev, cancel=ctx.cancel_requested)
+            out = backend.encrypt(dev, cancel=_CryptProgress(ctx, backend, dev, "encrypting"))
         except DriveError as exc:
             _cancelled(ctx, drive, exc)
             _fail(drive, exc)
@@ -580,7 +656,7 @@ def run_rekey(ctx, drive_id) -> str:
         ctx.info(f"new master key for {drive.name}: every block is decrypted and encrypted again; "
                  "an interruption resumes when the drive is back")
         try:
-            out = backend.reencrypt(dev, slot, cancel=ctx.cancel_requested)
+            out = backend.reencrypt(dev, slot, cancel=_CryptProgress(ctx, backend, dev, "new master key"))
         except DriveError as exc:
             _cancelled(ctx, drive, exc)
             _fail(drive, exc)

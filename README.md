@@ -534,6 +534,11 @@ Before the copy, a **key check** runs on each encrypted drive. It:
 * **Crypto-erase** (drive page): every key slot is destroyed in seconds. The data on the
   SSD can never be read again. Use it before retiring or handing over a drive.
   Crypto-erase and the new master key ask you to type the drive's name.
+* **How long it takes**: an encryption or a new master key reads and rewrites the whole
+  SSD, empty space included, so a 500 GB drive takes about 35-60 minutes on USB 3 and
+  around 4-7 hours at USB 2 speed, however little is stored on it. The job page, the
+  dashboard and the SSH readout show the percentage, speed and time left. A bay
+  connected at USB 2 speed is marked **USB 2** on the dashboard.
 * **Cancel**: an encryption or new master key in progress can be cancelled on its job
   page. It stops at a safe point and resumes when started again or next docked (a
   filesystem shrink at the start of an encryption is always finished first). An

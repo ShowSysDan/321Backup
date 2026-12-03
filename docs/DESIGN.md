@@ -58,7 +58,7 @@ helper enforces the disk rules itself (§5.6, §8).
 ├── tests/                      # pytest; sim drives; real PG16 where available
 └── app/
     ├── __init__.py             # create_app: db, settings, syslog, routes, scheduler, job runner
-    ├── __version__.py          # "0.4.0"
+    ├── __version__.py          # "0.5.0"
     ├── models.py
     ├── routes/
     │   ├── _helpers.py         # err(), json helpers

@@ -221,8 +221,12 @@ else
     grep -q "cancelled" "$T/cancel.err" || fail "cancel message: $(cat "$T/cancel.err")"
     ! pgrep -f "reencrypt.*$D" >/dev/null || fail "cryptsetup still running after the helper ended"
     luks_reencrypting "$D" || fail "cancelled re-key is not resumable"
+    PF="$T/run/321backup-helper.progress/d.img.json"
+    [[ -f "$PF" ]] || fail "no progress file for the app while re-keying"
+    [[ "$(stat -c %a "$PF")" == 644 ]] || fail "progress file is not readable by the app"
     do_reencrypt "$D" "$hs" >/dev/null
     ! luks_reencrypting "$D" || fail "re-key not finished after resuming"
+    [[ ! -e "$PF" ]] || fail "progress file left behind after the re-key finished"
     [[ "$(do_luks_test "$D" headset)" != none && "$(do_luks_test "$D" recovery)" != none ]] || fail "keys after a resumed re-key"
     pass "cancel stops a re-key cleanly; it resumes when started again"
 fi

@@ -114,6 +114,19 @@ class JobContext:
             job.progress = pct
             db.session.commit()
 
+    def status(self, text: str) -> None:
+        """A live one-line status while the job runs (shown as its summary on the job page,
+        the jobs list and the dashboard); the end of the job replaces it."""
+        from app import db
+        job = self.job
+        if job is not None and job.summary != text[:512]:
+            job.summary = text[:512]
+            try:
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+                logger.exception("job %s: could not record its status", self.job_id)
+
     def cancel_requested(self) -> bool:
         """True once cancel() was called for this job.
 
