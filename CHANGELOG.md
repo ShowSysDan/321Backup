@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.0 — 2026-12-04
+
+Upgrade (one last time the old way, because the systemd unit changes):
+`git pull`, then `sudo ./install.sh`. From then on most upgrades are just
+`git pull && sudo systemctl restart 321backup`.
+
+### Upgrade by restarting
+- The unit now runs `deploy/prestart.sh` before every start, **as the service user**:
+  `pip install -r requirements.txt` when it changed (or the venv is missing), missing
+  `SECRET_KEY` / `LOCAL_PG_USER` appended to `.env`, `.env` kept 0600, group/other write
+  removed from the checkout (umask 002 pulls), `data/` created. The app already updates
+  its own database on start. A failure stops the start with a `prestart: FAILED:` line in
+  `journalctl -u 321backup`. `TimeoutStartSec=15min` covers a slow `pip install`.
+- Root-installed files (helper, sudoers rule, unit, 02:00 refresh script) are still only
+  installed by `sudo ./install.sh`, on purpose: the service user can write the checkout,
+  so a restart that installed root code from it would let anyone who took over the
+  login-less web page become root. The dashboard banner ("root files out of date: run
+  sudo ./install.sh") now also covers the unit and the refresh script, not just the
+  helper, and the CHANGELOG keeps saying when a version needs install.sh.
+
+### Alert destinations on the Settings page
+- `KUMA_PUSH_URL`, `SYSLOG_HOST` and `SYSLOG_PORT` are edited on the Settings page instead
+  of `.env`. On the first start of 0.6.0 the values in `.env` are carried over once;
+  after that `.env` lines for them are ignored (the log says so; delete them).
+- Every change is first logged as WARNING `ALERT_DESTINATION_CHANGED` (with the client
+  address) while the old destination is still in effect, so whoever watches the old
+  syslog server sees the move. The Kuma push token is never logged, only the host.
+- Everything that could run a program, write or delete files, touch a disk or send a
+  restore to another server stays `.env`-only.
+
 ## 0.5.2 — 2026-12-03
 
 Upgrade: `git pull`, then `sudo ./install.sh` (new helper).

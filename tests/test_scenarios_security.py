@@ -1,5 +1,6 @@
 """Scenario tests E: nothing an unauthenticated LAN client can send runs a program,
-writes or deletes files, erases a disk or silences monitoring. Plus the linux backend
+writes or deletes files, erases a disk or silently moves monitoring (the syslog and Kuma
+destinations are editable since 0.6.0, and every move is logged to the old destination). Plus the linux backend
 and the privileged helper, exercised with fake lsblk/udevadm (no real disks)."""
 import pathlib
 import json
@@ -27,8 +28,6 @@ LOCKED = {
     "DRIVE_EXCLUDE": "sdb",
     "HOLD_FLAG_PATH": "/tmp/marker",
     "REFRESH_LOG": "/etc/passwd",
-    "SYSLOG_HOST": "203.0.113.9",
-    "KUMA_PUSH_URL": "http://127.0.0.1:1/x",
     "LOCAL_PG_USER": "postgres",
     "DRIVE_ALLOWED_MODELS": "*",
 }
@@ -43,6 +42,51 @@ def test_dangerous_settings_cannot_be_changed_over_http(app, client, key, value)
     assert app.config.get(key) == before
     ev = Event.query.filter_by(code="SETTINGS_REFUSED").one()
     assert ev.level == "WARNING" and "127.0.0.1" in ev.message
+
+
+def test_alert_destinations_are_editable_and_the_move_is_logged_first(app, client):
+    app.config["KUMA_PUSH_URL"] = ""
+    r = client.put("/api/settings", json={"KUMA_PUSH_URL": "http://kuma:3001/api/push/SeCrEtTok",
+                                         "SYSLOG_HOST": "203.0.113.9", "SYSLOG_PORT": "1514"})
+    assert r.status_code == 200, r.get_json()
+    assert app.config["KUMA_PUSH_URL"].endswith("SeCrEtTok")
+    assert app.config["SYSLOG_HOST"] == "203.0.113.9" and app.config["SYSLOG_PORT"] == 1514
+    assert db.session.get(AppSetting, "KUMA_PUSH_URL").value.endswith("SeCrEtTok")
+    ev = Event.query.filter_by(code="ALERT_DESTINATION_CHANGED").one()
+    assert ev.level == "WARNING" and "127.0.0.1" in ev.message
+    assert "http://kuma:3001/" in ev.message and "SeCrEtTok" not in ev.message
+    assert "203.0.113.9" in ev.message
+    # logged before the change took effect: the change event comes first
+    codes = [e.code for e in Event.query.order_by(Event.id).all()]
+    assert codes.index("ALERT_DESTINATION_CHANGED") < codes.index("SETTINGS_CHANGED")
+    rows = {s["key"]: s for s in client.get("/api/settings").get_json()}
+    assert not rows["KUMA_PUSH_URL"]["locked"] and rows["KUMA_PUSH_URL"]["value"] == "***"
+    # an unchanged save logs nothing new
+    client.put("/api/settings", json={"SYSLOG_HOST": "203.0.113.9"})
+    assert Event.query.filter_by(code="ALERT_DESTINATION_CHANGED").count() == 1
+    # non-http URLs are still refused
+    assert client.put("/api/settings", json={"KUMA_PUSH_URL": "file:///etc/passwd"}).status_code == 400
+
+
+def test_alert_destinations_carry_over_from_env_once(app, monkeypatch):
+    db.session.query(AppSetting).filter(AppSetting.key.in_(
+        list(settings_service.MOVED_FROM_ENV) + [settings_service._MOVED_MARKER])).delete()
+    # a stale row from a version before these keys were locked, and no .env value
+    db.session.add(AppSetting(key="SYSLOG_HOST", value="198.51.100.1", value_type="string"))
+    db.session.commit()
+    monkeypatch.setitem(app.config, "SEED_FROM_ENV", True)
+    monkeypatch.setenv("KUMA_PUSH_URL", "http://kuma:3001/api/push/FromEnv")
+    monkeypatch.setenv("SYSLOG_PORT", "2514")
+    monkeypatch.delenv("SYSLOG_HOST", raising=False)
+    settings_service.load_into_app(app)
+    assert app.config["KUMA_PUSH_URL"] == "http://kuma:3001/api/push/FromEnv"
+    assert app.config["SYSLOG_PORT"] == 2514
+    assert app.config["SYSLOG_HOST"] == settings_service.SCHEMA_MAP["SYSLOG_HOST"]["default"]
+    # from now on the database (the Settings page) wins over .env
+    settings_service.update_setting(app, "KUMA_PUSH_URL", "http://kuma2:3001/api/push/Ui", apply=False)
+    settings_service.load_into_app(app)
+    assert app.config["KUMA_PUSH_URL"] == "http://kuma2:3001/api/push/Ui"
+    assert not app.config.get("STALE_LOCKED_SETTINGS")
 
 
 def test_settings_page_shows_locked_settings_read_only(app, client):

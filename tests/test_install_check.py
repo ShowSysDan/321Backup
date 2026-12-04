@@ -45,3 +45,41 @@ def test_linux_backend_maps_usage_error(monkeypatch):
         argv, 1, "", "321backup-helper: usage: /usr/local/sbin/321backup-helper probe <fsdev> | ...\n"))
     with pytest.raises(DriveError, match="does not know 'smart'"):
         b._helper("smart", "/dev/sdc")
+
+
+def _root_cfg(tmp_path):
+    return {"DRIVE_BACKEND": "linux", "HELPER_PATH": str(tmp_path / "helper"),
+            "UNIT_PATH": str(tmp_path / "unit"), "REFRESH_SCRIPT_PATH": str(tmp_path / "refresh"),
+            "HOLD_FLAG_PATH": "/srv/hold"}
+
+
+def test_unit_and_refresh_script_drift(tmp_path):
+    cfg = _root_cfg(tmp_path)
+    (tmp_path / "helper").write_bytes(ic.REPO_HELPER.read_bytes())
+    assert ic.install_problem(cfg) is None          # unit / refresh not installed: not ours to judge
+    (tmp_path / "unit").write_bytes(ic._expected_unit())
+    (tmp_path / "refresh").write_bytes(ic._expected_refresh("/srv/hold"))
+    assert b"\nHOLD=/srv/hold " in (tmp_path / "refresh").read_bytes()
+    assert ic.install_problem(cfg) is None
+    (tmp_path / "unit").write_text("[Service]\nExecStart=old\n")
+    msg = ic.install_problem(cfg)
+    assert msg and str(tmp_path / "unit") in msg and "install.sh" in msg
+    (tmp_path / "unit").write_bytes(ic._expected_unit())
+    (tmp_path / "refresh").write_text("#!/bin/bash\nHOLD=/srv/hold   # old\npg_dump\n")
+    assert str(tmp_path / "refresh") in ic.install_problem(cfg)
+    # a refresh script that is not the 321Backup version is left alone (install.sh does too)
+    (tmp_path / "refresh").write_text("#!/bin/bash\npg_dump\n")
+    assert ic.install_problem(cfg) is None
+    assert ic.install_problem({**cfg, "DRIVE_BACKEND": "sim"}) is None
+
+
+def test_old_helper_alone_keeps_the_helper_message(tmp_path):
+    cfg = _root_cfg(tmp_path)
+    (tmp_path / "helper").write_text("#!/bin/bash\nold\n")
+    assert "installed helper" in ic.install_problem(cfg)
+
+
+def test_unit_template_has_prestart():
+    unit = ic.REPO_UNIT.read_text()
+    assert "ExecStartPre=/bin/bash @APP_DIR@/deploy/prestart.sh" in unit
+    assert "ExecStartPre=+" not in unit.split("[Service]")[1], "prestart must never run as root"
