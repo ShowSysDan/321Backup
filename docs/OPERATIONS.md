@@ -372,7 +372,7 @@ reason(s). The most common ones, and what clears them:
 | **DRIVE_DUPLICATE** / **duplicate** in the dock | A byte-for-byte clone of a docked drive | Remove the clone, or re-initialize it once the original is out of the dock. |
 | **DRIVE_IDENTITY_CONFLICT** | A device carries a registered drive's marker but another filesystem or serial | Remove it; or, if it is that drive restored onto a new SSD, confirm it on the dashboard. |
 | A disk is ignored: **not on the pinned dock** | The pin in `/etc/321backup/helper.conf` does not match it (moved the dock to another USB port?) | Fix the pin as root (`ls -l /dev/disk/by-path`), then `sudo systemctl restart 321backup`. |
-| A setting cannot be saved: *can only be changed in …/.env* | Paths, programs, drive filters and alert destinations are not editable over the web | Edit `.env` in the app folder (e.g. `~/321Backup/.env`), then `sudo systemctl restart 321backup`. |
+| A setting cannot be saved: *can only be changed in …/.env* | Paths, programs, drive filters and the local PostgreSQL connection are not editable over the web | Edit `.env` in the app folder (e.g. `~/321Backup/.env`), then `sudo systemctl restart 321backup`. |
 | Banner: *settings moved to .env* | An older version stored those settings in the database | Copy the values into `.env`, restart. |
 | Mount errors / `sudo: a password is required` | Helper or sudoers not installed (or installed for another user), or the unit has `NoNewPrivileges` | Re-run `sudo ./install.sh` from the app folder as the service user; do not add sandboxing options to the unit. |
 | Verify / restore fails: `Peer authentication failed` or `role … does not exist` for the service user | `LOCAL_PG_USER` in `.env` is not the service user's name, or the role is missing | Set `LOCAL_PG_USER=<user>` in `.env`, re-run `sudo ./install.sh` (it creates the role), restart. |
@@ -384,7 +384,7 @@ reason(s). The most common ones, and what clears them:
 | Hold cannot be set or released: `does not look like a hold flag` | `HOLD_FLAG_PATH` (in `.env`) points at an existing file that is not a hold flag | Point it back at `/var/lib/321backup/hold-refresh`. 321Backup never overwrites or deletes other files. |
 | Pages return `Untrusted Host header` | The browser uses a name or IP address that is not in `TRUSTED_HOSTS` | Add it to `TRUSTED_HOSTS` in `.env`, then `sudo systemctl restart 321backup`. |
 | Service keeps restarting, then `start request repeated too quickly` | A start-up error (bad `.env` line, `data/` not writable, missing `SECRET_KEY`) | `journalctl -u 321backup -n 200`, fix it, then `sudo systemctl reset-failed 321backup && sudo systemctl start 321backup`. |
-| Kuma never changes | Wrong push URL (`KUMA_PUSH_URL` in `.env`), or Kuma unreachable from headset | **Settings → Uptime Kuma → Test** shows the HTTP status or connection error. |
+| Kuma never changes | Wrong push URL (Settings → Uptime Kuma), or Kuma unreachable from headset | **Settings → Uptime Kuma → Test** shows the HTTP status or connection error. |
 | Nothing in syslog | Wrong host, port or protocol, or a firewall | **Settings → Syslog → Test**; try `rfc3164` if the lines arrive garbled. While the server cannot be reached the banner says *syslog unreachable*; lines are queued (up to 2000) and then dropped, never blocking a job. |
 | Banner *invalid settings in .env* | A `.env` value with a comment on the same line (systemd keeps it as part of the value) | Put the comment on its own line, restart. |
 | Banner *full-read verify is off* | `FULL_READ_VERIFY=false` in `.env` | Remove it (or set `true`) unless you are testing, restart. |
@@ -420,7 +420,7 @@ sudo systemctl restart 321backup                # after editing .env or /etc/321
 
 ```bash
 git clone <repo-url> ~/321Backup && cd ~/321Backup && sudo ./install.sh   # install
-cd ~/321Backup && git pull && sudo ./install.sh                           # upgrade
+cd ~/321Backup && git pull && sudo systemctl restart 321backup          # upgrade (+ sudo ./install.sh when the CHANGELOG says so)
 cd ~/321Backup && sudo ./install.sh --uninstall                           # remove
 ```
 

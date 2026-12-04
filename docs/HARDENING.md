@@ -87,7 +87,9 @@ can reach port 5321 (or who controls what is on an SSD) make it do?
 | SSH status readout on port 5322 (0.3.0) | anyone on the network who can reach headset (no password) | **read-only**: sees what the dashboard shows (drive names and serials, states, alerts, the event feed). Cannot run commands, transfer files or forward ports |
 | An SSD that comes back from off-site | whoever had it | files in its night folders, its marker, manifests, dumps and `globals.sql` |
 | Night folders in `/home/pgbackups` | root's 02:00 script | trusted (written on headset itself) |
-| `.env`, `/etc/321backup/helper.conf` | the service account / root | programs, paths, alert destinations |
+| `.env`, `/etc/321backup/helper.conf` | the service account / root | programs, paths, drive filters, local PostgreSQL |
+| Alert destinations (syslog host/port, Kuma URL) | anyone who can open the web page (since 0.6.0) | where alerts go; each change logged to the old destination first (`ALERT_DESTINATION_CHANGED`) |
+| `deploy/prestart.sh` | the service account | runs before every start, **as the service account only** (never `ExecStartPre=+`) |
 | `install.sh` and `deploy/` | the service account (they live in its home) | installed **as root** by `sudo ./install.sh` |
 | The refresh hold flag | the service account | read by root's 02:00 script |
 

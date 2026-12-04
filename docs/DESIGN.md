@@ -11,8 +11,9 @@ local PostgreSQL for weekly verification or recovery.
 No login (for now). Same look and structure as Leash (Bootstrap 5 dark,
 vendored assets, operational settings stored in DB and edited at /settings, syslog
 test button, app factory, APScheduler, gunicorn `--workers 1`). Because there is no
-login, settings that pick programs, folders, disks or alert destinations are
-read-only in the UI and come from the root-owned `.env` (§3), and the privileged
+login, settings that pick programs, folders or disks are
+read-only in the UI (alert destinations are editable since 0.6.0, with every change
+logged to the old destination first) and come from the root-owned `.env` (§3), and the privileged
 helper enforces the disk rules itself (§5.6, §8).
 
 ---
@@ -58,7 +59,7 @@ helper enforces the disk rules itself (§5.6, §8).
 ├── tests/                      # pytest; sim drives; real PG16 where available
 └── app/
     ├── __init__.py             # create_app: db, settings, syslog, routes, scheduler, job runner
-    ├── __version__.py          # "0.5.2"
+    ├── __version__.py          # "0.6.0"
     ├── models.py
     ├── routes/
     │   ├── _helpers.py         # err(), json helpers
@@ -109,7 +110,7 @@ on /settings, and refused by `PUT /api/settings` (400, WARNING event
 `PG_BIN_DIR`, `DRIVE_BACKEND`, `SIM_DRIVE_ROOT`, `MOUNT_ROOT`, `DRIVE_TRANSPORTS`,
 `DRIVE_EXCLUDE`, `DRIVE_ALLOWED_MODELS`, `DRIVE_ALLOWED_PATHS` (these two from
 `/etc/321backup/helper.conf` when it sets them), `LOCAL_PG_HOST`, `LOCAL_PG_PORT`,
-`LOCAL_PG_USER`, `HOLD_FLAG_PATH`, `SYSLOG_HOST`, `SYSLOG_PORT`, `KUMA_PUSH_URL`,
+`LOCAL_PG_USER`, `HOLD_FLAG_PATH`,
 `FULL_READ_VERIFY` (alert while off), `TERMINAL_SSH_PORT`, `TERMINAL_BIND`,
 `TERMINAL_MAX_SESSIONS`. Path, URL and list values containing `#` (an inline
 comment systemd kept) or spaces are refused, the default is used and listed in

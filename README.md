@@ -198,21 +198,15 @@ The web page is at `http://headset:5321/` (or headset's IP address).
 
 ## First-time setup
 
-1. **Alert destinations, in `.env`.** Open `~/321Backup/.env` and set at least:
-
-   ```ini
-   KUMA_PUSH_URL=http://kuma:3001/api/push/<token>?status=up&msg=OK&ping=
-   SYSLOG_HOST=10.201.2.102
-   SYSLOG_PORT=514
-   ```
-
-   Then `sudo systemctl restart 321backup`. These cannot be changed on the web page
-   (see [Security notes](#security-notes)). The other settings that can only be set in
-   `.env` are listed in `.env.example` and under [Settings reference](#settings-reference).
+1. **Settings that live in `.env`.** Folders, programs, the drive filters and the local
+   PostgreSQL connection can only be set in `~/321Backup/.env` (then
+   `sudo systemctl restart 321backup`; see [Security notes](#security-notes)). They are
+   listed in `.env.example` and under [Settings reference](#settings-reference); the
+   defaults suit headset.
 2. **Settings page.** Open `http://headset:5321/settings`:
-   * **Syslog**: protocol (udp/tcp), facility, tag and format (`rfc5424`, or
+   * **Syslog**: host and port (default `10.201.2.102:514`), protocol (udp/tcp), facility, tag and format (`rfc5424`, or
      `rfc3164` if lines arrive garbled). Press **Send Test**.
-   * **Uptime Kuma**: heartbeat interval and stale limit. Press **Send Test Push**; the
+   * **Uptime Kuma**: the push URL, heartbeat interval and stale limit. Press **Send Test Push**; the
      Kuma monitor should turn green.
    * **Schedule**: daily sync time (03:30), sync on insert, scrub interval (30 days).
    * **Verify Restore**: day and time (Sunday 23:00), mode (`sidebyside` or `replace`),
@@ -896,8 +890,9 @@ appear in the dashboard's event feed. There is no e-mail.
 
 1. In Kuma add a monitor of type **Push**, with a heartbeat interval a bit longer than
    `KUMA_HEARTBEAT_MINUTES` (for example 10 minutes for the default 5).
-2. Put its push URL into `.env` as `KUMA_PUSH_URL=...` and restart 321backup. You can
-   paste it as Kuma shows it; 321Backup fills in `status`, `msg` and `ping`.
+2. Paste its push URL into **Settings → Uptime Kuma → Push URL** and save. You can
+   paste it as Kuma shows it; 321Backup fills in `status`, `msg` and `ping`. (Before
+   0.6.0 it was set in `.env`; a value there is carried over once on upgrade.)
 3. **Settings → Uptime Kuma → Send Test Push**.
 
 321Backup pushes the overall health every 5 minutes and at the end of every sync,
@@ -921,11 +916,16 @@ means nobody docked one. The full list, with what clears each message, is in
 Start with `journalctl -u 321backup -n 100` and the job's log on the **Jobs** page.
 [docs/OPERATIONS.md](docs/OPERATIONS.md#troubleshooting) has a longer table.
 
-**"helper … usage:" / "helper out of date".** After `git pull`, restarting the service runs the
-new app, but the root helper in `/usr/local/sbin` is only replaced by the installer. A newer app
-then asks the old helper for verbs it does not know (SMART reads show `helper smart failed
-(exit 1): … usage: …`). Fix: `cd ~/321Backup && sudo ./install.sh`. The dashboard shows a
-yellow "helper out of date" banner whenever the installed helper differs from the checkout.
+**"helper … usage:" / "root files out of date".** After `git pull`, restarting the service runs
+the new app, but files installed as root (the helper in `/usr/local/sbin`, the systemd unit, the
+02:00 refresh script) are only replaced by the installer. A newer app then asks the old helper
+for verbs it does not know (SMART reads show `helper smart failed (exit 1): … usage: …`). Fix:
+`cd ~/321Backup && sudo ./install.sh`. The dashboard shows a yellow "root files out of date"
+banner whenever one of them differs from the checkout.
+
+**Service does not start after `git pull`.** `journalctl -u 321backup -n 50` shows the
+`prestart:` lines: usually `pip install` failed (no network to PyPI) after `requirements.txt`
+changed. Fix the cause and `sudo systemctl restart 321backup`.
 
 **Drive pulled too early.** The banner says which drive and which night was being
 written. Put the drive back in the dock. A repair job runs before anything else uses
@@ -1002,13 +1002,30 @@ in `.env` and restart.
 ```bash
 cd ~/321Backup
 git pull
+sudo systemctl restart 321backup
+```
+
+Wait until no job is running (dashboard) first: a restart interrupts a running sync or
+restore. On every start, `deploy/prestart.sh` runs as you (not root) before the app:
+it runs `pip install -r requirements.txt` when that file changed, adds missing `.env`
+keys and fixes file permissions; the app then updates its own database. That is the
+whole upgrade for most versions.
+
+Files installed **as root** — the privileged helper, the sudoers rule, the systemd unit
+and the 02:00 refresh script — are not touched by a restart, on purpose: the service
+(and the login-less web page) runs as you and can write this folder, so installing root
+code from it automatically would let anyone who took over the web page become root.
+When a version changes one of them, its [CHANGELOG.md](CHANGELOG.md) entry says
+"run `sudo ./install.sh`" and the dashboard shows a "root files out of date" banner
+until you do:
+
+```bash
+cd ~/321Backup
 sudo ./install.sh
 ```
 
-`install.sh` re-installs the requirements, the helper, the sudoers rule and the unit,
-leaves `.env` and the database alone, and restarts the service. Read
-[CHANGELOG.md](CHANGELOG.md) for steps a version needs (for example settings that moved
-to `.env`).
+`install.sh` shows each change to a root file and asks before installing it, leaves
+`.env` and the database alone, and restarts the service.
 
 **Moving from an older install in `/opt/321Backup` (system user `backup321`).** Clone
 into your home as above and run `sudo ./install.sh` there. It replaces the unit, helper
@@ -1061,9 +1078,16 @@ the original. To go back to the original anyway:
 * Requests must use a known host name (`TRUSTED_HOSTS`), and state-changing requests
   must be same-origin JSON, which blocks DNS-rebinding and cross-site attacks from a
   browser. Request bodies are limited to 64 KiB.
-* Settings that choose programs, folders, disks or alert destinations come only from
+* Settings that choose programs, folders or disks, or where restores go, come only from
   `.env` (owned by the service user, mode 0600) and `/etc/321backup/helper.conf` (root).
   The web page shows them read-only and refuses changes (WARNING `SETTINGS_REFUSED`).
+  The alert destinations (syslog host/port, Kuma push URL) are editable on the page since
+  0.6.0; each change is first logged as WARNING `ALERT_DESTINATION_CHANGED` to the old
+  destination (the Kuma token is never logged), and Kuma itself goes DOWN when its pushes
+  stop.
+* A restart never installs anything as root: `deploy/prestart.sh` (run before every
+  start) runs as the service user. Root files change only through `sudo ./install.sh`,
+  which shows the diff and asks.
 * The service runs as your user. Its only root access is the helper, through one
   sudoers line. The helper checks every argument, only acts on USB disks (and only on
   the pinned dock if a pin is set), only mounts `321B-*` ext4 filesystems at
@@ -1103,8 +1127,8 @@ stored in the app database. Defaults in brackets.
 | Encryption | `ENCRYPT_NEW_DRIVES` (on; only once a recovery passphrase is set) |
 | Schedule | `DAILY_SYNC_TIME` (03:30) · `SYNC_ON_INSERT` (on) · `SYNC_RETRY_ENABLED` (on) · `SYNC_RETRY_MAX` (10) · `SYNC_RETRY_MINUTES` (2) · `JOB_STUCK_HOURS` (6) · `SCRUB_INTERVAL_DAYS` (30) |
 | Verify Restore | `VERIFY_ENABLED` (on) · `VERIFY_DAY` (sun) · `VERIFY_TIME` (23:00) · `VERIFY_MAX_AGE_HOURS` (24) · `VERIFY_MODE` (sidebyside) · `VERIFY_KEEP_DBS` (off) · `VERIFY_SIZE_TOLERANCE_PCT` (10) · `RESTORE_JOBS` (2) · `LOCAL_PG_HOST` [.env] (empty = Unix socket) · `LOCAL_PG_PORT` [.env] (5432) · `LOCAL_PG_USER` [.env] (set to your user by install.sh; empty = the service user's name) · `HOLD_FLAG_PATH` [.env] (/var/lib/321backup/hold-refresh) |
-| Syslog | `SYSLOG_ENABLED` (on) · `SYSLOG_HOST` [.env] (10.201.2.102) · `SYSLOG_PORT` [.env] (514) · `SYSLOG_PROTOCOL` (udp) · `SYSLOG_FACILITY` (local0) · `SYSLOG_TAG` (321backup) · `SYSLOG_FORMAT` (rfc5424) |
-| Uptime Kuma | `KUMA_PUSH_URL` [.env] (empty = off) · `KUMA_HEARTBEAT_MINUTES` (5) · `KUMA_STALE_HOURS` (30) |
+| Syslog | `SYSLOG_ENABLED` (on) · `SYSLOG_HOST` (10.201.2.102) · `SYSLOG_PORT` (514) · `SYSLOG_PROTOCOL` (udp) · `SYSLOG_FACILITY` (local0) · `SYSLOG_TAG` (321backup) · `SYSLOG_FORMAT` (rfc5424) |
+| Uptime Kuma | `KUMA_PUSH_URL` (empty = off) · `KUMA_HEARTBEAT_MINUTES` (5) · `KUMA_STALE_HOURS` (30) |
 | Status readout | `TERMINAL_SSH_PORT` [.env] (5322, 0 = off) · `TERMINAL_BIND` [.env] (0.0.0.0) · `TERMINAL_MAX_SESSIONS` [.env] (8) · `TERMINAL_REFRESH_SECONDS` (2) · `TERMINAL_LOG` (small) · `TERMINAL_ASCII` (off) |
 
 Process settings in `.env` only: `SECRET_KEY`, `DATABASE_URL` (default

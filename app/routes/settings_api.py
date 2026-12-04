@@ -13,8 +13,13 @@ all changed keys, so saving a whole group reschedules / reconfigures syslog a
 single time. Sensitive keys sent as '***' or '' are left unchanged; JSON null
 clears them.
 
+The syslog and Uptime Kuma destinations (MOVED_FROM_ENV) can be changed here since
+0.6.0. Such a change is first logged as a WARNING event (ALERT_DESTINATION_CHANGED)
+while the OLD destination is still in effect, so whoever watches it sees the move;
+the Kuma token is never logged, only the host.
+
 Locked settings (paths, programs, drive backend and filters, local PostgreSQL
-connection, syslog/Kuma destinations) cannot be changed here: they come from
+connection, SSH readout listener) cannot be changed here: they come from
 .env in the app folder (settings_service.LOCKED_KEYS). Trying is refused (400 for
 that key) and logged as a WARNING event with the client address. Every accepted
 change is logged with the client address too.
@@ -28,6 +33,7 @@ from app.routes._helpers import err
 from app.services.settings_service import (
     ENV_FILE_HINT,
     LOCKED_KEYS,
+    MOVED_FROM_ENV,
     SCHEMA_MAP,
     all_settings_dicts,
     apply_side_effects,
@@ -38,6 +44,20 @@ from app.services.settings_service import (
 logger = logging.getLogger(__name__)
 
 settings_api_bp = Blueprint("settings_api", __name__)
+
+
+def _describe(key: str, value) -> str:
+    """A destination for the log: the Kuma URL without its push token."""
+    v = str(value or "").strip()
+    if not v:
+        return "(off)" if key == "KUMA_PUSH_URL" else "(empty)"
+    if key == "KUMA_PUSH_URL":
+        from urllib.parse import urlsplit
+        try:
+            return f"{urlsplit(v).scheme}://{urlsplit(v).netloc}/…"
+        except ValueError:
+            return "(invalid URL)"
+    return v
 
 
 @settings_api_bp.route("/settings", methods=["GET"])
@@ -84,6 +104,15 @@ def put_settings():
             continue
         cleaned[key] = value
 
+    from app.services.events import event
+    moves = []
+    for key in MOVED_FROM_ENV:
+        if key in cleaned and cleaned[key] != str(app.config.get(key) or ""):
+            moves.append(f"{key} {_describe(key, app.config.get(key))} -> {_describe(key, cleaned[key])}")
+    if moves:
+        event("WARNING", "ALERT_DESTINATION_CHANGED",
+              f"alert destination changed from {client}: {'; '.join(moves)}", client=client)
+
     changed: list[str] = []
     for key, value in cleaned.items():
         current = app.config.get(key)
@@ -100,7 +129,6 @@ def put_settings():
         if app.config.get(key) != current:
             changed.append(key)
 
-    from app.services.events import event
     if refused:
         event("WARNING", "SETTINGS_REFUSED",
               f"refused a change to read-only setting(s) {', '.join(refused)} from {client}", client=client)

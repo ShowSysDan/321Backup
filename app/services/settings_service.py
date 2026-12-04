@@ -7,9 +7,9 @@ therefore split in two:
   * Operational knobs (times, intervals, reserve, verify options, syslog format...)
     live in the app's SQLite database and are edited at /settings.
   * LOCKED settings (``locked=True`` below): paths, programs, the drive backend and
-    filters, the local PostgreSQL connection and alert destinations. A change to
+    filters, the local PostgreSQL connection and the SSH readout listener. A change to
     one of them could run a program of an attacker's choice, delete or write files,
-    erase a disk or silence monitoring. They are read from the environment (``.env``
+    erase a disk or send a restore to another server. They are read from the environment (``.env``
     in the app folder, mode 0600) at start-up, shown read-only on /settings,
     and the web API refuses to change them. A value for a locked key that is still
     in the database (from an older version) is ignored, with a WARNING.
@@ -17,6 +17,8 @@ therefore split in two:
 On startup:
   1. seed_defaults() — for each editable key with no DB row, write the value
      from the environment (first boot only, when SEED_FROM_ENV) or the default.
+     Keys that were locked before 0.6.0 (MOVED_FROM_ENV: the syslog and Kuma
+     destinations) take their .env value once, the first time this version starts.
   2. load_into_app() — editable keys from the DB, locked keys from the
      environment (else the default).
 
@@ -177,9 +179,9 @@ SETTINGS_SCHEMA: list[dict] = [
     # ── Syslog ────────────────────────────────────────────────────────────
     dict(key="SYSLOG_ENABLED", type="bool", default="true", group="Syslog",
          label="Enable syslog", description="Send every job step and event to syslog."),
-    dict(key="SYSLOG_HOST", locked=True, type="string", default="10.201.2.102", group="Syslog",
+    dict(key="SYSLOG_HOST", type="string", default="10.201.2.102", group="Syslog",
          label="Syslog host", description="Remote syslog server. Empty = local /dev/log."),
-    dict(key="SYSLOG_PORT", locked=True, type="int", default="514", min=1, max=65535, group="Syslog",
+    dict(key="SYSLOG_PORT", type="int", default="514", min=1, max=65535, group="Syslog",
          label="Syslog port", description=""),
     dict(key="SYSLOG_PROTOCOL", type="choice", default="udp", choices=["udp", "tcp"], group="Syslog",
          label="Protocol", description=""),
@@ -215,7 +217,7 @@ SETTINGS_SCHEMA: list[dict] = [
                      "A single viewer can get this by connecting as ascii@ (ssh -p 5322 ascii@<this host>)."),
 
     # ── Uptime Kuma ───────────────────────────────────────────────────────
-    dict(key="KUMA_PUSH_URL", locked=True, type="url", default="", group="Uptime Kuma", sensitive=True,
+    dict(key="KUMA_PUSH_URL", type="url", default="", group="Uptime Kuma", sensitive=True,
          label="Push URL",
          description="Uptime Kuma 'Push' monitor URL, e.g. http://kuma:3001/api/push/AbCdEf. Empty = disabled."),
     dict(key="KUMA_HEARTBEAT_MINUTES", type="int", default="5", min=1, max=1440, group="Uptime Kuma",
@@ -226,6 +228,11 @@ SETTINGS_SCHEMA: list[dict] = [
 
 SCHEMA_MAP: dict[str, dict] = {s["key"]: s for s in SETTINGS_SCHEMA}
 LOCKED_KEYS = frozenset(s["key"] for s in SETTINGS_SCHEMA if s.get("locked"))
+# Alert destinations: read from .env (locked) before 0.6.0, edited on /settings since.
+# Changing one is logged to the OLD destination first (settings_api), and pointing Kuma
+# elsewhere is seen by Kuma itself (the monitor goes DOWN when pushes stop).
+MOVED_FROM_ENV = ("SYSLOG_HOST", "SYSLOG_PORT", "KUMA_PUSH_URL")
+_MOVED_MARKER = "_MOVED_FROM_ENV_0_6"     # AppSetting row: the one-time carry-over ran
 def _env_file_hint() -> str:
     try:
         from config import BASE_DIR
@@ -347,8 +354,37 @@ def seed_defaults(app) -> None:
     from app import db
     from app.models import AppSetting
 
-    existing = {r.key for r in AppSetting.query.all()}
+    rows = {r.key: r for r in AppSetting.query.all()}
+    existing = set(rows)
     inserted = 0
+    if _MOVED_MARKER not in existing:
+        # Upgrade to 0.6.0: the .env value of a formerly locked key wins over any stale
+        # row an even older version left in the database, once.
+        for key in MOVED_FROM_ENV:
+            if not app.config.get("SEED_FROM_ENV"):
+                continue
+            env_val = os.environ.get(key)
+            if env_val is None:
+                if key in rows:     # left by a version before these were locked: was ignored
+                    rows[key].value = SCHEMA_MAP[key]["default"]
+                continue
+            ok, cleaned, msg = validate(key, env_val)
+            if not ok:
+                logger.error("settings: %s in .env is invalid (%s); not carried over", key, msg)
+                continue
+            s = SCHEMA_MAP[key]
+            row = rows.get(key)
+            if row is None:
+                row = AppSetting(key=key, value_type=s["type"], label=s["label"],
+                                 description=s.get("description", "")[:512], group_name=s["group"],
+                                 sensitive=s.get("sensitive", False))
+                db.session.add(row)
+                existing.add(key)
+            row.value = cleaned
+            logger.info("settings: %s carried over from .env; it is edited on the Settings page from now on", key)
+        db.session.add(AppSetting(key=_MOVED_MARKER, value="1", value_type="string", label=_MOVED_MARKER,
+                                  description="", group_name="internal", sensitive=False))
+        inserted += 1
     for s in SETTINGS_SCHEMA:
         if s["key"] in existing or s.get("locked"):
             continue
@@ -423,6 +459,11 @@ def load_into_app(app) -> None:
                 stale.append(row.key)
             continue
         app.config[row.key] = coerce(row.key, row.value)
+        if row.key in MOVED_FROM_ENV and row.key in os.environ:
+            ok, cleaned, _ = validate(row.key, os.environ[row.key])
+            if not ok or cleaned != (row.value or ""):
+                logger.info("settings: %s in .env is ignored (it is set on the Settings page now); "
+                            "delete that line from %s to avoid confusion", row.key, ENV_FILE_HINT)
     app.config["INVALID_ENV_SETTINGS"] = []
     for key in LOCKED_KEYS:
         app.config[key] = coerce(key, _locked_value(app, key))

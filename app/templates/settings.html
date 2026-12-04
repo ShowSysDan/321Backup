@@ -35,9 +35,10 @@
       <i class="bi bi-lock-fill flex-shrink-0 mt-1"></i>
       <div>
         Settings marked <span class="badge bg-secondary">.env</span> are <strong>read-only here</strong>: folders,
-        programs, the drive backend and filters, the local PostgreSQL connection and where alerts go. There is no
-        login, so anyone who can open this page could otherwise use them to run programs, delete files, erase a disk
-        or silence monitoring. Change them in <code>{{ env_file_hint }}</code> (the dock pin in
+        programs, the drive backend and filters, the local PostgreSQL connection and the SSH readout listener. There
+        is no login, so anyone who can open this page could otherwise use them to run programs, delete files, erase a
+        disk or send a restore to another server. (Where alerts go — syslog host and the Uptime Kuma URL — is set
+        here; every change is logged to the previous destination first.) Change them in <code>{{ env_file_hint }}</code> (the dock pin in
         <code>/etc/321backup/helper.conf</code>, as root), then <code>sudo systemctl restart 321backup</code>.
         Put comments in <code>.env</code> on their own line: a comment after a value becomes part of it.
       </div>
