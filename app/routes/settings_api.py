@@ -5,6 +5,7 @@ Settings API (/api).
   PUT  /api/settings              {KEY: value, ...} bulk update
   POST /api/settings/syslog/test  send a test record to the configured syslog target
   POST /api/settings/kuma/test    push the current health to Uptime Kuma now
+  POST /api/settings/ntfy/test    send a test notification to the ntfy topic
 
 Settings live in the app's own SQLite database (app_settings) and apply
 immediately. A PUT validates every key first-to-last, writes the valid ones
@@ -16,7 +17,10 @@ clears them.
 The syslog and Uptime Kuma destinations (MOVED_FROM_ENV) can be changed here since
 0.6.0. Such a change is first logged as a WARNING event (ALERT_DESTINATION_CHANGED)
 while the OLD destination is still in effect, so whoever watches it sees the move;
-the Kuma token is never logged, only the host.
+the Kuma token is never logged, only the host. The same goes for the ntfy topic URL
+(the topic is its password on a public server): only its host is logged, and moving it
+to another server clears the stored ntfy token unless a new one comes in the same save,
+so a token is never sent to a server it was not entered for.
 
 Locked settings (paths, programs, drive backend and filters, local PostgreSQL
 connection, SSH readout listener) cannot be changed here: they come from
@@ -31,9 +35,9 @@ from flask import Blueprint, current_app, jsonify, request
 from app import db
 from app.routes._helpers import err
 from app.services.settings_service import (
+    ALERT_DESTINATION_KEYS,
     ENV_FILE_HINT,
     LOCKED_KEYS,
-    MOVED_FROM_ENV,
     SCHEMA_MAP,
     all_settings_dicts,
     apply_side_effects,
@@ -47,17 +51,26 @@ settings_api_bp = Blueprint("settings_api", __name__)
 
 
 def _describe(key: str, value) -> str:
-    """A destination for the log: the Kuma URL without its push token."""
+    """A destination for the log: the Kuma / ntfy URL without its token or topic."""
     v = str(value or "").strip()
     if not v:
-        return "(off)" if key == "KUMA_PUSH_URL" else "(empty)"
-    if key == "KUMA_PUSH_URL":
+        return "(off)" if key in ("KUMA_PUSH_URL", "NTFY_URL") else "(empty)"
+    if key in ("KUMA_PUSH_URL", "NTFY_URL"):
         from urllib.parse import urlsplit
         try:
             return f"{urlsplit(v).scheme}://{urlsplit(v).netloc}/…"
         except ValueError:
             return "(invalid URL)"
     return v
+
+
+def _host(url) -> str:
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(str(url or "").strip())
+        return f"{parts.scheme}://{parts.netloc}".lower() if parts.netloc else ""
+    except ValueError:
+        return ""
 
 
 @settings_api_bp.route("/settings", methods=["GET"])
@@ -104,9 +117,13 @@ def put_settings():
             continue
         cleaned[key] = value
 
+    if "NTFY_URL" in cleaned and "NTFY_TOKEN" not in cleaned and _host(cleaned["NTFY_URL"]) != _host(
+            app.config.get("NTFY_URL")) and (app.config.get("NTFY_TOKEN") or ""):
+        cleaned["NTFY_TOKEN"] = ""      # never send the old token to another server
+
     from app.services.events import event
     moves = []
-    for key in MOVED_FROM_ENV:
+    for key in ALERT_DESTINATION_KEYS:
         if key in cleaned and cleaned[key] != str(app.config.get(key) or ""):
             moves.append(f"{key} {_describe(key, app.config.get(key))} -> {_describe(key, cleaned[key])}")
     if moves:
@@ -164,4 +181,17 @@ def kuma_test():
         return jsonify(kuma.test_push(app))
     except Exception as exc:
         logger.exception("kuma test failed")
+        return jsonify({"ok": False, "message": f"{type(exc).__name__}: {exc}"})
+
+
+@settings_api_bp.route("/settings/ntfy/test", methods=["POST"])
+def ntfy_test():
+    from app.services import ntfy
+    app = current_app._get_current_object()
+    if not ntfy.configured(app):
+        return jsonify({"ok": False, "message": "No ntfy topic URL is configured."})
+    try:
+        return jsonify(ntfy.test_send(app))
+    except Exception as exc:
+        logger.exception("ntfy test failed")
         return jsonify({"ok": False, "message": f"{type(exc).__name__}: {exc}"})

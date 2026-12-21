@@ -10,6 +10,7 @@
   'Verify Restore': 'bi-patch-check text-success',
   'Syslog': 'bi-journal-text text-info',
   'Uptime Kuma': 'bi-activity text-danger',
+  'ntfy': 'bi-bell text-warning',
   'Status readout': 'bi-terminal text-secondary',
 } %}
 
@@ -37,7 +38,7 @@
         Settings marked <span class="badge bg-secondary">.env</span> are <strong>read-only here</strong>: folders,
         programs, the drive backend and filters, the local PostgreSQL connection and the SSH readout listener. There
         is no login, so anyone who can open this page could otherwise use them to run programs, delete files, erase a
-        disk or send a restore to another server. (Where alerts go — syslog host and the Uptime Kuma URL — is set
+        disk or send a restore to another server. (Where alerts go — syslog host, the Uptime Kuma URL and the ntfy topic — is set
         here; every change is logged to the previous destination first.) Change them in <code>{{ env_file_hint }}</code> (the dock pin in
         <code>/etc/321backup/helper.conf</code>, as root), then <code>sudo systemctl restart 321backup</code>.
         Put comments in <code>.env</code> on their own line: a comment after a value becomes part of it.
@@ -59,6 +60,11 @@
           <button type="button" class="btn btn-sm btn-outline-danger ms-auto" id="btn-kuma-test"
                   title="Push the current health to the Uptime Kuma push monitor now">
             <i class="bi bi-send me-1"></i>Send Test Push
+          </button>
+          {% elif group_name == 'ntfy' %}
+          <button type="button" class="btn btn-sm btn-outline-warning ms-auto" id="btn-ntfy-test"
+                  title="Send a test notification to the saved ntfy topic">
+            <i class="bi bi-send me-1"></i>Send Test
           </button>
           {% endif %}
         </div>

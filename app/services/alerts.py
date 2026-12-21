@@ -4,7 +4,8 @@ Problems that need a person, in one place.
 ``collect(app)`` returns a list of Alert. The banner at the top of every page
 (base.html, via the context processor in app/__init__.py) shows them, the
 dashboard status API returns them, and kuma.health() turns every alert with
-``down=True`` into a DOWN reason (its short text).
+``down=True`` into a DOWN reason (its short text). ntfy.check() sends every alert
+with ``down=True`` or ``notify=True`` to the ntfy topic (critical alerts only).
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ class Alert:
     message: str               # what happened and what to do, for the banner
     link: str | None = None
     down: bool = True          # counts against health
+    notify: bool = False       # sent to ntfy although it does not count against health
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -58,13 +60,13 @@ def collect(app) -> list[Alert]:
                              f"{d.name} has not been in the dock for {usage.human_duration(usage.away_seconds(d))} "
                              f"(warning after {usage.away_warn_days(app)} days). Its newest night is "
                              f"{d.to_dict().get('newest_night') or 'unknown'}: bring it back so it catches up.",
-                             link, down=False))
+                             link, down=False, notify=True))
         if (d.present and d.last_sync_status in ("partial", "failed") and d.sync_retry_at is None
                 and (d.sync_retry_count or 0) >= retry_max):
             out.append(Alert("warning", f"{d.name} sync retries used up",
                              f"{d.name}: the sync ended {d.last_sync_status} {d.sync_retry_count} times in a row "
                              f"and automatic retries stopped ({(d.sync_retry_reason or '')[:200]}). Check the "
-                             "drive's last sync job, then press Sync now.", link, down=False))
+                             "drive's last sync job, then press Sync now.", link, down=False, notify=True))
         if d.unsafe_removal_at:
             if d.present:
                 msg = (f"{d.name} was removed while it was not safe to remove ({d.unsafe_removal_detail or 'in use'}) "
@@ -88,6 +90,14 @@ def collect(app) -> list[Alert]:
             out.append(Alert("warning", f"{d.name} SMART warning",
                              f"{d.name}: {d.smart_summary or 'SMART reports a warning'}. "
                              "See \"Drive health\" in docs/OPERATIONS.md.", link, down=False))
+
+    try:
+        off = usage.offsite_problem(app)
+    except Exception:
+        logger.exception("off-site check failed")
+        off = None
+    if off:
+        out.append(Alert("warning", off[0], off[1], "/drives", down=False, notify=True))
 
     # Only SSDs 321Backup uses or can use (not a USB stick elsewhere or a device outside
     # the pinned dock, which are ignored anyway).
@@ -212,6 +222,13 @@ def collect(app) -> list[Alert]:
         sp = None
     if sp:
         out.append(Alert("warning", "syslog unreachable", sp, "/settings", down=False))
+    try:
+        from app.services import ntfy
+        np_ = ntfy.problem() if ntfy.configured(app) else None
+    except Exception:
+        np_ = None
+    if np_:
+        out.append(Alert("warning", "ntfy unreachable", np_, "/settings", down=False))
     return out
 
 

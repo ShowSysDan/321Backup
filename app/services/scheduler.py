@@ -13,6 +13,8 @@ Jobs (ids are stable; ``reschedule`` replaces them in place):
                                                 (only while SMART_ENABLED)
   drive_usage      every minute                 usage.tick(app): queue due automatic sync retries,
                                                 warn once about drives away too long
+  ntfy_check       every minute                 ntfy.check(app): send new / still open / resolved
+                                                critical problems to the ntfy topic (when set)
 
 Scheduled functions only *queue* jobs (the single job worker does the disk and
 database work), so they return quickly. Every call runs inside an app context
@@ -47,8 +49,9 @@ _lock = threading.Lock()
 _last_poll: float | None = None      # monotonic time of the last dock poll (watchdog)
 
 JOB_IDS = ("drive_poll", "daily_sync", "weekly_verify", "kuma_heartbeat", "events_trim", "smart_daily")
-# drive_usage (every minute) is not in JOB_IDS: next_runs() feeds the dashboard's schedule list.
+# drive_usage and ntfy_check (every minute) are not in JOB_IDS: next_runs() feeds the dashboard's schedule list.
 USAGE_TICK_SECONDS = 60
+NTFY_CHECK_SECONDS = 60
 EVENTS_TRIM_TIME = (4, 10)
 DAILY_MISFIRE_GRACE = 3600
 INTERVAL_MISFIRE_GRACE = 60
@@ -269,6 +272,11 @@ def _drive_usage(app) -> None:
     usage.tick(app)
 
 
+def _ntfy_check(app) -> None:
+    from app.services import ntfy
+    ntfy.check(app)
+
+
 def smart_daily(app) -> None:
     """Queue a SMART reading of every registered drive in the dock (health.py)."""
     from app.services import health
@@ -432,6 +440,12 @@ def reschedule(app, key: str | None = None) -> None:
                   args=[app, "drive_usage", _drive_usage, app],
                   id="drive_usage", name="Sync retries and away check", replace_existing=True,
                   next_run_time=now + timedelta(seconds=45),
+                  misfire_grace_time=INTERVAL_MISFIRE_GRACE)
+
+    sched.add_job(_call, IntervalTrigger(seconds=NTFY_CHECK_SECONDS, timezone=tz),
+                  args=[app, "ntfy_check", _ntfy_check, app],
+                  id="ntfy_check", name="ntfy critical alerts", replace_existing=True,
+                  next_run_time=now + timedelta(seconds=50),
                   misfire_grace_time=INTERVAL_MISFIRE_GRACE)
 
     th, tm = EVENTS_TRIM_TIME

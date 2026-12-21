@@ -59,20 +59,21 @@ helper enforces the disk rules itself (§5.6, §8).
 ├── tests/                      # pytest; sim drives; real PG16 where available
 └── app/
     ├── __init__.py             # create_app: db, settings, syslog, routes, scheduler, job runner
-    ├── __version__.py          # "0.6.0"
+    ├── __version__.py          # "0.7.0"
     ├── models.py
     ├── routes/
     │   ├── _helpers.py         # err(), json helpers
     │   ├── main.py             # HTML pages
     │   ├── api.py              # /api/* JSON (drives, nights, jobs, actions)
     │   ├── explore_api.py      # /api/explore/* TOC, CSV export
-    │   └── settings_api.py     # /api/settings, /api/settings/syslog/test, /api/settings/kuma/test
+    │   └── settings_api.py     # /api/settings, /api/settings/syslog/test, /api/settings/kuma/test, /api/settings/ntfy/test
     ├── services/
     │   ├── settings_service.py # SETTINGS_SCHEMA, load_into_app, update_setting, all_settings_dicts
     │   ├── syslog_service.py   # apply_syslog_config(app), send_test_message(app)
     │   ├── events.py           # event(level, code, **fields) → logger "321backup.events" + persisted
     │   ├── jobs.py             # JobRunner (single worker thread), JobContext, submit(), cancel
     │   ├── kuma.py             # push(app, status, msg), heartbeat(app)
+    │   ├── ntfy.py             # critical alerts to an ntfy topic: check(app), send(), test_send()
     │   ├── pgtools.py          # binaries, pg_restore -l parse, full-read, CSV export, psql helpers
     │   ├── integrity.py        # sha256 file/dir, SHA256SUMS read/write, verify_dir
     │   ├── source.py           # scan /home/pgbackups, refresh-log parsing, SourceNight catalog
@@ -155,6 +156,12 @@ is logged with the client address.
 
 **Uptime Kuma** — `KUMA_PUSH_URL` string sensitive (e.g. `http://kuma:3001/api/push/abc123`);
 `KUMA_HEARTBEAT_MINUTES`=5; `KUMA_STALE_HOURS`=30.
+
+**ntfy** — `NTFY_URL` url sensitive (topic URL, e.g. `https://ntfy.sh/321backup-k7Qx9vPz`, empty = off);
+`NTFY_TOKEN` string sensitive (access token `tk_…` or `user:password`; cleared by the settings API when
+`NTFY_URL` moves to another server without a new token); `NTFY_PRIORITY` choice urgent|high|default
+(high); `NTFY_REPEAT_HOURS`=24 (0..168, 0 = once); `NTFY_SEND_RESOLVED` bool true.
+`OFFSITE_WARN_DAYS`=7 (Drives, 0..365, 0 = off).
 
 **Status readout** — `TERMINAL_SSH_PORT` int 5322 (0..65535, 0 = off) [.env]; `TERMINAL_BIND`
 IP address `0.0.0.0` [.env] (development without it: 127.0.0.1); `TERMINAL_MAX_SESSIONS`=8 (1..64)
@@ -501,10 +508,23 @@ a failed sync of any trigger (it stops counting once that drive has a later good
 `alerts.collect()` item marked `down` (§8.4). Pushes never follow redirects and never pass on a
 response body (only Kuma's JSON `msg`).
 
+### 5.11a `ntfy.py`
+Critical alerts only (syslog keeps getting everything). `check(app)` (scheduler `ntfy_check`, every
+60 s) takes `kuma.core_problems()` (health() without the alerts) plus every `alerts.collect()` item with
+`down` or `notify` (drive away too long, `usage.offsite_problem()`, sync retries used up), keyed by
+`problem_key()` (text with dates and durations replaced). A problem is sent after it is seen in 2 checks
+in a row, again every NTFY_REPEAT_HOURS ("Still: …"), and "Resolved: …" (priority low) after it is gone
+for 2 checks. Sent problems are kept in AppSetting `_NTFY_STATE` (JSON), so restarts neither repeat nor
+forget; a failed send is retried at the next check. More than 4 at once: 3 single messages and one
+summary. `events.event()` hands ERROR events of `ntfy.EVENT_CODES` (one-off failures no lasting problem
+reports) to a queue with one sender thread. Sends are POSTs to the topic URL (title/priority/tags as query
+parameters, the text as the body), with kuma's deadline helper (own abandoned-thread pool), no redirects,
+and only ntfy's JSON `error` passed on. A failing send shows the banner "ntfy unreachable".
+
 ### 5.12 `scheduler.py`
 APScheduler BackgroundScheduler jobs: `drive_poll` (interval DRIVE_POLL_SECONDS), `daily_sync`
 (cron DAILY_SYNC_TIME → source check then a sync job per present 321 drive), `weekly_verify`
-(cron VERIFY_DAY VERIFY_TIME), `kuma_heartbeat` (interval), `events_trim` (daily, also
+(cron VERIFY_DAY VERIFY_TIME), `kuma_heartbeat` (interval), `ntfy_check` (every 60 s), `events_trim` (daily, also
 `health.trim_snapshots()`), `smart_daily` (cron SMART_DAILY_TIME while SMART_ENABLED → `health.daily()`).
 `reschedule(app, key)` called by settings_service on change. Must run in exactly one process
 (gunicorn --workers 1). Local time for cron = host local time. `daily_sync` records its run
@@ -772,7 +792,7 @@ POST /api/restore                     {source, night, drive_id?, databases[], mo
 GET/POST /api/hold                    {on, reason}
 GET  /api/explore/toc?night=&db=&drive_id=     TOC JSON (headset copy, or drive copy — mounts drive)
 GET  /api/explore/csv?night=&db=&schema=&table=&drive_id=   streamed CSV
-GET/PUT /api/settings ; POST /api/settings/syslog/test ; POST /api/settings/kuma/test
+GET/PUT /api/settings ; POST /api/settings/syslog/test ; POST /api/settings/kuma/test ; POST /api/settings/ntfy/test
 GET  /api/events?limit=
 ```
 

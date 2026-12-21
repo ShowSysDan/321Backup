@@ -66,6 +66,8 @@ def _reset_module_state() -> None:
     health.reset_state()
     from app.services import drive_keys
     drive_keys._pending.clear()
+    from app.services import ntfy
+    ntfy.reset_state()
     drive_keys.forget_cache()
 
 

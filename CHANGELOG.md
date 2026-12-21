@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.0 — 2026-12-21
+
+Upgrade: `git pull && sudo systemctl restart 321backup` (no root files changed).
+
+### Critical alerts to ntfy
+- New **Settings → ntfy** group: topic URL (e.g. `https://ntfy.sh/<long-random-topic>` or a
+  self-hosted server), optional access token (`tk_…` or `user:password`), priority, reminder
+  interval and "resolved" messages. **Send Test** sends a test notification. Off until a
+  topic URL is saved.
+- Only problems that need a person are sent; syslog still gets everything. That is every
+  Uptime Kuma DOWN reason (a failed sync — write/read errors, no space —, corrupt copies,
+  a failed scrub or verify restore, stale backups, a failing SSD, a drive removed too
+  early, a filesystem that needs repair, stuck jobs, a dead job runner or scheduler...),
+  a drive away from the dock too long, sync retries used up, and a few one-off ERROR
+  events (a restore rollback that failed, an unmount that failed, a lost job, a watchdog
+  restart...).
+- A problem is sent once it has lasted a minute (nothing for what fixes itself), again
+  every 24 h while it lasts ("Still: …"), and "Resolved: …" follows when it is gone. What
+  was sent survives a restart. A failed send is retried every minute and shows the banner
+  "ntfy unreachable".
+- The topic URL is handled like the Kuma URL: masked on the page, only its host logged,
+  changes logged first as `ALERT_DESTINATION_CHANGED`. Moving it to another server clears
+  the stored token unless a new one is entered in the same save.
+
+### Drives not rotated off-site
+- New `OFFSITE_WARN_DAYS` (Drives, default 7, 0 = off): with two or more drives, a
+  warning (banner and ntfy, not Kuma) when the newest night on any drive away from the
+  dock is older than that, or every drive has been in the dock that long.
+
 ## 0.6.0 — 2026-12-04
 
 Upgrade (one last time the old way, because the systemd unit changes):
