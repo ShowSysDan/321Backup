@@ -1,5 +1,5 @@
 /**
- * Settings page: per-group save (PUT /api/settings), syslog test, Uptime Kuma test push.
+ * Settings page: per-group save (PUT /api/settings), syslog test, Uptime Kuma test push, ntfy test.
  * Sensitive fields: left blank → unchanged (never sent); "clear this value" sends null.
  */
 (() => {
@@ -101,6 +101,20 @@
       const data = await B.api('POST', '/api/settings/kuma/test', {});
       if (data.ok) B.toast(`Pushed status=${data.status}: ${data.health || data.message || ''}`, data.status === 'up' ? 'success' : 'warning');
       else B.toast(data.message || 'Push failed', 'warning');
+    } catch (e) {
+      B.toast(e.message, 'danger');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById('btn-ntfy-test')?.addEventListener('click', async (ev) => {
+    const btn = ev.currentTarget;
+    btn.disabled = true;
+    try {
+      const data = await B.api('POST', '/api/settings/ntfy/test', {});
+      if (data.ok) B.toast(`Test notification ${data.message}`, 'success');
+      else B.toast(data.message || 'Test notification could not be sent', 'warning');
     } catch (e) {
       B.toast(e.message, 'danger');
     } finally {

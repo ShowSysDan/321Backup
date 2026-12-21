@@ -121,6 +121,8 @@ def create_app(config_name: str = "default") -> Flask:
 
     from app.services import jobs
     jobs.set_app(app)
+    from app.services import ntfy
+    ntfy.set_app(app)
     if app.config.get("START_BACKGROUND"):
         jobs.init_runner(app)
         from app.services.scheduler import init_scheduler

@@ -80,6 +80,11 @@ SETTINGS_SCHEMA: list[dict] = [
          label="Warn when a drive is away for (days)",
          description="A drive that has not been in the dock for this many days gets a warning on the Drives "
                      "page and the banner, and one DRIVE_AWAY_LONG event to syslog. 0 = never warn."),
+    dict(key="OFFSITE_WARN_DAYS", type="int", default="7", min=0, max=365, group="Drives",
+         label="Warn when no fresh copy is off-site for (days)",
+         description="With two or more drives: warn (banner and ntfy) when the newest night on any drive "
+                     "away from the dock is older than this, or every drive has been in the dock this long, "
+                     "i.e. the drives are not being rotated out. 0 = never warn."),
     dict(key="RESERVE_PERCENT", type="int", default="10", min=0, max=50, group="Drives",
          label="Free-space reserve (%)",
          description="Always leave this much of each SSD free. The oldest nights are purged to make room."),
@@ -193,6 +198,29 @@ SETTINGS_SCHEMA: list[dict] = [
     dict(key="SYSLOG_FORMAT", type="choice", default="rfc5424", choices=["rfc5424", "rfc3164"], group="Syslog",
          label="Message format", description="Use rfc3164 if the server shows garbled lines."),
 
+    # ── ntfy (critical alerts only) ───────────────────────────────────────
+    dict(key="NTFY_URL", type="url", default="", group="ntfy", sensitive=True,
+         label="Topic URL",
+         description="ntfy topic for critical alerts, e.g. https://ntfy.sh/321backup-k7Qx9vPz or "
+                     "http://ntfy.lan/backups. Empty = off. Only problems that need a person are sent "
+                     "(failed or stale backups, write errors, corrupt copies, failing SSDs, drives away "
+                     "too long or not rotated off-site...); everything else stays in syslog. On a public "
+                     "server the topic name is the password: make it long and random."),
+    dict(key="NTFY_TOKEN", type="string", default="", group="ntfy", sensitive=True,
+         label="Access token",
+         description="Optional, for a protected topic: an ntfy access token (tk_...) or user:password. "
+                     "Cleared when the topic URL moves to another server, unless a new one is entered in "
+                     "the same save."),
+    dict(key="NTFY_PRIORITY", type="choice", default="high", choices=["urgent", "high", "default"],
+         group="ntfy", label="Priority",
+         description="ntfy priority of problem messages (urgent = long vibration, even in Do Not Disturb "
+                     "where allowed). 'Resolved' messages are always low."),
+    dict(key="NTFY_REPEAT_HOURS", type="int", default="24", min=0, max=168, group="ntfy",
+         label="Remind every (h)",
+         description="Send a problem that is still open again after this many hours. 0 = only once."),
+    dict(key="NTFY_SEND_RESOLVED", type="bool", default="true", group="ntfy",
+         label="Send 'resolved' messages", description="Say so when a problem that was sent is gone."),
+
     # ── Status readout over SSH ───────────────────────────────────────────
     dict(key="TERMINAL_SSH_PORT", locked=True, type="int", default="5322", min=0, max=65535, group="Status readout",
          label="SSH port",
@@ -232,6 +260,8 @@ LOCKED_KEYS = frozenset(s["key"] for s in SETTINGS_SCHEMA if s.get("locked"))
 # Changing one is logged to the OLD destination first (settings_api), and pointing Kuma
 # elsewhere is seen by Kuma itself (the monitor goes DOWN when pushes stop).
 MOVED_FROM_ENV = ("SYSLOG_HOST", "SYSLOG_PORT", "KUMA_PUSH_URL")
+# Every alert destination: a change is logged to the old destinations first (settings_api).
+ALERT_DESTINATION_KEYS = MOVED_FROM_ENV + ("NTFY_URL",)
 _MOVED_MARKER = "_MOVED_FROM_ENV_0_6"     # AppSetting row: the one-time carry-over ran
 def _env_file_hint() -> str:
     try:
@@ -267,6 +297,15 @@ def local_pg_host_ok(value: str) -> bool:
     """LOCAL_PG_HOST may only name the local cluster: empty, a socket directory or loopback."""
     v = (value or "").strip()
     return v == "" or (v.startswith("/") and "\x00" not in v and "\n" not in v) or v.lower() in LOCAL_PG_HOSTS
+
+def urllib_path_ok(url: str) -> bool:
+    """An ntfy topic URL has a path (the topic) after the server."""
+    from urllib.parse import urlsplit
+    try:
+        return bool(urlsplit(url).hostname) and bool(urlsplit(url).path.strip("/"))
+    except ValueError:
+        return False
+
 
 def coerce(key: str, raw: str) -> Any:
     s = SCHEMA_MAP.get(key)
@@ -321,6 +360,8 @@ def validate(key: str, raw: Any) -> tuple[bool, str, str]:
     if t == "url":
         if val and not re.match(r"^https?://[^\s]+$", val):
             return False, val, f"{s['label']}: must start with http:// or https://"
+        if key == "NTFY_URL" and val and not urllib_path_ok(val):
+            return False, val, f"{s['label']}: must include the topic, e.g. https://ntfy.sh/my-topic"
         return True, val, ""
     if key == "LOCAL_PG_HOST" and not local_pg_host_ok(val):
         return False, val, (f"{s['label']}: must be empty (default socket), a socket directory "

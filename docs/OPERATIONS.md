@@ -354,6 +354,24 @@ reason(s). The most common ones, and what clears them:
 | `no drive received a night for N h` | An SSD is docked and synced. |
 | `Blue-1 SSD failing (SMART)` / `Blue-1 SMART error` | A later SMART reading of Blue-1 shows no error (rarely happens: replace the drive, then **Forget** the old one). See [Drive health (SMART)](#drive-health-smart). |
 
+## ntfy (critical alerts on a phone)
+
+Syslog gets every step; the ntfy topic (**Settings → ntfy**) gets only what needs a person:
+every Kuma DOWN reason in the table above (a failed sync — a write or read error, a full
+drive —, a corrupt copy, a failing SSD, a drive removed too early, a stuck job...), plus:
+
+| Message | Means / clears when |
+|---|---|
+| `Blue-1 away for 15 days` | Blue-1 has not been in the dock for `DRIVE_AWAY_WARN_DAYS`. Clears when it is back. |
+| `off-site copy 9 days old` / `no drive off-site` / `no good copy off-site` | The drives are not being rotated: the newest night on any drive away from the dock is older than `OFFSITE_WARN_DAYS` (7), or every drive has been in the dock that long. Clears when an up-to-date drive is taken off-site (**Which drive do I take?**). |
+| `Blue-1 sync retries used up` | Automatic retries stopped; check the last sync job, then **Sync now**. |
+| `321Backup error: …` | A one-off failure (a restore that could not be rolled back, an unmount that failed, a lost job, a watchdog restart...). Sent at once; see the event feed. |
+
+A problem is sent once it has lasted a minute, again every `NTFY_REPEAT_HOURS` (24) as
+"Still: …", and "Resolved: …" follows when it is gone. Press **Send Test** after saving
+the topic. On the public ntfy.sh the topic name is the password: make it long and random,
+or use a protected topic with an access token.
+
 ## Troubleshooting
 
 | Symptom | Likely cause | Fix |
@@ -385,6 +403,7 @@ reason(s). The most common ones, and what clears them:
 | Pages return `Untrusted Host header` | The browser uses a name or IP address that is not in `TRUSTED_HOSTS` | Add it to `TRUSTED_HOSTS` in `.env`, then `sudo systemctl restart 321backup`. |
 | Service keeps restarting, then `start request repeated too quickly` | A start-up error (bad `.env` line, `data/` not writable, missing `SECRET_KEY`) | `journalctl -u 321backup -n 200`, fix it, then `sudo systemctl reset-failed 321backup && sudo systemctl start 321backup`. |
 | Kuma never changes | Wrong push URL (Settings → Uptime Kuma), or Kuma unreachable from headset | **Settings → Uptime Kuma → Test** shows the HTTP status or connection error. |
+| No ntfy messages | Wrong topic URL or token, or the server unreachable from headset | **Settings → ntfy → Send Test** shows the HTTP status or connection error; while sends fail the banner says *ntfy unreachable* and they are retried every minute. Subscribe to the same topic in the ntfy app. |
 | Nothing in syslog | Wrong host, port or protocol, or a firewall | **Settings → Syslog → Test**; try `rfc3164` if the lines arrive garbled. While the server cannot be reached the banner says *syslog unreachable*; lines are queued (up to 2000) and then dropped, never blocking a job. |
 | Banner *invalid settings in .env* | A `.env` value with a comment on the same line (systemd keeps it as part of the value) | Put the comment on its own line, restart. |
 | Banner *full-read verify is off* | `FULL_READ_VERIFY=false` in `.env` | Remove it (or set `true`) unless you are testing, restart. |

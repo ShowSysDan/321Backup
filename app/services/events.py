@@ -6,6 +6,8 @@ keeps a copy in the events table for the dashboard feed.
 
 → syslog line:  NIGHT_COPIED drive=Blue-1 night=2026-12-01 copied 2026-12-01 to Blue-1
 
+A few one-off ERROR codes (ntfy.EVENT_CODES) are also queued for the ntfy topic.
+
 Never raises — reporting must not break the operation being reported.
 """
 import logging
@@ -39,6 +41,12 @@ def event(level: str, code: str, message: str = "", persist: bool = True, **fiel
         _log.log(_LEVELS.get(level, logging.INFO), line)
     except Exception:
         pass
+    if level == "ERROR":
+        try:
+            from app.services import ntfy
+            ntfy.notify_event(level, code, line)     # only its few one-off codes; never blocks
+        except Exception:
+            pass
     if not persist:
         return
     try:

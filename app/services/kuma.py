@@ -133,11 +133,15 @@ def _read_limited(resp, deadline: float, limit: int = 4096) -> bytes:
     return b"".join(chunks)
 
 
-def _request_with_deadline(req, host: str) -> tuple[int, str]:
-    """(HTTP status, body) of ``req``, or an exception, within PUSH_DEADLINE seconds."""
+def _request_with_deadline(req, host: str, pool: list | None = None,
+                           name: str = "kuma-push") -> tuple[int, str]:
+    """(HTTP status, body) of ``req``, or an exception, within PUSH_DEADLINE seconds.
+    ``pool`` holds the abandoned threads of one destination (ntfy keeps its own, so a
+    hanging ntfy server never stops Kuma pushes, and the other way round)."""
+    hanging = _hanging if pool is None else pool
     with _hanging_lock:
-        _hanging[:] = [t for t in _hanging if t.is_alive()]
-        if len(_hanging) >= MAX_HANGING:
+        hanging[:] = [t for t in hanging if t.is_alive()]
+        if len(hanging) >= MAX_HANGING:
             raise PushTimeout(f"an earlier push to {host} is still waiting for an answer; skipped")
     result: dict = {}
     deadline = time.monotonic() + PUSH_DEADLINE
@@ -155,12 +159,12 @@ def _request_with_deadline(req, host: str) -> tuple[int, str]:
                     exc.body_text = ""
             result["exc"] = exc
 
-    t = threading.Thread(target=work, daemon=True, name="kuma-push")
+    t = threading.Thread(target=work, daemon=True, name=name)
     t.start()
     t.join(PUSH_DEADLINE + 0.5)
     if t.is_alive():
         with _hanging_lock:
-            _hanging.append(t)
+            hanging.append(t)
         raise PushTimeout(f"no complete answer within {PUSH_DEADLINE} s")
     if "exc" in result:
         raise result["exc"]
@@ -206,6 +210,24 @@ def _newest_good_night():
 
 def health(app) -> tuple[bool, str]:
     """Overall health for the heartbeat: (ok, one-line message). Needs an app context."""
+    problems, notes = core_problems(app)
+    try:
+        from app.services import alerts
+        for a in alerts.collect(app):
+            if a.down and a.short not in problems:
+                problems.append(a.short)
+    except Exception as exc:
+        logger.exception("alerts for health failed")
+        problems.append(f"health check incomplete ({type(exc).__name__})")
+
+    if problems:
+        return False, "; ".join(problems)
+    return True, "OK: " + ", ".join(notes) if notes else "OK"
+
+
+def core_problems(app) -> tuple[list[str], list[str]]:
+    """(problems, notes) of the backups themselves, without alerts.collect(): health()
+    adds the alerts, ntfy.current_problems() uses both separately."""
     from app.models import DriveNight, Job, SourceNight
     from app.services import source
 
@@ -309,19 +331,7 @@ def health(app) -> tuple[bool, str]:
         # report the newest night held by any drive instead.
         newest_held = (_newest_good_night() or newest_copy.night)
         notes.append(f"newest copy {newest_held.isoformat()}")
-
-    try:
-        from app.services import alerts
-        for a in alerts.collect(app):
-            if a.down and a.short not in problems:
-                problems.append(a.short)
-    except Exception as exc:
-        logger.exception("alerts for health failed")
-        problems.append(f"health check incomplete ({type(exc).__name__})")
-
-    if problems:
-        return False, "; ".join(problems)
-    return True, "OK: " + ", ".join(notes) if notes else "OK"
+    return problems, notes
 
 
 def _fixed_since(job, kinds: tuple, statuses: tuple) -> bool:

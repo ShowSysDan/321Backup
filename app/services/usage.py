@@ -174,6 +174,50 @@ def check_away(app, now: datetime | None = None) -> int:
     return n
 
 
+def offsite_warn_days(app) -> int:
+    return _cfg_int(app, "OFFSITE_WARN_DAYS", 7, 0)
+
+
+def offsite_problem(app, now: datetime | None = None) -> tuple[str, str] | None:
+    """(short, message) when the drives are not being rotated out: the newest good night
+    on any drive away from the dock (off-site) is more than OFFSITE_WARN_DAYS old, or
+    every drive has been in the dock that long. None with fewer than two drives (one
+    cannot rotate) or OFFSITE_WARN_DAYS = 0."""
+    from sqlalchemy import func
+    from app import db
+    from app.models import Drive, DriveNight, DriveVisit
+    days = offsite_warn_days(app)
+    if not days:
+        return None
+    drives = Drive.query.all()
+    if len(drives) < 2:
+        return None
+    now = now or datetime.utcnow()
+    hint = ("Take the up-to-date drive off-site (\"Which drive do I take?\" on the dashboard) "
+            "and bring the other one back.")
+    away = [d.id for d in drives if not d.present]
+    if away:
+        newest = (db.session.query(func.max(DriveNight.night))
+                  .filter(DriveNight.drive_id.in_(away), DriveNight.status == "ok").scalar())
+        if newest is None:
+            return ("no good copy off-site",
+                    f"The drives away from the dock hold no good night (warning after {days} days "
+                    f"without a fresh copy off-site). {hint}")
+        age = (datetime.now().date() - newest).days
+        if age <= days:
+            return None
+        return (f"off-site copy {age} days old",
+                f"The newest night on a drive away from the dock is {newest.isoformat()}, {age} days old "
+                f"(warning after {days} days). {hint}")
+    last_out = db.session.query(func.max(DriveVisit.removed_at)).scalar()
+    since = last_out or min((d.inserted_at or d.first_seen or now) for d in drives)
+    if now - since < timedelta(days=days):
+        return None
+    return ("no drive off-site",
+            f"Every drive has been in the dock for {human_duration((now - since).total_seconds(), 1)} "
+            f"(warning after {days} days), so no copy is off-site. {hint}")
+
+
 # ── Track record ─────────────────────────────────────────────────────────
 
 def _restore_kind(job) -> str | None:
