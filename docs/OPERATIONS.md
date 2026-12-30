@@ -338,6 +338,7 @@ reason(s). The most common ones, and what clears them:
 | Message | Clears when |
 |---|---|
 | `newest source night … refresh failed` / `invalid` | The next 02:00 run succeeds (see `/var/log/pg-refresh.log`). |
+| `No heartbeat in the time window` (Kuma's own message) | The next push arrives. If it keeps coming back: set Kuma's heartbeat interval to at least twice `KUMA_HEARTBEAT_MINUTES`, look for a *Pending* entry just before it in Kuma (with retries set, Kuma 2 shows the app's real reason only there), and for `kuma push to … failed` in `journalctl -u 321backup`. |
 | `today's 02:00 refresh did not run` / `failed` / `started but never finished` | Today's refresh log shows a clean run (checked from 03:15; not reported while the refresh is held on purpose). |
 | `last daily sync failed (Blue-1)` / `last sync failed (Blue-1)` | That drive syncs fine again: plug it back in, or press **Sync**. Insert and manual syncs count too. |
 | `Blue-1 removed too early` | Blue-1 is back in the dock and its repair job has finished. |

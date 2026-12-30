@@ -20,7 +20,8 @@ while backups are broken; a failed manual restore cannot report DOWN that the
 next heartbeat takes back). health() is DOWN when:
 
   * the newest source night on headset is invalid/not eligible, or the newest
-    eligible night is older than 30 h (the 02:00 refresh stopped);
+    eligible night is older than 30 h (the 02:00 refresh stopped). A night
+    being checked right now is not "invalid" (the message says "checking <night>");
   * a sync of the last scheduled daily run failed and that drive has not had a
     good sync since (an insert or manual sync that worked clears it);
   * the last verify restore failed;
@@ -235,13 +236,20 @@ def core_problems(app) -> tuple[list[str], list[str]]:
     notes: list[str] = []
 
     # Source nights on headset.
+    checking = source.checking_nights()      # before the rows, see there
     newest = (SourceNight.query.filter(SourceNight.present.is_(True))
               .order_by(SourceNight.night.desc()).first())
     eligible = source.eligible_nights(app)
     if newest is None:
         problems.append("no source nights on headset")
     else:
-        if newest.log_status != "running" and (not eligible or eligible[0].night != newest.night):
+        # source.scan() catalogs a new or changed night as not valid until its check (a full
+        # read of every dump, a minute or more) has finished: no problem while that check
+        # really runs. One that crashed or was cancelled is reported at once.
+        if (newest.night in checking and newest.checked_at is None
+                and (newest.log_status == "done" or not app.config.get("REQUIRE_REFRESH_DONE", True))):
+            notes.append(f"checking {newest.night.isoformat()}")
+        elif newest.log_status != "running" and (not eligible or eligible[0].night != newest.night):
             why = "invalid" if not newest.valid else f"refresh {newest.log_status}"
             problems.append(f"newest source night {newest.night.isoformat()} {why}")
         if eligible:

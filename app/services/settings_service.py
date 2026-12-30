@@ -249,7 +249,7 @@ SETTINGS_SCHEMA: list[dict] = [
          label="Push URL",
          description="Uptime Kuma 'Push' monitor URL, e.g. http://kuma:3001/api/push/AbCdEf. Empty = disabled."),
     dict(key="KUMA_HEARTBEAT_MINUTES", type="int", default="5", min=1, max=1440, group="Uptime Kuma",
-         label="Heartbeat interval (min)", description="Set the Kuma monitor's heartbeat interval a bit longer than this."),
+         label="Heartbeat interval (min)", description="Set the Kuma monitor's own heartbeat interval to about twice this, never the same value: with equal values one late push shows as DOWN."),
     dict(key="KUMA_STALE_HOURS", type="int", default="30", min=1, max=24 * 30, group="Uptime Kuma",
          label="Stale after (h)", description="Report DOWN if no drive has received a fresh night within this many hours."),
 ]

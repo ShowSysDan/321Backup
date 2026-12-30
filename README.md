@@ -897,8 +897,9 @@ appear in the dashboard's event feed. There is no e-mail.
 
 **Uptime Kuma.**
 
-1. In Kuma add a monitor of type **Push**, with a heartbeat interval a bit longer than
-   `KUMA_HEARTBEAT_MINUTES` (for example 10 minutes for the default 5).
+1. In Kuma add a monitor of type **Push**, with a heartbeat interval of about twice
+   `KUMA_HEARTBEAT_MINUTES` (for example 10 minutes for the default 5). Kuma's own default
+   is 60 seconds: with equal values one late push already shows as DOWN.
 2. Paste its push URL into **Settings → Uptime Kuma → Push URL** and save. You can
    paste it as Kuma shows it; 321Backup fills in `status`, `msg` and `ping`. (Before
    0.6.0 it was set in `.env`; a value there is carried over once on upgrade.)
