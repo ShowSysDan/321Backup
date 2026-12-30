@@ -59,7 +59,7 @@ helper enforces the disk rules itself (§5.6, §8).
 ├── tests/                      # pytest; sim drives; real PG16 where available
 └── app/
     ├── __init__.py             # create_app: db, settings, syslog, routes, scheduler, job runner
-    ├── __version__.py          # "0.7.0"
+    ├── __version__.py          # "0.7.1"
     ├── models.py
     ├── routes/
     │   ├── _helpers.py         # err(), json helpers
@@ -505,7 +505,8 @@ deadline; while MAX_HANGING (2) abandoned requests still hang, pushes are skippe
 `push_after_job(app, job)` (called by jobs._finish): pushes health()'s status with the job result in the
 message — job pushes and heartbeats always agree. health() also covers corrupt copies and failed scrubs,
 a failed sync of any trigger (it stops counting once that drive has a later good sync), and every
-`alerts.collect()` item marked `down` (§8.4). Pushes never follow redirects and never pass on a
+`alerts.collect()` item marked `down` (§8.4). A newest night that `scan()` is checking right
+now (`source.checking_nights()`, refresh done) is a note, not "invalid"; a check that crashed is. Pushes never follow redirects and never pass on a
 response body (only Kuma's JSON `msg`).
 
 ### 5.11a `ntfy.py`

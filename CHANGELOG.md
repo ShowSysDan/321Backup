@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1 — 2026-12-30
+
+Upgrade: `git pull && sudo systemctl restart 321backup` (no root files changed).
+
+- Fixed: health was reported as DOWN (`newest source night … invalid`) for as long as the
+  daily sync was still checking the new night, so a heartbeat in that minute could turn
+  Uptime Kuma DOWN every morning at 03:30 although nothing was wrong. A night that is still
+  being checked now shows as `checking <night>` in the message; a failed refresh, a night
+  whose check fails or breaks off, and a newest good night older than 30 h still report DOWN.
+- Settings page and README: set the Kuma monitor's heartbeat interval to about twice
+  `KUMA_HEARTBEAT_MINUTES`, never the same value.
+
 ## 0.7.0 — 2026-12-21
 
 Upgrade: `git pull && sudo systemctl restart 321backup` (no root files changed).

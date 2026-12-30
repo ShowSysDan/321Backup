@@ -219,3 +219,65 @@ def test_failed_daily_sync_clears_after_a_good_sync(app, nights, initialized_dri
     assert again.status == "skipped"           # already up to date (insert/manual sync)
     ok, msg = kuma.health(app)
     assert ok, msg
+
+
+def test_night_being_checked_is_not_down(app, kuma_server, nights, initialized_drive, monkeypatch):
+    """A new night is catalogued before its (slow) check runs. A heartbeat in that window
+    must not report it as invalid: Kuma went DOWN for a minute after every 03:30 sync."""
+    from app import db
+    from app.models import SourceNight
+    from app.services import source
+    # As at 03:30, whatever the time of the test run.
+    monkeypatch.setattr(kuma, "_night_age_hours", lambda night: (TODAY - night).days * 24 + 1.5)
+    nights.add(TODAY - timedelta(days=1))
+    d = initialized_drive("Blue-1")
+    assert run_job(app, "sync", "sync.run_sync", drive_id=d.id, params={"drive_id": d.id}).status == "ok"
+    apply_settings(app, {"KUMA_PUSH_URL": kuma_server["url"]})
+    nights.add(TODAY)
+
+    during = []
+    real = source._check_night
+
+    def slow_check(*a, **kw):
+        during.append(kuma.health(app))
+        kuma.heartbeat(app)
+        return real(*a, **kw)
+    monkeypatch.setattr(source, "_check_night", slow_check)
+    source.scan(app)
+    assert len(during) == 1 and during[0][0], during
+    assert f"checking {TODAY.isoformat()}" in during[0][1]
+    assert kuma_server["hits"][-1]["query"]["status"] == "up"
+    ok, msg = kuma.health(app)
+    assert ok and f"source {TODAY.isoformat()}" in msg, msg
+
+    # Still DOWN at once for what is already known to be bad...
+    row = SourceNight.query.filter_by(night=TODAY).one()
+    row.valid, row.checked_at, row.log_status = False, None, "failed"
+    db.session.commit()
+    ok, msg = kuma.health(app)
+    assert not ok and f"newest source night {TODAY.isoformat()}" in msg
+    # ...and for a night whose check finished and found a problem.
+    row.log_status, row.checked_at = "done", datetime.utcnow()
+    db.session.commit()
+    ok, msg = kuma.health(app)
+    assert not ok and f"newest source night {TODAY.isoformat()} invalid" in msg
+
+
+def test_crashed_check_is_down_at_once(app, nights, initialized_drive, monkeypatch):
+    """Only a check that really runs is "checking": one that broke off is reported."""
+    from app.services import source
+    monkeypatch.setattr(kuma, "_night_age_hours", lambda night: (TODAY - night).days * 24 + 1.5)
+    nights.add(TODAY - timedelta(days=1))
+    d = initialized_drive("Blue-1")
+    assert run_job(app, "sync", "sync.run_sync", drive_id=d.id, params={"drive_id": d.id}).status == "ok"
+    nights.add(TODAY)
+
+    def broken(*a, **kw):
+        assert source.checking_nights() == {TODAY}
+        raise OSError(5, "Input/output error")
+    monkeypatch.setattr(source, "_check_night", broken)
+    with pytest.raises(OSError):
+        source.scan(app)
+    assert not source.checking_nights()
+    ok, msg = kuma.health(app)
+    assert not ok and f"newest source night {TODAY.isoformat()} invalid" in msg

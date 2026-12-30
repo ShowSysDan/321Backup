@@ -426,6 +426,17 @@ def _check_night(app, night: SourceNight, ctx, progress_cb) -> list[str]:
 
 # ── Scanning ─────────────────────────────────────────────────────────────
 
+_checking: frozenset[date] = frozenset()     # nights the running scan() has still to check
+
+
+def checking_nights() -> frozenset[date]:
+    """Nights whose check is running or next in line right now, in this process. Their rows
+    say ``valid=False`` meanwhile. Empty as soon as the scan ends, also when it crashed or
+    was cancelled. Read this BEFORE the rows: a check that ends in between is then seen
+    as finished, never as an unchecked night nobody is checking."""
+    return _checking
+
+
 def scan(app, ctx=None, force: bool = False, only=None, check: bool = True) -> list[SourceNight]:
     """Upsert the catalog from SOURCE_ROOT and return present nights, newest first.
 
@@ -438,6 +449,7 @@ def scan(app, ctx=None, force: bool = False, only=None, check: bool = True) -> l
       when it was never checked, or with ``force`` (``only`` limits forced/any checks to
       that night); ``check=False`` only catalogs (cheap; for request handlers)
     """
+    global _checking
     root = os.path.abspath(app.config.get("SOURCE_ROOT") or "/home/pgbackups")
     only_s = _night_str(only) if only else None
     logs = refresh_log_statuses(app)
@@ -512,32 +524,37 @@ def scan(app, ctx=None, force: bool = False, only=None, check: bool = True) -> l
             row.present = False
             event("INFO", "NIGHT_GONE", f"source night {d.isoformat()} no longer on headset",
                   night=d.isoformat())
-    db.session.commit()
-
-    for i, row in enumerate(sorted(to_check, key=lambda r: r.night, reverse=True)):
-        ds = row.night.isoformat()
-        progress_cb = None
-        if ctx is not None:
-            base, span = i / len(to_check), 1 / len(to_check)
-            progress_cb = lambda f, b=base, s=span: ctx.progress(100 * (b + s * min(f, 1.0)))  # noqa: E731
-            ctx.progress(100 * base)
-            ctx.check_cancel()
-        try:
-            problems = check_night(app, row, ctx=ctx, progress_cb=progress_cb)
-        except Exception:
-            db.session.rollback()
-            raise
+    # Set before the commit that makes the rows 'not valid' visible to health().
+    _checking = frozenset(r.night for r in to_check)
+    try:
         db.session.commit()
-        if problems:
-            level = "INFO" if row.log_status == "running" else "WARNING"
-            _ctx_log(ctx, f"night {ds}: " + "; ".join(problems), level)
-            if level == "WARNING":
-                event("WARNING", "NIGHT_INVALID", "; ".join(problems)[:500], night=ds)
-        else:
-            _ctx_log(ctx, f"night {ds}: ok ({len(row.database_list)} database(s), "
-                          f"sums by {row.sums_origin}, log {row.log_status})")
-            if not was_valid.get(row.night):
-                event("INFO", "NIGHT_VALID", f"source night {ds} verified", night=ds)
+
+        for i, row in enumerate(sorted(to_check, key=lambda r: r.night, reverse=True)):
+            ds = row.night.isoformat()
+            progress_cb = None
+            if ctx is not None:
+                base, span = i / len(to_check), 1 / len(to_check)
+                progress_cb = lambda f, b=base, s=span: ctx.progress(100 * (b + s * min(f, 1.0)))  # noqa: E731
+                ctx.progress(100 * base)
+                ctx.check_cancel()
+            try:
+                problems = check_night(app, row, ctx=ctx, progress_cb=progress_cb)
+            except Exception:
+                db.session.rollback()
+                raise
+            db.session.commit()
+            if problems:
+                level = "INFO" if row.log_status == "running" else "WARNING"
+                _ctx_log(ctx, f"night {ds}: " + "; ".join(problems), level)
+                if level == "WARNING":
+                    event("WARNING", "NIGHT_INVALID", "; ".join(problems)[:500], night=ds)
+            else:
+                _ctx_log(ctx, f"night {ds}: ok ({len(row.database_list)} database(s), "
+                              f"sums by {row.sums_origin}, log {row.log_status})")
+                if not was_valid.get(row.night):
+                    event("INFO", "NIGHT_VALID", f"source night {ds} verified", night=ds)
+    finally:
+        _checking = frozenset()
 
     return (SourceNight.query.filter(SourceNight.present.is_(True))
             .order_by(SourceNight.night.desc()).all())
